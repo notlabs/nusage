@@ -6,6 +6,13 @@ use openapi_usage::{Options, Transformed, transform};
 use serde_json::json;
 
 #[test]
+fn relative_servers_in_local_files_leave_the_service_url_to_the_environment() {
+    let doc = json!({"openapi":"3.1.0", "info":{"title":"Demo"}, "servers":[{"url":"/api/v3"}], "paths":{"/items":{"get":{}}}});
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(!out.http.contains("base "), "{}", out.http);
+}
+
+#[test]
 fn help_is_reserved_only_for_flags() {
     let doc = json!({
         "openapi":"3.1.0", "info":{"title":"Demo"},

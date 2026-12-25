@@ -5,6 +5,15 @@ use reqwest::{
     blocking::{RequestBuilder, Response},
 };
 
+/// Keep the document location without login, query or fragment.
+pub fn public_url(mut url: Url) -> Url {
+    let _ = url.set_password(None);
+    let _ = url.set_username("");
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
 /// Send a document request without exposing URL or header credentials in diagnostics.
 pub fn fetch(
     action: &str,
@@ -12,7 +21,7 @@ pub fn fetch(
     headers: &[String],
     build: impl FnOnce(Url) -> RequestBuilder,
 ) -> Result<Response, String> {
-    let mut shown = Url::parse(url).map_err(|_| format!("{action}: invalid URL"))?;
+    let shown = Url::parse(url).map_err(|_| format!("{action}: invalid URL"))?;
     let mut req = build(shown.clone());
     let mut hidden: Vec<String> = shown.query_pairs().map(|(_, v)| v.into_owned()).collect();
     for value in [Some(shown.username()), shown.password(), shown.fragment()]
@@ -29,10 +38,7 @@ pub fn fetch(
                 .filter_map(|pair| pair.split_once('=').map(|(_, v)| v.to_owned())),
         );
     }
-    let _ = shown.set_password(None);
-    let _ = shown.set_username("");
-    shown.set_query(None);
-    shown.set_fragment(None);
+    let shown = public_url(shown);
     for raw in headers {
         let (k, v) = parse_header(raw).map_err(|_| "invalid --header (expected Key: Value)")?;
         req = req.header(k, v);

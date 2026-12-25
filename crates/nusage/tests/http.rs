@@ -1228,6 +1228,36 @@ fn openapi_194_only_the_selected_operation_sends_its_login() {
 }
 
 #[test]
+fn fetched_openapi_servers_are_relative_to_the_document_without_its_credentials() {
+    for (body, expected) in [
+        (
+            r#"{"openapi":"3.1.0","info":{"title":"demo"},"servers":[{"url":"v3"}],"paths":{"/x":{"get":{}}}}"#,
+            "/docs/v3",
+        ),
+        (
+            r#"{"openapi":"3.1.0","info":{"title":"demo"},"paths":{"/x":{"get":{}}}}"#,
+            "/",
+        ),
+    ] {
+        let (url, server) = serve(vec![(200, body)]);
+        let args = openapi_usage::CliArgs {
+            url: Some(format!(
+                "{}/docs/spec.json?key=s3cret#hidden",
+                url.replace("://", "://login:pass@")
+            )),
+            ..Default::default()
+        };
+        let out = openapi_usage::extract_from_args(&args).unwrap();
+        assert!(
+            out.http.contains(&format!(r#"base "{url}{expected}""#)),
+            "{}",
+            out.http
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn extract_fetch_errors_hide_query_and_header_credentials() {
     for protocol in ["openapi", "openrpc", "graphql"] {
         let (url, server) = serve(vec![(

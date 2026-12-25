@@ -83,10 +83,12 @@ impl Run for CliArgs {
 
 /// Load an OpenAPI document from local file or live URL and transform it according to `args`.
 pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let mut source_url = None;
     let (document, base_dir): (Value, Option<PathBuf>) = if let Some(url) = &args.url {
         let resp = nusage_spec::fetch::fetch("fetch OpenAPI document", url, &args.header, |url| {
             reqwest::blocking::Client::new().get(url)
         })?;
+        source_url = Some(nusage_spec::fetch::public_url(resp.url().clone()));
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -141,7 +143,13 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         paths: args.path.clone(),
         tags: args.tag.clone(),
     };
-    transform_with_base(&document, base_dir.as_deref(), &options).map_err(|err| err.to_string())
+    transform_document(
+        &document,
+        base_dir.as_deref(),
+        source_url.as_ref(),
+        &options,
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// Options controlling the generated spec, HTTP mapping, and overlays.
@@ -244,6 +252,15 @@ pub fn transform_with_base(
     base_dir: Option<&Path>,
     options: &Options,
 ) -> Result<Transformed, Error> {
+    transform_document(document, base_dir, None, options)
+}
+
+fn transform_document(
+    document: &Value,
+    base_dir: Option<&Path>,
+    source_url: Option<&reqwest::Url>,
+    options: &Options,
+) -> Result<Transformed, Error> {
     let fallback = Login::from_args(&options.auths)?;
     let mut resolver = Resolver::new(document.clone(), base_dir.map(Path::to_path_buf));
     let warnings = &mut resolver.warnings;
@@ -302,8 +319,20 @@ pub fn transform_with_base(
     }
 
     let mut http = Vec::new();
-    if let Some(server) = doc.servers.first() {
-        http.push(Node::new("base").arg(expand_server_url(server)));
+    let server = doc.servers.first().map(expand_server_url);
+    let path = server.as_deref().unwrap_or("/");
+    if reqwest::Url::parse(path).is_ok() {
+        http.push(Node::new("base").arg(path));
+    } else if let Some(url) = source_url.and_then(|url| url.join(path).ok()) {
+        http.push(Node::new("base").arg(nusage_spec::fetch::public_url(url).as_str()));
+    } else if server.is_some() {
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let path = if let Some(authority) = path.strip_prefix("//") {
+            authority.split_once('/').map_or("", |(_, p)| p)
+        } else {
+            path
+        };
+        warnings.add("server",format!("relative server path `{path}` has no origin, include it in the service URL override"));
     }
     let default_login = Login::read(
         &doc,
