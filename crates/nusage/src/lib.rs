@@ -304,8 +304,9 @@ fn check_script_file(
 
     let mut findings: Vec<String> = Vec::new();
     // A shebang chooses the interpreter. Without one, follow `nus nu`'s standalone routing.
+    let standalone = calls::is_standalone(abs, &source);
     let error_diags = if calls::names_nusage(&source)
-        || (!source.starts_with("#!") && interpret::asks_for_nusage(abs, &source))
+        || (standalone && interpret::asks_for_nusage(abs, &source))
     {
         let analysis = prelude::analyze_with_host(
             abs,
@@ -332,8 +333,7 @@ fn check_script_file(
             findings.push(format!("line {line}: {}", call_finding.message));
         }
         for syntax_err in analysis.syntax_errors {
-            if source.starts_with("#!") && syntax_err.line == 1 && (header_failed || modules_failed)
-            {
+            if !standalone && syntax_err.line == 1 && (header_failed || modules_failed) {
                 continue;
             }
             findings.push(format!(
@@ -461,7 +461,7 @@ pub(crate) fn declare_with_mise(
     loop {
         let assembled = if texts
             .get(root)
-            .is_some_and(|source| !source.starts_with("#!"))
+            .is_some_and(|source| calls::is_standalone(root, source))
         {
             nusage_spec::declare_script(root, texts, &facts)?
         } else {

@@ -519,6 +519,12 @@ fn resolve(dir: &Path, word: &str) -> PathBuf {
 pub(crate) use nusage_spec::is_command_tree_in;
 pub use nusage_spec::names_nusage;
 
+/// Whether a script has no shebang and therefore runs on its own, as `nus nu` runs it.
+/// A `mod.nu` never does, because it is the root of the commands beside it.
+pub(crate) fn is_standalone(path: &Path, source: &str) -> bool {
+    !source.starts_with("#!") && path.file_name().is_none_or(|name| name != "mod.nu")
+}
+
 /// Whether the file is a script run by nusage: its shebang names it.
 pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))
