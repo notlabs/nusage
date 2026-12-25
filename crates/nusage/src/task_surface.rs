@@ -340,9 +340,7 @@ fn merge_backing_subtree(
     }
     let inherited_errors = script.errors(prefix)?;
     if !inherited_errors.is_empty() {
-        target
-            .errors
-            .insert(CommandPath::root(), inherited_errors);
+        target.errors.insert(CommandPath::root(), inherited_errors);
     }
     for (path, header) in script.headers {
         if let Some(rebased) = rebase_path(&path, prefix) {

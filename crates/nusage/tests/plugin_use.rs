@@ -97,7 +97,10 @@ fn nus_checks_and_runs_handlers_with_plugin_use() {
     let bad_flag = root.join("bad_flag.nu");
     fs::write(&bad_flag, HANDLERS.replace("--query", "--qurey")).unwrap();
     let err = run_nus(root, &nu, &["check", bad_flag.to_str().unwrap()]);
-    assert!(!err.status.success(), "expected misspelled flag to fail: {err:?}");
+    assert!(
+        !err.status.success(),
+        "expected misspelled flag to fail: {err:?}"
+    );
     let stderr = String::from_utf8_lossy(&err.stderr);
     assert!(stderr.contains("qurey"), "{stderr}");
 
