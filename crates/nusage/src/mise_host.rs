@@ -480,16 +480,6 @@ fn resolve_against(path: &Path, base: &Path) -> PathBuf {
     std::path::absolute(&joined).unwrap_or(joined)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
 fn read_source(path: &Path, texts: &Texts) -> Option<String> {
     texts
         .get(path)
@@ -634,7 +624,7 @@ fn resolve_live_templates(
         let script_abs = std::path::absolute(&script).unwrap_or_else(|_| script.clone());
         let matches_script = |task: &MiseListedTask| {
             resolve_task_file(task, Some(probe_dir))
-                .is_some_and(|resolved| same_path(&script_abs, &resolved))
+                .is_some_and(|resolved| crate::common::same_path(&script_abs, &resolved))
         };
 
         // Try targeted `mise tasks info --json` first. Only skip `mise tasks ls` when `info`

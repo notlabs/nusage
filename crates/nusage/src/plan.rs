@@ -467,7 +467,7 @@ pub(crate) fn plan_with_draft_in(
                 ));
             };
 
-            if !same_path(&target_abs, &task_abs) {
+            if !crate::common::same_path(&target_abs, &task_abs) {
                 return Err(Diagnostic::new(
                     target,
                     format!(
@@ -1414,16 +1414,6 @@ fn absolute_in(path: &Path, cwd: &Path) -> PathBuf {
         cwd.join(path)
     };
     std::path::absolute(&joined).unwrap_or(joined)
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
 }
 
 /// Parse a `KEY=VALUE` CLI override, decoding JSON primitives (`true`, `false`, `null`, numbers, arrays, objects) when valid and falling back to a plain string.
