@@ -879,18 +879,18 @@ impl ClientPool {
     ) -> Result<T, Error> {
         let document = self
             .on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
-                let document = async {
-                    match fetch(peer).await {
-                        // A bridge known only from last time may be gone: `on_bridge` looks into that first.
-                        Err(failure) if failure.fate != Fate::Received && peer.kind.is_some() => {
-                            Err(failure)
-                        }
-                        Err(_) => mcp_bridge::introspect(peer).await.map(&make),
-                        fetched => fetched,
+                match fetch(peer).await {
+                    // A bridge known only from last time may be gone: `on_bridge` looks into that first.
+                    Err(failure) if failure.fate != Fate::Received && peer.kind.is_some() => {
+                        Err(failure)
                     }
-                };
-                let answer = target.discovery("catalog", document).await;
-                answer.map_err(Failure::unanswered)?
+                    Err(_) => {
+                        let lists = target.discovery("catalog", mcp_bridge::introspect(peer));
+                        let catalog = lists.await.map_err(Failure::unanswered)??;
+                        Ok(make(catalog))
+                    }
+                    fetched => fetched,
+                }
             })
             .await?;
         match document {
