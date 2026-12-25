@@ -154,7 +154,8 @@ impl Handler {
 
 /// Read a handler module without evaluating it.
 /// Public names belong to Usage and private definitions remain ordinary Nu helpers.
-pub fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
+#[cfg(test)]
+fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
     handlers_with_texts(file, source, &Texts::new())
 }
 
@@ -625,7 +626,8 @@ pub struct ScriptBindings {
     pub captures_mise: bool,
 }
 
-pub fn script_bindings(source: &str) -> ScriptBindings {
+#[cfg(test)]
+fn script_bindings(source: &str) -> ScriptBindings {
     let mut working_set = StateWorkingSet::new(&ENGINE);
     let (block, mise) = parse_script(&mut working_set, None, source);
     bindings(&working_set, &block, mise)
@@ -741,11 +743,6 @@ pub struct UsageCheckFields {
     pub allow_external: bool,
     pub extra_args: Vec<String>,
     pub extra_flags: Vec<String>,
-}
-
-/// Whether `run <script>` should pass the usage record to `def main [usage]`.
-pub fn main_takes_arg(source: &str) -> bool {
-    script_bindings(source).main_takes_arg
 }
 
 /// The commands available from a task-backed type's Nu module.
@@ -1008,7 +1005,6 @@ export def "repo list" [request] {
                 check_closed_usage: prelude,
                 extra_usage,
                 output_handlers: vec![],
-                collect_calls: false,
             })
             .syntax_errors
         };

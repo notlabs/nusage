@@ -18,7 +18,6 @@ use nusage_spec::EffectKind;
 
 use crate::check::{ENGINE, STD_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
-pub use errors::{check_script_errors, check_script_errors_with_header};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
 
 /// Explicit pipeline input association: distinguishes an absent pipeline input from a supplied finite `null` value (`nusage.tonto`: *"A finite input can itself be null.
@@ -1057,7 +1056,6 @@ pub struct StaticScriptCheck<'a> {
     pub check_closed_usage: bool,
     pub extra_usage: &'a crate::UsageCheckFields,
     pub output_handlers: Vec<Option<String>>,
-    pub collect_calls: bool,
 }
 
 /// Combined results from a single-pass static analysis over one shared `ParsedProgram`.
@@ -1066,10 +1064,9 @@ pub struct StaticScriptAnalysis {
     pub syntax_errors: Vec<crate::ScriptCheckError>,
     pub error_diagnostics: Vec<PlanDiagnostic>,
     pub handler_exits: Vec<(Option<String>, Vec<ExitReturn>)>,
-    pub script_calls: Vec<crate::ScriptCall>,
 }
 
-/// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks, per-handler exit-return collection, and optional script-call extraction.
+/// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks and per-handler exit-return collection.
 pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysis {
     let engine = build_engine(req.file, req.nu_lib_dirs);
     let prog = parse_program_inner(
@@ -1095,31 +1092,11 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
             handler_exits.push((handler.clone(), exits));
         }
     }
-    let script_calls = if req.collect_calls {
-        crate::calls::script_calls_in_block(
-            &prog.working_set,
-            &prog.root_block,
-            &prog.orig_source,
-            prog.base_offset + prog.preamble_len,
-        )
-    } else {
-        Vec::new()
-    };
     StaticScriptAnalysis {
         syntax_errors,
         error_diagnostics,
         handler_exits,
-        script_calls,
     }
-}
-
-/// Extract script calls using explicit `NU_LIB_DIRS` instead of ambient process environment variables.
-pub fn script_calls_with_lib_dirs(
-    source: &str,
-    file: &Path,
-    nu_lib_dirs: &[PathBuf],
-) -> Vec<crate::ScriptCall> {
-    crate::calls::script_calls_with_lib_dirs(source, file, nu_lib_dirs)
 }
 
 fn check_program_syntax(
@@ -1991,7 +1968,7 @@ mod input_type_tests {
         let mut catalog = EffectCatalog::with_defaults();
         catalog.insert_errors(&["gate", "check"], &["Missing"]);
         let prelude = "let usage: record<cmd: list<string>, args: record<id: int>, flags: record<>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
-        let header = "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\nlet _ = $usage.args.typo\nmatch (gate check) {\n  { _tag: \"Ok\", value: $v } => $v\n}\n./helper.nu\n42\n";
+        let header = "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\nlet _ = $usage.args.typo\nmatch (gate check) {\n  { _tag: \"Ok\", value: $v } => $v\n}\n42\n";
         let parse_src = format!("{prelude}\n{}", header.split_once('\n').unwrap().1);
         let result = analyze_script_static(&StaticScriptCheck {
             parse_source: &parse_src,
@@ -2003,7 +1980,6 @@ mod input_type_tests {
             check_closed_usage: true,
             extra_usage: &crate::UsageCheckFields::default(),
             output_handlers: vec![None],
-            collect_calls: true,
         });
         assert!(
             result
@@ -2030,14 +2006,6 @@ mod input_type_tests {
                 .any(|e| e.ty == nu_protocol::Type::Int),
             "expected int exit return: {:?}",
             result.handler_exits
-        );
-        assert!(
-            result
-                .script_calls
-                .iter()
-                .any(|c| matches!(c, crate::ScriptCall::External { head, .. } if head.text == "./helper.nu")),
-            "expected ./helper.nu call: {:?}",
-            result.script_calls
         );
     }
 }

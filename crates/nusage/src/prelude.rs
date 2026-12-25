@@ -555,7 +555,6 @@ fn analyze_with_cache_in_env_and_host(
             check_closed_usage,
             extra_usage: &usage_check_fields,
             output_handlers,
-            collect_calls: false,
         });
     let mut error_diagnostics = static_analysis.error_diagnostics;
     for (cmd, (_, exits)) in output_targets.iter().zip(&static_analysis.handler_exits) {

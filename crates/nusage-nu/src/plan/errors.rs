@@ -23,7 +23,9 @@ use nusage_spec::errors::{
 
 use super::analyze::static_literal_string;
 use super::catalog::EffectCatalog;
-use super::{ParsedProgram, PlanDiagnostic, build_engine, parse_program_with_header};
+use super::{ParsedProgram, PlanDiagnostic};
+#[cfg(test)]
+use super::{build_engine, parse_program_with_header};
 
 /// A `Result` value flowing through expressions or bound to a variable.
 #[derive(Debug, Clone)]
@@ -246,8 +248,8 @@ pub(crate) fn check_program_errors_with_header(
         .collect()
 }
 
-/// Standalone entry point for `nus check <script>` and `nus lsp` to run static typed-error exhaustiveness and propagation diagnostics directly on a Nushell script.
-pub fn check_script_errors(
+#[cfg(test)]
+fn check_script_errors(
     source: &str,
     file: Option<&Path>,
     nu_lib_dirs: &[PathBuf],
@@ -257,7 +259,8 @@ pub fn check_script_errors(
 }
 
 /// Like [`check_script_errors`], reading `#NUSAGE` header declarations from `header_source` while parsing Nushell AST from `parse_source` (used when line 0 was replaced with a type prelude).
-pub fn check_script_errors_with_header(
+#[cfg(test)]
+fn check_script_errors_with_header(
     parse_source: &str,
     header_source: &str,
     file: Option<&Path>,

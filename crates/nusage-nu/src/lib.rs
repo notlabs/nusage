@@ -16,9 +16,8 @@ mod syntax;
 pub use calls::{ScriptCall, Word, script_calls, script_calls_with_lib_dirs};
 pub use check::{
     Decl, DeclArg, DeclFlag, Handler, ScriptBindings, ScriptCheckError, TaskExports,
-    UsageCheckFields, can_alias, check_module, handlers, handlers_with_texts, main_takes_arg,
-    reserved_variable, script_bindings, script_bindings_at, script_bindings_at_with_lib_dirs,
-    signatures, task_exports,
+    UsageCheckFields, can_alias, check_module, handlers_with_texts, reserved_variable,
+    script_bindings_at, script_bindings_at_with_lib_dirs, signatures, task_exports,
 };
 pub use entry::{ScriptEntry, script_entry_at};
 pub use literal::{Value, check_default, default_text, nuon, try_default_text, try_nuon};

@@ -141,7 +141,8 @@ pub struct BuiltinEffect {
 /// Static effect table for Nushell built-in commands with a single optional concrete path.
 ///
 /// Uses a closed allowlist of pure Nushell builtins; unlisted builtins conservatively return [`EffectKind::Unknown`].
-pub fn lookup_builtin_effect(
+#[cfg(test)]
+fn lookup_builtin_effect(
     cmd_name: &str,
     concrete_path: Option<&str>,
     workspace_root: &str,
@@ -931,7 +932,8 @@ impl EffectCatalog {
     }
 
     /// Insert declared error tags for a command path directly (useful in tests).
-    pub fn insert_errors(&mut self, words: &[&str], tags: &[&str]) {
+    #[cfg(test)]
+    pub(crate) fn insert_errors(&mut self, words: &[&str], tags: &[&str]) {
         let path = CommandPath(words.iter().map(|s| (*s).to_string()).collect());
         let specs: Vec<ErrorSpec> = tags
             .iter()
@@ -971,11 +973,6 @@ impl EffectCatalog {
             .collect();
         self.authoritative_errors.insert(path.clone());
         self.errors.insert(path, specs);
-    }
-
-    /// Resolve effective declared `nusage-error` tags for `(bin, args)` using ancestor inheritance (up to 4 leading non-flag subcommand words).
-    pub fn resolve_errors(&self, bin: &str, args: &[String]) -> Vec<String> {
-        self.lookup_errors(bin, args).unwrap_or_default()
     }
 
     /// Resolve declared `nusage-error` tags for `(bin, args)`, returning `Some(tags)` (possibly empty) whenever the command path is present in the catalog or marked authoritative via [`Self::set_errors`], and `None` when unknown.
