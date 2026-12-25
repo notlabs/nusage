@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus rpc` preserves JSON-RPC error codes and data for `--envelope` even when the HTTP response has an error status.
 - `nus grpc` uses TLS for `https://` endpoints and reports the cause of connection failures.
 - `nus ws` and `nus rpc` can connect to `wss://` servers without panicking when two rustls providers are enabled.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.

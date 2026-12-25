@@ -1360,6 +1360,12 @@ impl HttpPeer<'_> {
         })
         .await?;
         if !reply.status.is_success() {
+            if let Ok(body) = serde_json::from_slice::<Value>(&reply.body)
+                && body.pointer("/error/code").is_some_and(Value::is_i64)
+                && let Err(error) = extract_result(body)
+            {
+                return Err(reply.failure(error));
+            }
             return Err(reply.failure(Error::Http(format!(
                 "{method} {} answered {}: {}",
                 crate::shown_url(&url),
@@ -1573,6 +1579,45 @@ fn extract_result(mut msg: Value) -> Result<Value, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn http_failures_preserve_rpc_errors_and_replay_rules() {
+        use crate::exchange::Fate;
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/rpc",
+            post(|Json(req): Json<Value>| async move {
+                if req["method"] == "bad" {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": {"code": -32602, "message": "bad param", "data": 3}
+                        })),
+                    )
+                } else {
+                    (StatusCode::BAD_GATEWAY, Json(json!({"error": "offline"})))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let peer = HttpPeer::Bridge(BridgePeer::confirmed(&url, None));
+        let pool = RpcPool::new();
+        let failure = pool
+            .http_call(&peer, "bad", &Value::Null, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.fate, Fate::Unknown);
+        assert!(
+            matches!(failure.error, Error::Rpc {code: -32602, message, data: Some(data)} if message == "bad param" && data == 3)
+        );
+        let failure = pool
+            .http_call(&peer, "other", &Value::Null, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(failure.error, Error::Http(message) if message.contains("502")));
+    }
 
     #[test]
     fn extract_numeric_id_never_coerces_string_ids() {
