@@ -704,6 +704,29 @@
         "index": { "type": ["integer", "null"], "minimum": 0 }
       }
     },
+    "auth": {
+      "oneOf": [
+        { "type": "string", "enum": ["bearer", "basic"] },
+        {
+          "type": "object",
+          "required": ["header"],
+          "additionalProperties": false,
+          "properties": { "header": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["query"],
+          "additionalProperties": false,
+          "properties": { "query": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "required": ["other"],
+          "additionalProperties": false,
+          "properties": { "other": { "type": "string" } }
+        }
+      ]
+    },
     "wire": {
       "type": "object",
       "required": ["location", "name", "var"],
@@ -761,6 +784,7 @@
               "properties": {
                 "method": { "type": "string" },
                 "path": { "type": "string" },
+                "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } },
                 "params": { "type": "array", "items": { "$ref": "#/$defs/wire" } },
                 "body": {
                   "oneOf": [

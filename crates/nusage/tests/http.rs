@@ -1031,6 +1031,400 @@ let s2 = (files search --no-color)
     assert_eq!(parsed["bin_hex"], serde_json::json!("0001FEFF42"));
 }
 
+fn library(dir: &Path, security: serde_json::Value) {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../openapi-usage/tests/logins.json")).unwrap();
+    doc["security"] = security;
+    generate_library(dir, &doc, &[]);
+}
+
+fn generate_library(dir: &Path, doc: &serde_json::Value, auth: &[&str]) {
+    std::fs::write(dir.join("api.json"), doc.to_string()).unwrap();
+    let nus = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
+        cmd.current_dir(dir);
+        cmd
+    };
+    for cmd in [
+        nus()
+            .args(["extract", "openapi", "api.json", "-o", "."])
+            .args(auth),
+        nus().args([
+            "generate",
+            "library.usage.kdl",
+            "--http",
+            "library.http.kdl",
+            "--overlay",
+            "library.overlay.kdl",
+            "-o",
+            "library.nu",
+        ]),
+    ] {
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+}
+
+#[test]
+fn openapi_194_repeated_auth_is_one_login_and_respects_public_operations() {
+    let Some(mut client) = nu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({
+        "openapi":"3.1.0", "info":{"title":"Library"}, "paths":{
+            "/read":{"get":{"operationId":"read"}},
+            "/about":{"get":{"operationId":"about","security":[]}}
+        }
+    });
+    generate_library(
+        dir.path(),
+        &doc,
+        &["--auth", "query:ticket", "--auth", "basic"],
+    );
+    let (url, server) = serve(vec![(200, "{}"); 3]);
+    let output = client.current_dir(dir.path())
+        .env("LIBRARY_URL", url)
+        .env("LIBRARY_TOKEN", "s3cret")
+        .env("LIBRARY_USER", "reader")
+        .env_remove("LIBRARY_PASSWORD")
+        .arg("use library.nu *; library read; $env.LIBRARY_PASSWORD = 'pass'; library read; library about")
+        .output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0].line, "GET /read?ticket=s3cret HTTP/1.1");
+    assert_eq!(seen[0].header("authorization"), Some("Basic cmVhZGVyOg=="));
+    assert_eq!(seen[1].line, "GET /read?ticket=s3cret HTTP/1.1");
+    assert_eq!(
+        seen[1].header("authorization"),
+        Some("Basic cmVhZGVyOnBhc3M=")
+    );
+    assert_eq!(seen[2].line, "GET /about HTTP/1.1");
+    assert_eq!(seen[2].header("authorization"), None);
+}
+
+#[test]
+fn openapi_194_legacy_authorization_uses_available_credentials() {
+    let Some(mut client) = nu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("library.usage.kdl");
+    let mapping = dir.path().join("library.http.kdl");
+    std::fs::write(&spec, "bin \"library\"\ncmd \"read\"\n").unwrap();
+    std::fs::write(
+        &mapping,
+        "auth \"bearer\"\nauth \"basic\"\ncmd \"read\" method=\"get\" path=\"/read\"\n",
+    )
+    .unwrap();
+    let module = nusage::generate_with(&spec, None, &[], Some(&mapping)).unwrap();
+    std::fs::write(dir.path().join("library.nu"), module).unwrap();
+    let (url, server) = serve(vec![(200, "{}"); 3]);
+    let out = client.current_dir(dir.path()).env("LIBRARY_URL",url)
+        .env_remove("LIBRARY_USER").env_remove("LIBRARY_PASSWORD").env_remove("LIBRARY_TOKEN")
+        .arg("use library.nu *; with-env {LIBRARY_USER: reader} { library read }; $env.LIBRARY_TOKEN = 's3cret'; library read; $env.LIBRARY_USER = 'reader'; $env.LIBRARY_PASSWORD = 'pass'; library read")
+        .output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0].header("authorization"), Some("Basic cmVhZGVyOg=="));
+    for request in &seen[1..] {
+        assert_eq!(request.header("authorization"), Some("Bearer s3cret"));
+    }
+}
+
+#[test]
+fn openapi_194_typed_error_data_is_never_redacted() {
+    let Some(mut client) = nu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let doc = serde_json::json!({"openapi":"3.1.0", "info":{"title":"Library"}, "paths":{
+        "/read":{"get":{"operationId":"read", "responses":{"401":{"content":{
+            "application/json":{"schema":{"type":"object","properties":{"user":{"type":"string"}}}}
+        }}}}}
+    }});
+    let out = openapi_usage::transform(
+        &doc,
+        &openapi_usage::Options {
+            typed_errors: true,
+            auths: vec!["basic".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    out.write_to(dir.path()).unwrap();
+    let module = nusage::generate_with(
+        &dir.path().join("library.usage.kdl"),
+        None,
+        &[dir.path().join("library.errors.overlay.kdl")],
+        Some(&dir.path().join("library.http.kdl")),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("library.nu"), module).unwrap();
+    let (url, server) = serve(vec![
+        (401, r#"{"user":"admin"}"#),
+        (403, "admin: pass YWRtaW46cGFzcw== cGFzcw=="),
+    ]);
+    let output = client
+        .current_dir(dir.path())
+        .env("LIBRARY_URL", url)
+        .env("LIBRARY_USER", "admin")
+        .env("LIBRARY_PASSWORD", "s")
+        .arg("use library.nu *; library read | get error.data.user")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "admin");
+    let out = client.env("LIBRARY_PASSWORD", "pass").output().unwrap();
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && message.contains("403") && message.contains("admin: *** *** ***"),
+        "{message}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn openapi_194_only_the_selected_operation_sends_its_login() {
+    use serde_json::json;
+    if nu().is_none() {
+        return;
+    }
+    for (security, inherited) in [(json!([]), None), (json!([{"key": []}]), Some("s3cret"))] {
+        let dir = tempfile::tempdir().unwrap();
+        library(dir.path(), security);
+        for token in [None, Some("s3cret")] {
+            let (url, server) = serve(vec![(200, "{}"); 4]);
+            let mut client = nu().unwrap();
+            client
+                .current_dir(dir.path())
+                .env("LIBRARY_URL", url)
+                .env_remove("LIBRARY_TOKEN");
+            if let Some(value) = token {
+                client.env("LIBRARY_TOKEN", value);
+            }
+            let output = client.arg("use library.nu *; library catalog; library search; library read; library about").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("s3cret"));
+            let seen = server.join().unwrap();
+            for (i, request) in seen.iter().enumerate() {
+                assert_eq!(
+                    request.header("authorization"),
+                    if i == 1 {
+                        token.map(|_| "Bearer s3cret")
+                    } else {
+                        None
+                    }
+                );
+                assert_eq!(
+                    request.header("x-key"),
+                    match i {
+                        0 => inherited.and(token),
+                        2 => token,
+                        _ => None,
+                    }
+                );
+                assert_eq!(
+                    request.line.contains("?ticket=s3cret"),
+                    i == 2 && token.is_some()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn openapi_194_fetch_errors_hide_query_and_header_credentials() {
+    let (url, server) = serve(vec![(
+        401,
+        "Unknown ticket: s3cret s3%63ret Basic bG9naW46cGFzcw== key-value",
+    )]);
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args([
+            "extract",
+            "openapi",
+            "--url",
+            &format!(
+                "{}/api?key=s3%63ret#hidden",
+                url.replace("://", "://login:pass@")
+            ),
+            "--header",
+            "X-Key: key-value",
+        ])
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && message.contains("401"),
+        "{message}"
+    );
+    for secret in ["s3cret", "s3%63ret", "bG9naW46cGFzcw==", "key-value"] {
+        assert!(!message.contains(secret), "{message}");
+    }
+    assert!(message.contains(&format!("{url}/api")) && message.contains("Unknown ticket"));
+    assert!(!message.contains("login:pass") && !message.contains("hidden"));
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0].header("x-key"), Some("key-value"));
+    assert_eq!(
+        seen[0].header("authorization"),
+        Some("Basic bG9naW46cGFzcw==")
+    );
+}
+
+#[test]
+fn openapi_194_hides_a_login_repeated_by_the_server() {
+    let Some(mut client) = nu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    library(dir.path(), serde_json::json!([]));
+    let (url, server) = serve(vec![(401, "Unknown ticket: s3cret czNjcmV0")]);
+    let output = client
+        .current_dir(dir.path())
+        .env("LIBRARY_URL", url)
+        .env("LIBRARY_TOKEN", "s3cret")
+        .arg("use library.nu *; library read")
+        .output()
+        .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && message.contains("401"),
+        "{message}"
+    );
+    assert!(message.contains("Unknown ticket: *** ***"), "{message}");
+    assert!(
+        !message.contains("s3cret") && !message.contains("czNjcmV0"),
+        "{message}"
+    );
+    assert_eq!(server.join().unwrap()[0].header("x-key"), Some("s3cret"));
+}
+
+#[test]
+fn openapi_194_missing_overlay_is_optional_but_invalid_or_unreadable_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    library(dir.path(), serde_json::json!([]));
+    std::fs::write(
+        dir.path().join("call.nu"),
+        "#!/usr/bin/env nus\nlibrary read\n",
+    )
+    .unwrap();
+    let overlay = dir.path().join("library.overlay.kdl");
+    let check = |absent: bool| {
+        for args in [
+            &[
+                "generate",
+                "--http",
+                "library.http.kdl",
+                "library.usage.kdl",
+            ][..],
+            &[
+                "explain",
+                "--http",
+                "library.http.kdl",
+                "library.usage.kdl",
+                "--",
+                "read",
+            ],
+            &[
+                "plan",
+                "--context-json",
+                r#"{"usage_specs":[]}"#,
+                "--tool",
+                "library",
+                "--spec",
+                "library.usage.kdl",
+                "call.nu",
+            ],
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), absent, "{args:?} {stderr}");
+            assert!(
+                absent || stderr.contains("library.overlay.kdl"),
+                "{args:?} {stderr}"
+            );
+        }
+    };
+    std::fs::remove_file(&overlay).unwrap();
+    check(true);
+    std::fs::write(&overlay, "cmd {").unwrap();
+    check(false);
+    std::fs::remove_file(&overlay).unwrap();
+    std::fs::create_dir(&overlay).unwrap();
+    check(false);
+}
+
+#[test]
+fn openapi_194_plan_and_explain_follow_the_request() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    library(dir.path(), json!([{"key": []}]));
+    let report = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .current_dir(dir.path())
+            .env("LIBRARY_TOKEN", "s3cret")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("s3cret"));
+        }
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    for (op, auths, required) in [
+        ("catalog", json!([{"header":"X-Key"}]), true),
+        ("search", json!(["bearer"]), false),
+        (
+            "read",
+            json!([{"header":"X-Key"}, {"query":"ticket"}]),
+            true,
+        ),
+        ("about", json!(null), false),
+    ] {
+        let explain = report(&[
+            "explain",
+            "--http",
+            "library.http.kdl",
+            "library.usage.kdl",
+            "--",
+            op,
+        ]);
+        assert_eq!(explain["wire"]["auths"], auths, "{op}");
+        std::fs::write(
+            dir.path().join("call.nu"),
+            format!("#!/usr/bin/env nus\nlibrary {op}\n"),
+        )
+        .unwrap();
+        let plan = report(&[
+            "plan",
+            "--context-json",
+            r#"{"usage_specs":[]}"#,
+            "--tool",
+            "library",
+            "--spec",
+            "library.usage.kdl",
+            "call.nu",
+        ]);
+        for requirements in [
+            &explain["requirements"],
+            &plan["analysis"]["still_requires"],
+        ] {
+            let vars: Vec<_> = requirements
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["env"].as_str())
+                .collect();
+            assert_eq!(
+                vars,
+                if required {
+                    vec!["LIBRARY_TOKEN"]
+                } else {
+                    vec![]
+                },
+                "{op}: {requirements}"
+            );
+        }
+    }
+}
+
 #[test]
 fn extracted_openapi_boolean_params_send_explicit_false() {
     if Command::new("nu").arg("--version").output().is_err() {

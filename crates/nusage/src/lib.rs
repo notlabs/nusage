@@ -353,7 +353,7 @@ fn check_script_file(
         let no_extra = nusage_nu::UsageCheckFields::default();
         let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
         for spec_path in specs {
-            catalog.load_spec_file(spec_path);
+            catalog.load_spec_file(spec_path)?;
         }
         let static_analysis =
             nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {

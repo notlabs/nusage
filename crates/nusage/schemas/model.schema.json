@@ -744,6 +744,7 @@
               "properties": {
                 "method": { "type": "string" },
                 "path": { "type": "string" },
+                "auths": { "type": "array", "items": { "$ref": "#/$defs/auth" } },
                 "params": { "type": "array", "items": { "$ref": "#/$defs/wire" } },
                 "body": {
                   "oneOf": [

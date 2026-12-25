@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Give `nus extract openapi` a fallback login with `--auth bearer`, `--auth basic`, `--auth header:X-Key` or `--auth query:api_key` when a login is missing or unsupported.
 - Inspect typed fields, ordered occurrences, provider dependencies and output alternatives with `nus explain` for scripts, Mise tasks and Usage KDL wrappers.
 - Edit and resume explicit fields with `--draft` or `--draft-json` in `explain`, `plan` and `observe`. Supply `usage_env` to isolate argument defaults during validation.
 - Run a script or one Mise task with `nus observe` for JSON Lines events, byte counts, cancellation and exit status.
@@ -61,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With the setting `task.skip_depends`, a task with only `depends` returns text, because Mise doesn't run them.
 - `mise run -- a` is read as Mise does, as the default task with the argument `a`.
 - Tasks with `parallel` scripts or with options on their `tools` no longer fail in `nus plan`, `model` and `explain`.
+- `nus extract openapi` warns about malformed optional fields and leaves `$ref` in examples and other data alone.
+  A client respects each operation's login, including optional and public access.
+  Extract and generate the client again to get the mapping and credential requirements for each command.
 - `nus generate --out` and `nus extract` no longer leave half a file behind when they are stopped. Each file gets its name only when it is complete.
 - `nus model`, `explain` and `plan` read the task details that Mise 2026.12.17 writes, in `--context` and for the Effect client.
   `active_profiles` in a plan has the environments that a task chooses with `mise_env`.
