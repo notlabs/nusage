@@ -25,7 +25,11 @@ impl Value {
             Value::Str(text) => out.push_str(&kdl_str(text)),
             Value::Typed(ty, text) => {
                 out.push('(');
-                out.push_str(ty);
+                if ty.contains('<') {
+                    out.push_str(&kdl_str(ty));
+                } else {
+                    out.push_str(ty);
+                }
                 out.push(')');
                 out.push_str(&kdl_str(text));
             }
@@ -331,6 +335,11 @@ pub fn first_paragraph_line(s: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Start each command with the flag Nushell reserves for its own help.
+pub fn reserved_flags() -> BTreeSet<String> {
+    BTreeSet::from(["help".into()])
 }
 
 /// Pick a unique name from `base`, appending `-2`, `-3`, ... when already present in `used`.

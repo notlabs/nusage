@@ -1,6 +1,6 @@
 //! Shared target parsing, header loading, envelope shaping, JSON formatting, and dynamic MCP dispatch helpers shared between the CLI (`cli_clients.rs`) and `nu_plugin_nus` (`commands/clients.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use nusage_client::grpc::GrpcOutput;
 use nusage_client::jsonrpc::{Framing, Target as RpcTarget, is_cdp_ws_url};
 use nusage_client::mcp::{Introspected, McpTarget};
 use nusage_client::ws::WsKey;
-use nusage_spec::schema_flag::{resolve_ref, schema_items, schema_primary_type};
+use nusage_spec::schema_flag::{FlagType, resolve_ref, schema_items, schema_primary_type};
 use serde_json::{Map, Value};
 use usage::parse::{ParseOutput, ParseValue, Parser};
 
@@ -378,8 +378,10 @@ pub(crate) fn mcp_exec_dispatch(
         normalized_argv[1] = mcp_usage::kebab_case(&prompt.name);
         let parsed = parse_mounted_argv(&kdl, &normalized_argv)?;
         let mut args_obj = base_body;
+        let mut used_flags = nusage_spec::emit::reserved_flags();
         for arg in prompt.arguments.as_deref().unwrap_or_default() {
-            let flag_name = mcp_usage::kebab_case(&arg.name);
+            let flag_name =
+                nusage_spec::emit::unique_name(mcp_usage::kebab_case(&arg.name), &mut used_flags);
             if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
                 args_obj.insert(arg.name.clone(), parse_value_to_string_json(val));
             }
@@ -484,7 +486,7 @@ fn bind_mounted_tool_args(
     let mut args_obj = base_body;
     let root_schema = Value::Object(tool.input_schema.as_ref().clone());
     let (ordered, _) = mcp_usage::collect_tool_properties(&root_schema, &root_schema);
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     for (prop_name, prop_schema) in ordered {
         let flag_name =
             nusage_spec::emit::unique_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
@@ -624,20 +626,25 @@ fn coerce_item(text: &str, schema: &Value, root: &Value) -> Result<Value, String
 }
 
 fn coerce_scalar(text: &str, schema: &Value, root: &Value) -> Result<Value, String> {
-    match schema_primary_type(schema, root, 0) {
-        Some("integer") => text
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected integer, got `{text}`")),
-        Some("number") => text
-            .parse::<f64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected number, got `{text}`")),
-        Some("boolean") => text
-            .parse::<bool>()
-            .map(Value::Bool)
-            .map_err(|_| format!("expected boolean, got `{text}`")),
-        _ => Ok(Value::String(text.to_string())),
+    let ty = FlagType::from_schema(schema, root);
+    // A word has no type information. Prefer a matching typed literal over the text fallback.
+    for kind in ["int", "float", "bool"] {
+        if !ty.types.contains(&kind) {
+            continue;
+        }
+        let value = match kind {
+            "int" => text.parse::<i64>().ok().map(Value::from),
+            "float" => text.parse::<f64>().ok().map(Value::from),
+            _ => text.parse::<bool>().ok().map(Value::from),
+        };
+        if let Some(value) = value {
+            return Ok(value);
+        }
+    }
+    if ty.types.is_empty() || ty.types.contains(&"string") || ty.types.contains(&"datetime") {
+        Ok(Value::String(text.to_owned()))
+    } else {
+        Err(format!("expected {}, got `{text}`", ty.types.join(" or ")))
     }
 }
 
@@ -732,6 +739,17 @@ mod tests {
     }
 
     #[test]
+    fn mounted_scalar_unions_preserve_numbers_and_accept_text_in_either_order() {
+        for types in [json!(["string", "integer"]), json!(["integer", "string"])] {
+            let schema = json!({"type":types});
+            let parse =
+                |s: &str| coerce_parse_value(&ParseValue::String(s.into()), &schema).unwrap();
+            assert_eq!(parse("abc"), json!("abc"));
+            assert_eq!(parse("5"), json!(5));
+        }
+    }
+
+    #[test]
     fn coerce_parse_value_handles_complex_objects_arrays_and_nullables() {
         let obj_schema =
             json!({ "type": ["object", "null"], "properties": { "a": { "type": "integer" } } });
@@ -780,6 +798,7 @@ mod tests {
                         "PageOpts": {
                             "type": "object",
                             "properties": {
+                                "help": { "type": "string" },
                                 "maxResults": { "type": "integer" }
                             }
                         }
@@ -799,10 +818,13 @@ mod tests {
             "search-docs".to_string(),
             "--query".to_string(),
             "rust".to_string(),
+            "--help-2".to_string(),
+            "details".to_string(),
             "--max-results".to_string(),
             "25".to_string(),
         ];
         let bound = bind_mounted_tool_args(tool, &argv, Map::new()).unwrap();
+        assert_eq!(bound.get("help"), Some(&json!("details")));
         assert_eq!(bound.get("query"), Some(&json!("rust")));
         assert_eq!(bound.get("maxResults"), Some(&json!(25)));
     }

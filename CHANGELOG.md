@@ -55,6 +55,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus extract mcp` reads resource templates from snapshots using the protocol spelling `resourceTemplates`.
+- `nus extract graphql` reports the server’s introspection errors when no schema was returned.
+- `nus plan` treats the raw GraphQL `query` command as a mutation because it accepts arbitrary documents, including mutations.
+- GraphQL schemas allow null for nullable enum fields.
+- OpenAPI extraction resolves relative servers against the final document URL and warns when a local file supplies no origin for a relative server.
+- `nus extract openapi` warns about parameters with non-default serialization or a `content` declaration.
+- Extractors rename flags that would collide with Nushell’s `--help` and keep the original parameter names on the wire.
+- GraphQL clients accept native values for unknown custom scalars in bodies and decode JSON-like argument flags such as `JSONObject` and `jsonb`.
+- OpenAPI, OpenRPC and MCP flags accept scalar unions such as integer or string and offer open enum values as suggestions.
+  An OpenRPC parameter with `oneOf` of such types is now a flag instead of a part of the body.
+- GraphQL and Protobuf extraction reuse schema definitions for repeated and recursive input types and messages.
 - GraphQL and OpenRPC extraction errors hide URL and header credentials, including values repeated in an HTTP error response.
 - MCP and OpenRPC flag types and choices follow local JSON Schema references with Unicode and percent-encoded names.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.

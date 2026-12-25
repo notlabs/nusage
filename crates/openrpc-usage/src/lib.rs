@@ -465,7 +465,7 @@ fn build_method_nodes(
         r_cmd = r_cmd.prop_bool("streaming", true);
     }
 
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     let mut body_assigned = false;
 
     for (param_idx, raw_param) in method.params.iter().enumerate() {
@@ -638,7 +638,15 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
             {
                 return true;
             }
-            if kw == "oneOf" && non_null.len() > 1 {
+            if kw == "oneOf"
+                && non_null.len() > 1
+                && !non_null.iter().all(|b| {
+                    matches!(
+                        schema_primary_type(b, root, depth + 1),
+                        Some("string" | "boolean" | "integer" | "number")
+                    )
+                })
+            {
                 return true;
             }
         }
@@ -960,6 +968,7 @@ mod tests {
                     "paramStructure": "by-name",
                     "params": [
                         { "name": "active", "schema": { "type": "boolean" } },
+                        { "name": "id", "schema": { "oneOf": [{"type":"integer"},{"type":"string"}] } },
                         {
                             "name": "sessionId",
                             "required": true,
@@ -1007,6 +1016,12 @@ mod tests {
         .unwrap();
         let dir = std::env::temp_dir().join(format!("openrpc-usage-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        assert!(
+            out.spec
+                .contains(r#"flag ("oneof<int, string>")"--id <id>""#),
+            "{}",
+            out.spec
+        );
         let spec_path = dir.join("acp.usage.kdl");
         assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         std::fs::write(&spec_path, &out.spec).unwrap();

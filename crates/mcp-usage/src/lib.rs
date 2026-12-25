@@ -195,7 +195,7 @@ pub struct Catalog {
     #[serde(default)]
     pub resources: Vec<Resource>,
     /// Declared MCP resource templates (`resources/templates/list`).
-    #[serde(default)]
+    #[serde(default, alias = "resourceTemplates")]
     pub resource_templates: Vec<ResourceTemplate>,
     /// Declared MCP prompts (`prompts/list`).
     #[serde(default)]
@@ -408,8 +408,9 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
                 .arg(format!("prompts {sub_name}"))
                 .prop("kind", "prompt")
                 .prop("target", &prompt.name);
+            let mut used_flags = nusage_spec::emit::reserved_flags();
             for arg in prompt.arguments.as_deref().unwrap_or_default() {
-                let flag_name = kebab_case(&arg.name);
+                let flag_name = unique_name(kebab_case(&arg.name), &mut used_flags);
                 let placeholder = format!(
                     "{}_{}",
                     sub_name.replace('-', "_"),
@@ -585,7 +586,7 @@ fn build_tool_nodes(
 
     let mut has_complex = false;
     let mut complex_required = false;
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
 
     for (prop_name, prop_schema) in &props {
         let is_req = required_set.contains(prop_name);
@@ -825,6 +826,19 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn accepts_resource_templates_in_protocol_and_snapshot_spelling() {
+        for key in ["resourceTemplates", "resource_templates"] {
+            let cat: Catalog = serde_json::from_value(
+                json!({(key): [{"uriTemplate":"file:///{p}","name":"f"}], "nextCursor":"more"}),
+            )
+            .unwrap();
+            let out = transform(&cat, &Options::default()).unwrap();
+            assert!(out.spec.contains(r#"cmd "templates""#));
+            assert!(out.spec.contains(r#"cmd "read""#));
+        }
+    }
+
+    #[test]
     fn projects_mcp_tools_with_output_schema_and_annotations() {
         let input_schema = serde_json::from_value(json!({
             "type": "object",
@@ -832,6 +846,8 @@ mod tests {
             "properties": {
                 "query": { "type": "string", "description": "Search text" },
                 "active": { "type": "boolean" },
+                "help": { "type": "string" },
+                "id": { "anyOf": [{"type":"integer"},{"type":"string"}] },
                 "limit": { "type": "integer" },
                 "mode": { "type": "string", "enum": ["exact", "fuzzy"] }
             }
@@ -878,6 +894,10 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("search-pages"));
+        assert!(
+            out.spec
+                .contains(r#"flag ("oneof<int, string>")"--id <id>""#)
+        );
         assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         assert!(out.mcp.contains("transport \"stdio\""));
         assert!(
@@ -895,6 +915,8 @@ mod tests {
         )
         .unwrap();
         assert!(mounted.schemas.is_empty());
+        assert!(mounted.spec.contains("--help-2 <help_2>"));
+        assert!(out.mcp.contains(r#"arg "help" flag="help-2""#));
         assert!(mounted.spec.contains(r#"flag "--active""#));
         assert!(!mounted.spec.contains("schemas/"));
         let mounted_parsed: usage::Spec = mounted.spec.parse().expect("self-contained mount KDL");

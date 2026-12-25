@@ -169,6 +169,7 @@ fn schema_enum_values(schema: &Value, root: &Value, depth: usize) -> Vec<String>
             .filter_map(|v| match v {
                 Value::String(s) => Some(s.clone()),
                 Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
                 _ => None,
             })
             .collect();
@@ -177,6 +178,7 @@ fn schema_enum_values(schema: &Value, root: &Value, depth: usize) -> Vec<String>
         return match c {
             Value::String(s) => vec![s.clone()],
             Value::Number(n) => vec![n.to_string()],
+            Value::Bool(b) => vec![b.to_string()],
             _ => Vec::new(),
         };
     }
@@ -202,6 +204,108 @@ fn schema_enum_values(schema: &Value, root: &Value, depth: usize) -> Vec<String>
     Vec::new()
 }
 
+/// Scalar alternatives and completions for one flag value.
+#[derive(Default)]
+pub struct FlagType {
+    /// Whether the flag accepts multiple values.
+    pub repeated: bool,
+    /// Non-null scalar alternatives in schema order.
+    pub types: Vec<&'static str>,
+    choices: Vec<String>,
+    open: bool,
+}
+
+impl FlagType {
+    /// Read a parameter or its array elements from a locally bundled schema.
+    pub fn from_schema(schema: &Value, root: &Value) -> Self {
+        let repeated = schema_primary_type(schema, root, 0) == Some("array");
+        let item = if repeated {
+            schema_items(schema, root, 0).unwrap_or(schema)
+        } else {
+            schema
+        };
+        let mut flag = Self {
+            repeated,
+            choices: schema_enum_values(item, root, 0),
+            ..Self::default()
+        };
+        flag.collect(item, root, 0);
+        flag
+    }
+
+    fn collect(&mut self, schema: &Value, root: &Value, depth: usize) {
+        if depth >= 16 || schema_is_null_branch(schema, root, depth) {
+            return;
+        }
+        let resolved = resolve_ref(schema, root, depth);
+        if let Some(branches) = resolved
+            .get("anyOf")
+            .or_else(|| resolved.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            for branch in branches {
+                self.collect(branch, root, depth + 1);
+            }
+            return;
+        }
+        let fmt = schema_format(schema, root, depth);
+        let mut scalar = false;
+        let mut add = |ty: &str| {
+            let name = match ty {
+                "integer" => "int",
+                "number" => "float",
+                "boolean" => "bool",
+                "string" if fmt == Some("date-time") => "datetime",
+                "string" => "string",
+                _ => return,
+            };
+            scalar = true;
+            if !self.types.contains(&name) {
+                self.types.push(name);
+            }
+        };
+        if let Some(types) = resolved.get("type").and_then(Value::as_array) {
+            for ty in types.iter().filter_map(Value::as_str) {
+                add(ty);
+            }
+        } else {
+            add(schema_primary_type(resolved, root, depth).unwrap_or("string"));
+        }
+        // A list or an object doesn't fit in this flag, so its choices stay complete.
+        if scalar
+            && resolved.get("enum").is_none()
+            && resolved.get("const").is_none()
+            && resolved.get("allOf").is_none()
+        {
+            self.open = true;
+        }
+    }
+
+    /// Whether the flag takes any text, so that its type says nothing about the value.
+    pub fn is_text(&self) -> bool {
+        !self.repeated
+            && self.choices.is_empty()
+            && matches!(self.types.as_slice(), [] | ["string"])
+    }
+
+    /// Annotate a Usage argument or flag and attach its choices.
+    pub fn annotate(&self, mut node: Node) -> Node {
+        match self.types.as_slice() {
+            [] | ["string"] => (),
+            [single] => node = node.ty(*single),
+            types => node = node.ty(format!("oneof<{}>", types.join(", "))),
+        }
+        if !self.choices.is_empty() {
+            let mut choices = Node::new("choices").args(&self.choices);
+            if self.open {
+                choices = choices.prop_bool("strict", false);
+            }
+            node.push(choices);
+        }
+        node
+    }
+}
+
 /// Emit a flag for a scalar or a repeated scalar in a protocol client.
 pub fn schema_flag(
     schema: &Value,
@@ -211,12 +315,9 @@ pub fn schema_flag(
     mount: bool,
     desc: Option<String>,
 ) -> Node {
-    let ty_str = schema_primary_type(schema, root, 0);
-    let is_array = ty_str == Some("array");
-    let is_bool = ty_str == Some("boolean");
-
+    let ty = FlagType::from_schema(schema, root);
     // Mounted argv preserves absence, while a Nu switch defaults to false.
-    if mount && is_bool && !required {
+    if mount && !ty.repeated && ty.types == ["bool"] && !required {
         let mut f = Node::new("flag").arg(format!("--{flag_name}"));
         if let Some(h) = desc {
             f = f.prop("help", h);
@@ -225,45 +326,15 @@ pub fn schema_flag(
     }
 
     let placeholder = flag_name.replace('-', "_");
-    let item_schema = if is_array {
-        schema_items(schema, root, 0).unwrap_or(schema)
-    } else {
-        schema
-    };
-    let item_ty = if is_array {
-        schema_primary_type(item_schema, root, 0)
-    } else {
-        ty_str
-    };
-    let item_fmt = schema_format(item_schema, root, 0);
-    let ty_annot = match (item_ty, item_fmt) {
-        (Some("integer"), _) => Some("int"),
-        (Some("number"), _) => Some("float"),
-        (Some("boolean"), _) => Some("bool"),
-        (Some("string") | None, Some("date-time")) => Some("datetime"),
-        _ => None,
-    };
-
-    let mut f = Node::new("flag").arg(format!("--{flag_name} <{placeholder}>"));
-    if let Some(t) = ty_annot {
-        f = f.ty(t);
-    }
+    let mut f = ty.annotate(Node::new("flag").arg(format!("--{flag_name} <{placeholder}>")));
     if required {
         f = f.prop_bool("required", true);
     }
-    if is_array {
+    if ty.repeated {
         f = f.prop_bool("var", true);
     }
     if let Some(h) = desc {
         f = f.prop("help", h);
-    }
-    let vals = schema_enum_values(item_schema, root, 0);
-    if !vals.is_empty() {
-        let mut c = Node::new("choices");
-        for v in vals {
-            c = c.arg(v);
-        }
-        f.push(c);
     }
     f
 }
