@@ -475,24 +475,21 @@ fn select_in(
     let replays = !matches!(cache_mode.as_deref(), Some("off" | "write-only"));
 
     let (format, objects, pipeline, schema, selector_args, output_name) = match contract.output {
-        Some(out) => match out.decoder {
-            Decoder::From { format, objects } => (
-                Some(format),
+        Some(out) => {
+            let pipeline = output_pipeline(&out).map_err(unread)?;
+            let (format, objects) = match out.decoder {
+                Decoder::From { format, objects } => (Some(format), objects),
+                Decoder::Pipeline(_) => (None, false),
+            };
+            (
+                format,
                 objects,
-                None,
+                pipeline,
                 out.schema,
                 out.args,
                 Some(out.name),
-            ),
-            Decoder::Pipeline(pipe) => (
-                None,
-                false,
-                Some(pipe),
-                out.schema,
-                out.args,
-                Some(out.name),
-            ),
-        },
+            )
+        }
         None => (None, false, None, None, Vec::new(), None),
     };
 
@@ -914,6 +911,43 @@ fn resolve_depends_facade(
         current = dep_task;
     }
     Ok(None)
+}
+
+/// Schema validation restores its own types and plain formats run in the caller's Nushell.
+/// Only custom readers and annotated conversions need a separate pipeline.
+fn output_pipeline(out: &Structured) -> Result<Option<String>, String> {
+    let without_null = matches!(
+        &out.decoder,
+        Decoder::From { format, .. } if matches!(format.as_str(), "csv" | "tsv" | "toml")
+    );
+    // A reader gives bytes where its format has them, and `into binary` can't read the list of numbers that others print.
+    // CSV, TSV and TOML have no null. Nushell prints it as text, which is no date or size, so a value that may be null stays as it is.
+    let conversions: Vec<_> = out
+        .conversions
+        .iter()
+        .filter(|c| c.ty != "binary" && !(without_null && !c.nullable.is_empty()))
+        .cloned()
+        .collect();
+    if out.schema.is_some() || (out.fills.is_empty() && conversions.is_empty()) {
+        return Ok(match &out.decoder {
+            Decoder::Pipeline(pipe) => Some(pipe.clone()),
+            Decoder::From { .. } => None,
+        });
+    }
+    let mut stages =
+        crate::binary::decode_pipeline(&out.decoder, out.framing, &out.fills, &conversions)
+            .map_err(|why| why.to_string())?;
+    // Keep the strict JSON reader of mise-run.nu when the annotation adds stages.
+    if out.decoder.is_json()
+        && let Some(nusage_nu::Expr::Call { args, .. }) = stages.first_mut()
+    {
+        args.push(nusage_nu::Expr::Str("--strict".into()));
+    }
+    let code = nusage_nu::print(&nusage_nu::Module {
+        preamble: vec![nusage_nu::Stmt::Pipeline(stages)],
+        items: vec![],
+    });
+    Ok(Some(code.trim_end().to_owned()))
 }
 
 fn decode_text_as_json(format: &str, text: &str) -> Result<Value, String> {

@@ -1111,8 +1111,15 @@ fn check_program_syntax(
     let working_set = &prog.working_set;
     let content_start = prog.base_offset + prog.preamble_len;
     let mut errors = Vec::new();
+    let mut missing_modules = BTreeSet::new();
     for err in &working_set.parse_errors {
         let span = err.span();
+        // Both module lookup and `use` can report the same missing import.
+        if matches!(err, nu_protocol::ParseError::ModuleNotFound(..))
+            && !missing_modules.insert((span.start, span.end))
+        {
+            continue;
+        }
         let message = match err {
             nu_protocol::ParseError::ModuleNotFound(_, name) => {
                 format!("Module `{name}` not found.")

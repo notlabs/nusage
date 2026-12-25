@@ -26,9 +26,7 @@ use crate::client_common::{
     rpc_call_value,
 };
 
-fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
-    LabeledError::new(msg.into()).with_label("this call", span)
-}
+use super::err_at;
 
 #[allow(clippy::result_large_err)]
 fn jsonl_byte_stream<T: serde::Serialize + Send + 'static>(

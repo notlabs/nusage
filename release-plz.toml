@@ -1,8 +1,6 @@
-# The crates share the repository and are never published: git tags are the version
-# authority. `release-plz update` (`mise run release`) bumps the versions and writes
-# nusage's changelog from the commits since the last tag, to commit; `release-plz release`
-# in release.yml then tags that version and creates its GitHub release, as a draft that
-# build.yml publishes with the binaries for Linux x86_64.
+# Git tags track the shared version of these unpublished crates.
+# `mise run release` bumps the versions and puts the handwritten notes under the new version.
+# After that commit reaches main, release.yml tags it and drafts the release for build.yml.
 [workspace]
 git_only = true
 publish = false
@@ -19,3 +17,7 @@ git_tag_name = "v{{ version }}"
 git_release_enable = true
 git_release_name = "v{{ version }}"
 git_release_draft = true
+
+# Release-plz inserts this heading above the handwritten notes under Unreleased.
+[changelog]
+body = '## [{{ version }}]{% if release_link %}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}'

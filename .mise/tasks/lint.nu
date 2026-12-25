@@ -18,7 +18,7 @@ let workflows = if (in-actions) {
 } else {
     ^jactionlint | complete
 }
-print --no-newline $workflows.stdout
+print --no-newline $workflows.stdout $workflows.stderr
 if $workflows.exit_code != 0 {
     $failed = $failed | append "jactionlint"
 }

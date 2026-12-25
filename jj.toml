@@ -3,9 +3,8 @@
 [templates]
 commit_trailers = 'if(!trailers.contains_key("Change-Id"), "Change-Id: " ++ change_id ++ "\n")'
 
-# The formatters, as `jj fix` runs them on the changes themselves: each reads a file on
-# standard input and writes it formatted. The lint runs `jj fix` over every file, and what it
-# changes was not formatted.
+# Each formatter reads a file from standard input and writes it formatted for `jj fix`.
+# The lint checks Rust formatting with `cargo fmt --check`.
 [fix.tools.rustfmt]
 command = ["rustfmt", "--edition", "2024"]
 patterns = ["glob:'**/*.rs'"]
@@ -21,10 +20,6 @@ patterns = [
 # Not `.taplo.toml`, which holds only the schemas `taplo check` validates against.
 command = ["taplo", "fmt", "--no-auto-config", "-"]
 patterns = ["glob:'**/*.toml'"]
-
-[fix.tools.gofmt]
-command = ["gofmt"]
-patterns = ["glob:'**/*.go'"]
 
 [fix.tools.ryl]
 command = ["ryl", "format", "--stdin-filename", "$path", "-"]

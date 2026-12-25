@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
-    unique_name as unique_flag_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, json_output, kebab_case, one_line,
+    render_nodes, set_dialect, unique_name as unique_flag_name,
 };
+use nusage_spec::schema_flag::{resolve_ref, schema_flag, schema_primary_type};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use usage_rs::{Args, Run};
@@ -92,20 +93,16 @@ impl Run for CliArgs {
 /// Load an OpenRPC or CDP JSON document from file or live URL and transform it according to `args`.
 pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     let document: Value = if let Some(url) = &args.url {
-        let client = reqwest::blocking::Client::new();
-        let mut req = client.get(url);
-        for raw in &args.header {
-            let (k, v) = parse_header(raw)?;
-            req = req.header(k, v);
-        }
-        let resp = req.send().map_err(|err| format!("fetch {url}: {err}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("fetch {url}: HTTP {status}\n{body}"));
-        }
-        resp.json()
-            .map_err(|err| format!("fetch {url}: invalid JSON: {err}"))?
+        nusage_spec::fetch::fetch("fetch OpenRPC document", url, &args.header, |url| {
+            reqwest::blocking::Client::new().get(url)
+        })?
+        .json()
+        .map_err(|err| {
+            format!(
+                "fetch OpenRPC document: invalid JSON: {}",
+                err.without_url()
+            )
+        })?
     } else if let Some(path) = &args.document {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -288,13 +285,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     if let Some(framing) = &options.framing {
         rpc_nodes.push(Node::new("framing").arg(framing));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            rpc_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            rpc_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    rpc_nodes.extend(auth_nodes(&options.auths));
 
     let mut schemas = BTreeMap::new();
     let mut tree = CmdGroup::default();
@@ -363,10 +354,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
         let bundled = bundle_schema(effective_doc, &raw_schema, &ev.name)?;
         let schema_path = format!("schemas/{slug}.schema.json");
         schemas.insert(schema_path.clone(), bundled);
-        let mut out = Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true);
+        let mut out = json_output();
         out.push(Node::new("schema").prop("file", &schema_path));
         s_ev.push(out);
 
@@ -477,7 +465,7 @@ fn build_method_nodes(
         r_cmd = r_cmd.prop_bool("streaming", true);
     }
 
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     let mut body_assigned = false;
 
     for (param_idx, raw_param) in method.params.iter().enumerate() {
@@ -523,21 +511,13 @@ fn build_method_nodes(
         let bundled = bundle_schema(root, &cd.schema, &method.name)?;
         let schema_path = format!("schemas/{slug}.schema.json");
         schemas.insert(schema_path.clone(), bundled);
-        let mut out = Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true);
+        let mut out = json_output();
         if !method.streaming {
             out.push(Node::new("schema").prop("file", &schema_path));
         }
         s_cmd.push(out);
     } else if !method.notification {
-        s_cmd.push(
-            Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .prop_bool("default", true),
-        );
+        s_cmd.push(json_output());
     }
 
     let mut o_cmd = Node::new("cmd").arg(&leaf_name);
@@ -588,26 +568,9 @@ fn build_method_nodes(
     Ok((s_cmd, r_cmd, Some(o_cmd), e_cmd))
 }
 
-fn resolve_local_def<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
-    let mut cur = schema;
-    for _ in 0..16 {
-        let Some(reference) = cur.get("$ref").and_then(Value::as_str) else {
-            break;
-        };
-        let Some(def_key) = reference.strip_prefix("#/$defs/") else {
-            break;
-        };
-        let Some(next) = root.get("$defs").and_then(|d| d.get(def_key)) else {
-            break;
-        };
-        cur = next;
-    }
-    cur
-}
-
 fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
-    let effective = resolve_local_def(schema, schema);
-    let kind = if schema_primary_type(effective, schema) == Some("array") {
+    let effective = resolve_ref(schema, schema, 0);
+    let kind = if schema_primary_type(effective, schema, 0) == Some("array") {
         "JSON array"
     } else {
         "JSON object"
@@ -632,121 +595,13 @@ fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -
 }
 
 fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
-    let effective = resolve_local_def(schema, schema);
-    let ty_str = schema_primary_type(effective, schema);
-    let is_array = ty_str == Some("array");
-    let is_bool = ty_str == Some("boolean");
-
-    if is_bool && !cd.required {
-        let mut f = Node::new("flag").arg(format!("--{flag_name}"));
-        if let Some(h) = cd
-            .summary
-            .as_deref()
-            .or(cd.description.as_deref())
-            .map(one_line)
-            .filter(|s| !s.is_empty())
-        {
-            f = f.prop("help", h);
-        }
-        return f;
-    }
-
-    let placeholder = flag_name.replace('-', "_");
-    let item_ty = if is_array {
-        effective
-            .get("items")
-            .map(|it| resolve_local_def(it, schema))
-            .and_then(|it| schema_primary_type(it, schema))
-    } else {
-        ty_str
-    };
-    let ty_annot = match item_ty {
-        Some("integer") => Some("int"),
-        Some("number") => Some("float"),
-        Some("boolean") => Some("bool"),
-        Some("string")
-            if !is_array
-                && effective.get("format").and_then(Value::as_str) == Some("date-time") =>
-        {
-            Some("datetime")
-        }
-        _ => None,
-    };
-
-    let mut f = Node::new("flag").arg(format!("--{flag_name} <{placeholder}>"));
-    if let Some(t) = ty_annot {
-        f = f.ty(t);
-    }
-    if cd.required {
-        f = f.prop_bool("required", true);
-    }
-    if is_array {
-        f = f.prop_bool("var", true);
-    }
-    if let Some(h) = cd
+    let help = cd
         .summary
         .as_deref()
         .or(cd.description.as_deref())
         .map(one_line)
-        .filter(|s| !s.is_empty())
-    {
-        f = f.prop("help", h);
-    }
-    let enum_holder = if is_array {
-        effective
-            .get("items")
-            .map(|it| resolve_local_def(it, schema))
-            .unwrap_or(effective)
-    } else {
-        effective
-    };
-    if let Some(arr) = enum_holder.get("enum").and_then(Value::as_array) {
-        let vals: Vec<String> = arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !vals.is_empty() {
-            let mut c = Node::new("choices");
-            for v in vals {
-                c = c.arg(v);
-            }
-            f.push(c);
-        }
-    }
-    f
-}
-
-fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a str> {
-    schema_primary_type_depth(schema, root, 0)
-}
-
-fn schema_primary_type_depth<'a>(
-    schema: &'a Value,
-    root: &'a Value,
-    depth: usize,
-) -> Option<&'a str> {
-    if depth >= 16 {
-        return None;
-    }
-    let schema = resolve_local_def(schema, root);
-    match schema.get("type") {
-        Some(Value::String(s)) if s != "null" => Some(s.as_str()),
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
-        _ => schema
-            .get("anyOf")
-            .or_else(|| schema.get("oneOf"))
-            .or_else(|| schema.get("allOf"))
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .filter_map(|s| schema_primary_type_depth(s, root, depth + 1))
-                    .find(|t| *t != "null")
-            }),
-    }
+        .filter(|s| !s.is_empty());
+    schema_flag(schema, schema, flag_name, cd.required, false, help)
 }
 
 fn is_complex_schema(schema: &Value) -> bool {
@@ -757,7 +612,7 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
     if depth >= 16 {
         return false;
     }
-    let effective = resolve_local_def(schema, root);
+    let effective = resolve_ref(schema, root, 0);
     if effective.get("properties").is_some() {
         return true;
     }
@@ -773,7 +628,7 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
             let non_null: Vec<&Value> = branches
                 .iter()
                 .filter(|b| {
-                    let b = resolve_local_def(b, root);
+                    let b = resolve_ref(b, root, 0);
                     !matches!(b.get("type"), Some(Value::String(s)) if s == "null")
                 })
                 .collect();
@@ -783,18 +638,26 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
             {
                 return true;
             }
-            if kw == "oneOf" && non_null.len() > 1 {
+            if kw == "oneOf"
+                && non_null.len() > 1
+                && !non_null.iter().all(|b| {
+                    matches!(
+                        schema_primary_type(b, root, depth + 1),
+                        Some("string" | "boolean" | "integer" | "number")
+                    )
+                })
+            {
                 return true;
             }
         }
     }
-    match schema_primary_type(effective, root) {
+    match schema_primary_type(effective, root, 0) {
         Some("object") => true,
         Some("array") => effective
             .get("items")
-            .map(|it| resolve_local_def(it, root))
+            .map(|it| resolve_ref(it, root, 0))
             .is_some_and(|it| {
-                matches!(schema_primary_type(it, root), Some("object" | "array"))
+                matches!(schema_primary_type(it, root, 0), Some("object" | "array"))
                     || is_complex_schema_depth(it, root, depth + 1)
             }),
         _ => false,
@@ -875,35 +738,10 @@ fn default_schema() -> Value {
 }
 
 fn resolve_pointer<'a>(root: &'a Value, reference: &str, at: &str) -> Result<&'a Value, Error> {
-    let Some(pointer) = reference.strip_prefix('#') else {
-        return Err(Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        });
-    };
-    if pointer.is_empty() {
-        return Ok(root);
-    }
-    let Some(rest) = pointer.strip_prefix('/') else {
-        return Err(Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        });
-    };
-    let mut cur = root;
-    for raw_seg in rest.split('/') {
-        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
-        cur = match cur {
-            Value::Object(map) => map.get(&seg),
-            Value::Array(arr) => seg.parse::<usize>().ok().and_then(|i| arr.get(i)),
-            _ => None,
-        }
-        .ok_or_else(|| Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        })?;
-    }
-    Ok(cur)
+    nusage_spec::schema_flag::resolve_pointer(root, reference).ok_or_else(|| Error::Reference {
+        at: at.to_string(),
+        reference: reference.to_string(),
+    })
 }
 
 fn resolve_method(root: &Value, raw: &Value) -> Result<MethodObj, Error> {
@@ -972,9 +810,7 @@ fn bundle_schema(root: &Value, schema: &Value, at: &str) -> Result<Value, Error>
     let mut visiting = BTreeSet::new();
     let mut rewritten = rewrite_refs(root, schema, schema, at, &mut defs, &mut visiting)?;
     if let Some(obj) = rewritten.as_object_mut() {
-        obj.entry("$schema".to_string()).or_insert_with(|| {
-            Value::String("https://json-schema.org/draft/2020-12/schema".into())
-        });
+        set_dialect(obj);
         if !defs.is_empty() {
             if let Some(Value::Object(existing)) = obj.remove("$defs") {
                 for (k, v) in existing {
@@ -1000,7 +836,7 @@ fn rewrite_refs(
             let mut out = Map::new();
             if let Some(Value::String(reference)) = map.get("$ref") {
                 if let Some(def_name) = reference.strip_prefix("#/components/schemas/") {
-                    let clean_key = def_name
+                    let clean_key = nusage_spec::schema_flag::percent_decode(def_name)
                         .replace("~1", "_")
                         .replace("~0", "_")
                         .replace('/', "_");
@@ -1012,7 +848,7 @@ fn rewrite_refs(
                     }
                     out.insert("$ref".into(), Value::String(format!("#/$defs/{clean_key}")));
                 } else if let Some(def_name) = reference.strip_prefix("#/$defs/") {
-                    let clean_key = def_name
+                    let clean_key = nusage_spec::schema_flag::percent_decode(def_name)
                         .replace("~1", "_")
                         .replace("~0", "_")
                         .replace('/', "_");
@@ -1131,6 +967,8 @@ mod tests {
                     "summary": "Send a prompt turn to an active ACP session",
                     "paramStructure": "by-name",
                     "params": [
+                        { "name": "active", "schema": { "type": "boolean" } },
+                        { "name": "id", "schema": { "oneOf": [{"type":"integer"},{"type":"string"}] } },
                         {
                             "name": "sessionId",
                             "required": true,
@@ -1178,7 +1016,14 @@ mod tests {
         .unwrap();
         let dir = std::env::temp_dir().join(format!("openrpc-usage-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        assert!(
+            out.spec
+                .contains(r#"flag ("oneof<int, string>")"--id <id>""#),
+            "{}",
+            out.spec
+        );
         let spec_path = dir.join("acp.usage.kdl");
+        assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         std::fs::write(&spec_path, &out.spec).unwrap();
         for (rel, schema) in &out.schemas {
             std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();
@@ -1513,6 +1358,15 @@ mod tests {
     }
 
     #[test]
+    fn encoded_references_still_resolve_after_bundling() {
+        let doc = json!({"components":{"schemas":{"café":{"type":"integer"}}}});
+        let schema = json!({"$ref":"#/components/schemas/caf%C3%A9"});
+        let bundled = bundle_schema(&doc, &schema, "lookup").unwrap();
+        assert_eq!(schema_primary_type(&bundled, &bundled, 0), Some("integer"));
+        assert_eq!(bundled["$defs"]["café"]["type"], "integer");
+    }
+
+    #[test]
     fn guards_recursive_combinator_schemas_without_stack_overflow() {
         let recursive = json!({
             "$defs": {
@@ -1522,7 +1376,7 @@ mod tests {
             },
             "$ref": "#/$defs/Node"
         });
-        assert_eq!(schema_primary_type(&recursive, &recursive), None);
+        assert_eq!(schema_primary_type(&recursive, &recursive, 0), None);
 
         let doc = json!({
             "openrpc": "1.3.2",

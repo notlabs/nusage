@@ -245,10 +245,6 @@ fn nested_file_tasks_reopen_with_their_implicit_command_prefix() {
 
 #[test]
 fn live_alias_and_saved_snapshot_agree_without_running_mise_tasks() {
-    if Command::new("mise").arg("--version").output().is_err() {
-        assert!(std::env::var("CI").as_deref() != Ok("true"));
-        return;
-    }
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     std::fs::write(

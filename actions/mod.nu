@@ -61,35 +61,6 @@ export def annotate [
     print $"($command)::($message | encode-message)"
 }
 
-# The hunks of a unified diff: the lines each starts at and covers in the first file, and its
-# text.
-export def hunks [diff: string]: nothing -> table<line: int, end: int, body: string> {
-    mut hunks = []
-    for line in ($diff | lines) {
-        let header = $line | parse --regex '^@@ -(?<line>\d+)(?:,(?<count>\d+))? '
-        if ($header | is-not-empty) {
-            let start = $header.0.line | into int
-            let count = if ($header.0.count | is-empty) {
-                1
-            } else {
-                $header.0.count | into int
-            }
-            $hunks = $hunks | append {line: $start, end: ($start + ([$count 1] | math max) - 1), body: ""}
-        } else if ($hunks | is-not-empty) {
-            $hunks = $hunks | update ($hunks | length | $in - 1) {|hunk| $hunk | update body ($hunk.body + $line + "\n") }
-        }
-    }
-    $hunks
-}
-
-# A unified diff from a file to what it should be, as an error on the file's lines per hunk,
-# the hunk as the message.
-export def annotate-diff [file: string, title: string, diff: string] {
-    for hunk in (hunks $diff) {
-        annotate error $hunk.body --file $file --line $hunk.line --end-line $hunk.end --title $title
-    }
-}
-
 # A section of the log under its title, folded in Actions from here to `group-end`; a plain
 # heading elsewhere. A pair rather than a closure, so the section can go on changing the
 # task's variables.

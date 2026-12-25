@@ -66,6 +66,40 @@ fn stateful_stdio_jsonrpc_reuses_persistent_process_across_calls() {
     assert!(pool.block_on(pool.rpc.sessions()).is_empty());
 }
 
+// Read the TLS handshake record type and close before negotiating a session.
+async fn tls_probe() -> (SocketAddr, tokio::task::JoinHandle<u8>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_u8().await.unwrap()
+        }),
+    )
+}
+
+#[test]
+fn secure_websockets_start_tls_for_plain_and_rpc_connections() {
+    let pool = ClientPool::one_shot().unwrap();
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    pool.block_on(async {
+        let (addr, probe) = tls_probe().await;
+        let key = WsKey {
+            url: format!("wss://{addr}"),
+            headers: BTreeMap::new(),
+        };
+        assert!(pool.ws.send_text(&key, "hello".into()).await.is_err());
+        assert_eq!(probe.await.unwrap(), 22);
+
+        let (addr, probe) = tls_probe().await;
+        let target = RpcTarget::ws(format!("wss://{addr}"), BTreeMap::new());
+        assert!(pool.rpc.call(&target, "hello", json!({})).await.is_err());
+        assert_eq!(probe.await.unwrap(), 22);
+    });
+}
+
 #[test]
 fn websocket_pool_and_jsonrpc_over_ws_work_live() {
     let pool = ClientPool::new().unwrap();
@@ -287,6 +321,28 @@ impl tonic::codegen::Service<http::Request<tonic::body::Body>> for DynamicEchoTo
 }
 
 #[test]
+fn grpc_https_starts_tls_and_reports_the_connection_failure() {
+    let pool = ClientPool::new().unwrap();
+    pool.block_on(async {
+        let (addr, probe) = tls_probe().await;
+        let error = pool
+            .grpc
+            .reflect_descriptor_set(&format!("https://{addr}"), &BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("transport error: "), "{error}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe)
+                .await
+                .unwrap()
+                .unwrap(),
+            22
+        );
+    });
+}
+
+#[test]
 fn dynamic_grpc_unary_and_server_streaming_work_live() {
     let bytes = echo_descriptor_bytes();
     let dir = std::env::temp_dir().join(format!("nusage-grpc-live-{}", std::process::id()));
@@ -359,6 +415,183 @@ fn dynamic_grpc_unary_and_server_streaming_work_live() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Run with a private environment so concurrent tests keep their normal timeouts.
+#[cfg(unix)]
+fn with_short_request_timeout(test: &str, run: impl FnOnce()) {
+    if std::env::var("NUSAGE_REQUEST_TIMEOUT").as_deref() == Ok("250ms") {
+        return run();
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env("NUSAGE_REQUEST_TIMEOUT", "250ms")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_discovery_times_out_on_silent_servers() {
+    with_short_request_timeout("mcp_discovery_times_out_on_silent_servers", || {
+        let pool = ClientPool::new().unwrap();
+        let server = |script: &str| McpTarget::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into(), "s3cret".into()],
+        };
+        let silent = server("while read -r line; do :; done");
+        let initialized = server(
+            r#"read -r line
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"silent","version":"1"}}}'
+while read -r line; do :; done"#,
+        );
+        pool.block_on(async {
+            let check = |error: nusage_client::Error, operation: &str| {
+                let message = error.to_string();
+                assert!(
+                    message.contains(operation) && message.contains("NUSAGE_REQUEST_TIMEOUT"),
+                    "{message}"
+                );
+                assert!(!message.contains("s3cret"));
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                check(
+                    pool.mcp
+                        .call_tool(&silent, "x", json!({}))
+                        .await
+                        .unwrap_err(),
+                    "initialize",
+                );
+                check(
+                    pool.mcp.introspect(&initialized).await.unwrap_err(),
+                    "catalog",
+                );
+                check(
+                    pool.mcp.list_resources(&initialized).await.unwrap_err(),
+                    "resources/list",
+                );
+            })
+            .await
+            .unwrap();
+        });
+    });
+}
+
+/// A bridge that started with a short limit still waits for a server's slow lists, and the caller stops at its own limit.
+#[cfg(unix)]
+#[test]
+fn mcp_lists_through_a_bridge_use_the_callers_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
+
+    with_short_request_timeout(
+        "mcp_lists_through_a_bridge_use_the_callers_deadline",
+        || {
+            let base =
+                std::env::temp_dir().join(format!("nusage-mcp-limit-{}", std::process::id()));
+            let state = base.join("state");
+            let endpoints = state.join("endpoints");
+            std::fs::create_dir_all(&endpoints).unwrap();
+            for dir in [&state, &endpoints] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let target = McpTarget::Stdio {
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"answer() { echo "{\"jsonrpc\":\"2.0\",\"id\":$1,\"result\":$2}"; }
+read -r line
+answer 0 '{"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"slow","version":"1"}}'
+while read -r line; do
+  id=$(expr "$line" : '.*"id":\([0-9]*\)')
+  case "$line" in
+    *'"resources/list"'*) sleep 1; answer "$id" '{"resources":[{"uri":"demo://slow","name":"slow"}]}' ;;
+    *'"resources/templates/list"'*) answer "$id" '{"resourceTemplates":[]}' ;;
+  esac
+done"#
+                        .into(),
+                ],
+            };
+            let spec = BridgeSpec::Mcp {
+                target: target.clone(),
+                name: None,
+                cwd: None,
+            };
+            let supervisor = PitchforkSupervisor::new(
+                state,
+                "nusage-test",
+                "5m",
+                std::path::PathBuf::from("nus"),
+            );
+            let pool = ClientPool::with_supervisor(supervisor, SupervisorMode::Pitchfork).unwrap();
+            pool.block_on(async {
+                let bridge = start_mcp(
+                    target.clone(),
+                    Arc::new(|_: &nusage_client::mcp::Introspected| String::new()),
+                    BridgeConfig {
+                        endpoint_file: Some(endpoints.join(format!("{}.json", spec.daemon_name()))),
+                        handle_signals: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let error = pool.mcp_list_resources(&target).await.unwrap_err();
+                let error = error.to_string();
+                assert!(error.contains("NUSAGE_REQUEST_TIMEOUT"), "{error}");
+                // A caller that waits longer than the bridge's own limit.
+                let catalog: serde_json::Value = reqwest::Client::new()
+                    .get(format!("{}/catalog", bridge.endpoint.url))
+                    .bearer_auth(bridge.endpoint.token.as_deref().unwrap())
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(catalog["resources"][0]["name"], "slow");
+                bridge.shutdown().await.unwrap();
+            });
+            std::fs::remove_dir_all(&base).unwrap();
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_bridge_uses_the_callers_deadline() {
+    with_short_request_timeout("rpc_bridge_uses_the_callers_deadline", || {
+        let pool = ClientPool::new().unwrap();
+        let target = RpcTarget::Stdio {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"read -r line; sleep 1; echo '{"id":1,"result":42}'; read -r line"#.into(),
+            ],
+            framing: Framing::Ndjson,
+        };
+        pool.block_on(async {
+            let bridge = start_rpc(
+                target,
+                BridgeConfig {
+                    handle_signals: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let peer = RpcTarget::Http {
+                url: format!("{}/rpc", bridge.endpoint.url),
+                headers: bearer_headers(bridge.endpoint.token.as_deref()),
+            };
+            let caller = pool.rpc.with_request_timeout(Some(Duration::from_secs(5)));
+            assert_eq!(caller.call(&peer, "slow", json!({})).await.unwrap(), 42);
+            bridge.shutdown().await.unwrap();
+        });
+    });
 }
 
 #[cfg(unix)]
@@ -1221,6 +1454,46 @@ fn bridge_detects_upstream_disconnect_and_exits_cleanly() {
         "bridge did not exit after upstream WS closed"
     );
     exited.unwrap().unwrap();
+}
+
+#[test]
+fn rpc_rejects_server_requests_and_keeps_the_event() {
+    let pool = ClientPool::new().unwrap();
+    pool.block_on(async {
+        for omit_jsonrpc in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await.unwrap().unwrap();
+                ws.send(WsMessage::Text(r#"{"method":"ask","id":"server"}"#.into()))
+                    .await
+                    .unwrap();
+                let reply = ws.next().await.unwrap().unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(&reply.into_data()).unwrap();
+                assert_eq!(reply["id"], "server");
+                assert_eq!(reply["error"]["code"], -32601);
+                assert_eq!(reply.get("jsonrpc").is_none(), omit_jsonrpc);
+                ws.send(WsMessage::Text(r#"{"id":1,"result":42}"#.into()))
+                    .await
+                    .unwrap();
+            });
+            let target = RpcTarget::Ws {
+                url: format!("ws://{addr}"),
+                headers: BTreeMap::new(),
+                omit_jsonrpc,
+            };
+            let conn = pool.rpc.connect(&target).await.unwrap();
+            let value = conn
+                .request_with_timeout("start", json!({}), None, Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            assert_eq!(value, 42);
+            assert_eq!(conn.events_since(0, None, None, 1).await[0].method, "ask");
+            server.await.unwrap();
+        }
+    });
 }
 
 #[test]
@@ -2857,7 +3130,8 @@ fn ws_bridge_multi_frame_recv_honors_per_frame_timeout_across_total_duration() {
             },
             BridgeConfig {
                 listen: "127.0.0.1:0".into(),
-                idle_timeout: Some(Duration::from_secs(60)),
+                // The bridge must stay alive for the full receive, even across idle checks.
+                idle_timeout: Some(Duration::from_secs(3)),
                 endpoint_file: None,
                 handle_signals: false,
                 require_auth: true,
@@ -4323,99 +4597,15 @@ function extract_id(line) {{
 
 #[test]
 fn ws_pool_preserves_collected_frames_when_subsequent_transport_error_occurs() {
-    use base64::Engine as _;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    fn sha1(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [
-            0x6745_2301,
-            0xEFCD_AB89,
-            0x98BA_DCFE,
-            0x1032_5476,
-            0xC3D2_E1F0,
-        ];
-        let mut msg = data.to_vec();
-        let bit_len = (data.len() as u64) * 8;
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                    _ => (b ^ c ^ d, 0xCA62_C1D6),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
+    use tokio::io::AsyncWriteExt;
     let pool = ClientPool::new().unwrap();
     let addr: SocketAddr = pool.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut ws_key = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("sec-websocket-key")
-                {
-                    ws_key = v.trim().to_string();
-                }
-            }
-            let accept_src = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let accept =
-                base64::engine::general_purpose::STANDARD.encode(sha1(accept_src.as_bytes()));
-            let handshake = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            let stream = reader.get_mut();
-            stream.write_all(handshake.as_bytes()).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let stream = ws.get_mut();
             // 1. Valid server text frame: FIN=1, opcode=1 ("before-err")
             let payload = b"before-err";
             let mut frame = vec![0x81u8, payload.len() as u8];
@@ -5310,7 +5500,7 @@ fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
 
     let renderer = Arc::new(|_intro: &nusage_client::mcp::Introspected| "cmd \"demo\"\n".into());
 
-    // 1. Idle timeout exits promptly even while an active `/catalog` request is stalled on upstream.
+    // 1. A `/catalog` request stalled on upstream holds the bridge only as long as its client waits.
     pool.block_on(async {
         let running = start_mcp(
             McpTarget::Http {
@@ -5340,21 +5530,19 @@ fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
             .await
             .expect("upstream tools/list should be entered");
 
-        let started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3), running.wait())
-            .await
-            .expect("bridge with stalled /catalog must exit promptly on idle timeout")
-            .unwrap();
+        let stopped = running.wait();
+        tokio::pin!(stopped);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "idle shutdown took {:?}",
-            started.elapsed()
+            tokio::time::timeout(Duration::from_millis(600), &mut stopped)
+                .await
+                .is_err(),
+            "a bridge must outlive its idle timeout while a client waits for /catalog"
         );
-        let cat_res = tokio::time::timeout(Duration::from_secs(2), cat_task)
+        cat_task.abort();
+        tokio::time::timeout(Duration::from_secs(3), stopped)
             .await
-            .expect("active /catalog client must not hang after bridge shutdown")
+            .expect("bridge must exit once the client of a stalled /catalog is gone")
             .unwrap();
-        assert!(cat_res.is_err(), "stalled /catalog should fail on shutdown");
     });
 
     // 2. Explicit shutdown also completes promptly while `/usage.kdl` is stalled on upstream.

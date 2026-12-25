@@ -1,7 +1,6 @@
 //! `nus activate nu` in a real Nushell, with a `mise` that answers as mise does for a project directory, `proj`, and for anywhere else.
 //! Each step is its own evaluation in one session, as each line at a prompt is: `nu --mcp` evaluates them in turn without a terminal, and the hook's condition and code are run as the hook would run them.
 //! `nus modules` is the real one.
-//! Without Nushell on PATH the session is skipped, except in CI, where it fails.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -28,21 +27,14 @@ fn executable(file: &Path, text: &str) {
 }
 
 /// The Nushell on PATH: the first `nu` that is a file named `nu` once its links are followed, as `nus nu` finds it, passing over a version manager's wrapper, a link to another program.
-fn nushell() -> Option<PathBuf> {
-    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+fn nushell() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("nu"))
         .find(|file| {
             std::fs::canonicalize(file)
                 .is_ok_and(|real| real.is_file() && real.file_name() == Some("nu".as_ref()))
-        });
-    if found.is_none() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "CI runs Nushell, and nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-    }
-    found
+        })
+        .expect("nu is not on PATH")
 }
 
 /// A Nushell session that evaluates one step at a time.
@@ -127,9 +119,7 @@ impl Drop for Session {
 #[test]
 #[cfg(unix)]
 fn the_overlays_follow_the_directory_and_leave_what_was_set_at_the_prompt() {
-    let Some(nushell) = nushell() else {
-        return;
-    };
+    let nushell = nushell();
     let dir = scratch("overlays");
     let module = dir.join("greet");
     std::fs::create_dir_all(&module).unwrap();
@@ -434,9 +424,7 @@ fn modules_omits_stale_missing_directories_with_warning() {
 #[test]
 #[cfg(unix)]
 fn activate_fast_path_prompt_upgrade_module_retry_path_preservation_and_mise_shell_exit() {
-    let Some(nushell) = nushell() else {
-        return;
-    };
+    let nushell = nushell();
     let dir = scratch("hardening");
     let module = dir.join("greet");
     std::fs::create_dir_all(&module).unwrap();
@@ -649,9 +637,7 @@ esac
 #[test]
 #[cfg(unix)]
 fn activate_fingerprint_tracks_symlink_targets_and_mise_dotenv() {
-    let Some(nushell) = nushell() else {
-        return;
-    };
+    let nushell = nushell();
     let dir = scratch("symlink-dotenv");
     let shared = dir.join("shared");
     let proj = dir.join("proj");

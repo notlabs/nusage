@@ -1,4 +1,4 @@
-//! Persistent `rmcp` MCP client pool supporting stateful stdio child processes and Streamable HTTP servers, full server introspection (`tools`, `resources`, `resource_templates`, `prompts`), `completion/complete`, server notifications (`progress`, `logging`, `list_changed`, `resource_updated`), elicitation handling, and OAuth2 bearer refresh.
+//! Persistent `rmcp` MCP client pool supporting stateful stdio child processes and Streamable HTTP servers, full server introspection (`tools`, `resources`, `resource_templates`, `prompts`), `completion/complete`, server notifications (`progress`, `logging`, `list_changed`, `resource_updated`), and OAuth2 bearer refresh.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -11,14 +11,12 @@ use rmcp::handler::client::ClientHandler;
 use rmcp::model::LoggingMessageNotificationParam;
 pub use rmcp::model::Tool;
 use rmcp::model::{
-    ArgumentInfo, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
-    CompleteRequestParams, ElicitRequestParams, ElicitResult, ElicitationAction,
-    ElicitationCapability, ErrorData as McpErrorData, FormElicitationCapability,
+    ArgumentInfo, CallToolRequestParams, CallToolResult, ClientConfig, CompleteRequestParams,
     GetPromptRequestParams, Implementation, JsonObject, ProgressNotificationParam, Prompt,
     ReadResourceRequestParams, ReadResourceResult, Reference, Resource, ResourceTemplate,
-    ResourceUpdatedNotificationParam, UrlElicitationCapability,
+    ResourceUpdatedNotificationParam,
 };
-use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService, ServiceExt};
+use rmcp::service::{NotificationContext, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpError,
 };
@@ -26,7 +24,7 @@ use rmcp::transport::{DynamicTransportError, StreamableHttpClientTransport, Toki
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::Error;
@@ -53,6 +51,26 @@ pub enum McpTarget {
 }
 
 impl McpTarget {
+    pub(crate) async fn discovery<T>(
+        &self,
+        operation: &str,
+        request: impl Future<Output = T>,
+    ) -> Result<T, Error> {
+        let Some(limit) = crate::default_request_timeout() else {
+            return Ok(request.await);
+        };
+        tokio::time::timeout(limit, request).await.map_err(|_| {
+            let server = match self {
+                Self::Stdio { command, .. } => command.clone(),
+                Self::Http { url, .. } => crate::shown_url(url),
+                Self::WebMcp { cdp_url, .. } => crate::shown_url(cdp_url),
+            };
+            Error::Mcp(format!(
+                "{operation} on `{server}` timed out after {limit:?} (NUSAGE_REQUEST_TIMEOUT)"
+            ))
+        })
+    }
+
     pub fn describe(&self) -> String {
         match self {
             McpTarget::Stdio { command, args } => {
@@ -104,10 +122,6 @@ pub enum McpEvent {
     },
 }
 
-/// Callback invoked when an MCP server issues an `elicitation/create` request.
-pub type ElicitationHandler =
-    Arc<dyn Fn(ElicitRequestParams) -> Result<ElicitResult, McpErrorData> + Send + Sync>;
-
 /// OAuth2 `refresh_token` configuration for refreshing HTTP MCP bearer tokens on 401 responses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OAuth2RefreshConfig {
@@ -124,33 +138,19 @@ struct HandlerState {
     events: AsyncMutex<VecDeque<McpEvent>>,
 }
 
-/// [`ClientHandler`] for pooled `rmcp` sessions: captures progress, log, and list-change notifications, invalidates cached server catalogs on `list_changed`, and dispatches elicitation requests to an optional host callback.
-#[derive(Clone)]
+/// [`ClientHandler`] for pooled `rmcp` sessions: captures progress, log, and list-change notifications and invalidates cached server catalogs on `list_changed`.
+#[derive(Clone, Default)]
 pub struct McpClientHandler {
     state: Arc<HandlerState>,
-    event_tx: broadcast::Sender<McpEvent>,
-    elicitation: Option<ElicitationHandler>,
 }
 
 impl McpClientHandler {
-    fn new(elicitation: Option<ElicitationHandler>) -> Self {
-        let (event_tx, _) = broadcast::channel(256);
-        Self {
-            state: Arc::new(HandlerState::default()),
-            event_tx,
-            elicitation,
-        }
-    }
-
     async fn push_event(&self, event: McpEvent) {
-        {
-            let mut guard = self.state.events.lock().await;
-            if guard.len() >= MAX_BUFFERED_MCP_EVENTS {
-                guard.pop_front();
-            }
-            guard.push_back(event.clone());
+        let mut guard = self.state.events.lock().await;
+        if guard.len() >= MAX_BUFFERED_MCP_EVENTS {
+            guard.pop_front();
         }
-        let _ = self.event_tx.send(event);
+        guard.push_back(event);
     }
 
     async fn invalidate_catalog(&self, list: &str) {
@@ -172,25 +172,12 @@ impl McpClientHandler {
     async fn events(&self) -> Vec<McpEvent> {
         self.state.events.lock().await.iter().cloned().collect()
     }
-
-    fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
-        self.event_tx.subscribe()
-    }
 }
 
 impl ClientHandler for McpClientHandler {
     fn get_info(&self) -> ClientConfig {
         let mut info = ClientConfig::default();
         info.client_info = Implementation::new("nusage-client", env!("CARGO_PKG_VERSION"));
-        if self.elicitation.is_some() {
-            let mut caps = ClientCapabilities::default();
-            caps.elicitation = Some(
-                ElicitationCapability::new()
-                    .with_form(FormElicitationCapability::default())
-                    .with_url(UrlElicitationCapability::default()),
-            );
-            info.capabilities = caps;
-        }
         info
     }
 
@@ -246,18 +233,6 @@ impl ClientHandler for McpClientHandler {
 
     async fn on_prompt_list_changed(&self, _context: NotificationContext<RoleClient>) {
         self.invalidate_catalog("prompts").await;
-    }
-
-    async fn create_elicitation(
-        &self,
-        request: ElicitRequestParams,
-        _context: RequestContext<RoleClient>,
-    ) -> Result<ElicitResult, McpErrorData> {
-        if let Some(handler) = &self.elicitation {
-            handler(request)
-        } else {
-            Ok(ElicitResult::new(ElicitationAction::Decline))
-        }
     }
 }
 
@@ -445,7 +420,6 @@ async fn serve_transport(
 pub struct McpPool {
     state: Arc<StdMutex<McpPoolState>>,
     cwd: Option<PathBuf>,
-    elicitation: Option<ElicitationHandler>,
     oauth_refresh: Option<OAuth2RefreshConfig>,
 }
 
@@ -459,16 +433,8 @@ impl McpPool {
         Self {
             state: self.state.clone(),
             cwd,
-            elicitation: self.elicitation.clone(),
             oauth_refresh: self.oauth_refresh.clone(),
         }
-    }
-
-    /// Return a handle configured with an interactive/programmatic elicitation callback.
-    pub fn with_elicitation_handler(&self, handler: ElicitationHandler) -> Self {
-        let mut cloned = self.clone();
-        cloned.elicitation = Some(handler);
-        cloned
     }
 
     /// Return a handle configured with OAuth2 refresh-token credentials for HTTP MCP targets.
@@ -660,13 +626,13 @@ impl McpPool {
             stale.service.cancellation_token().cancel();
         }
 
-        let handler = McpClientHandler::new(self.elicitation.clone());
+        let handler = McpClientHandler::default();
         let service = tokio::select! {
             biased;
             _ = op.cancel.cancelled() => {
                 return Err(Error::Mcp("MCP session was closed".into()));
             }
-            res = self.serve_with_oauth_retry(&key, target, handler.clone()) => res?,
+            res = target.discovery("initialize", self.serve_with_oauth_retry(&key, target, handler.clone())) => res??,
         };
 
         let entry = PooledMcpSession::new(service, handler);
@@ -738,7 +704,14 @@ impl McpPool {
     {
         let key = self.session_key(target);
         let entry = self.connect_live_before_dispatch(target, op).await?;
-        match f(entry.service.clone()).await {
+        let run = |request: Fut| async move {
+            if op_name.ends_with("/list") {
+                target.discovery(op_name, request).await
+            } else {
+                Ok(request.await)
+            }
+        };
+        match run(f(entry.service.clone())).await? {
             Ok(val) => Ok((val, entry)),
             Err(err) if is_dead_transport_error(&entry.service, &err) => {
                 self.evict_if_same(&key, &entry);
@@ -746,7 +719,7 @@ impl McpPool {
                     return Err(map_mcp_service_error(op_name, err));
                 }
                 let fresh = self.connect_with_op(target, op).await?;
-                match f(fresh.service.clone()).await {
+                match run(f(fresh.service.clone())).await? {
                     Ok(val) => Ok((val, fresh)),
                     Err(retry_err) => {
                         if is_dead_transport_error(&fresh.service, &retry_err) {
@@ -922,7 +895,10 @@ impl McpPool {
         let mut retried = false;
 
         loop {
-            match Self::introspect_on_session(&entry, &op).await {
+            match target
+                .discovery("catalog", Self::introspect_on_session(&entry, &op))
+                .await?
+            {
                 Ok(catalog) => {
                     entry.handler.store_catalog(catalog.clone()).await;
                     return Ok(catalog);
@@ -1118,13 +1094,6 @@ impl McpPool {
             Some(h) => h.events().await,
             None => Vec::new(),
         }
-    }
-
-    /// Subscribe to live MCP notifications on the active session for `target`.
-    pub async fn subscribe(&self, target: &McpTarget) -> Option<broadcast::Receiver<McpEvent>> {
-        let key = self.session_key(target);
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sessions.get(&key).map(|s| s.handler.subscribe())
     }
 
     /// List currently pooled MCP sessions.
@@ -1449,6 +1418,7 @@ fn percent_encode_form(input: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::model::ErrorData as McpErrorData;
     use rmcp::transport::streamable_http_client::{AuthRequiredError, HttpStatusError};
 
     #[tokio::test]

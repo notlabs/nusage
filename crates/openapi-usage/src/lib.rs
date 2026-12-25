@@ -11,9 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, first_paragraph_line as line, kebab_case as word,
-    parse_header, render_nodes as document_text,
+    Node, OutputBundle, auth_nodes, auth_requirements, first_paragraph_line as line, json_output,
+    kebab_case as word, render_nodes as document_text, set_dialect,
 };
+use nusage_spec::schema_flag::{FlagType, resolve_ref};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use usage_rs::{Args, Run};
@@ -82,59 +83,12 @@ impl Run for CliArgs {
 
 /// Load an OpenAPI document from local file or live URL and transform it according to `args`.
 pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
+    let mut source_url = None;
     let (document, base_dir): (Value, Option<PathBuf>) = if let Some(url) = &args.url {
-        let client = reqwest::blocking::Client::new();
-        let mut shown = reqwest::Url::parse(url).map_err(|_| "invalid OpenAPI URL")?;
-        let mut req = client.get(shown.clone());
-        let mut hidden: Vec<String> = shown.query_pairs().map(|(_, v)| v.into_owned()).collect();
-        for value in [Some(shown.username()), shown.password(), shown.fragment()]
-            .into_iter()
-            .flatten()
-        {
-            hidden.push(value.into());
-            hidden.push(percent_decode(value));
-        }
-        if let Some(query) = shown.query() {
-            hidden.extend(
-                query
-                    .split('&')
-                    .filter_map(|pair| pair.split_once('=').map(|(_, v)| v.to_owned())),
-            );
-        }
-        let _ = shown.set_password(None);
-        let _ = shown.set_username("");
-        shown.set_query(None);
-        shown.set_fragment(None);
-        for raw in &args.header {
-            let (k, v) = parse_header(raw).map_err(|_| "invalid --header (expected Key: Value)")?;
-            req = req.header(k, v);
-        }
-        let fetch_error =
-            |err: reqwest::Error| format!("fetch OpenAPI document {shown}: {}", err.without_url());
-        let req = req.build().map_err(fetch_error)?;
-        // Include Basic authentication that reqwest derived from the URL.
-        for (name, value) in req.headers() {
-            if let Ok(value) = value.to_str() {
-                if name == reqwest::header::AUTHORIZATION
-                    && let Some((_, credential)) = value.split_once(' ')
-                {
-                    hidden.push(credential.into());
-                }
-                hidden.push(value.into());
-            }
-        }
-        let resp = client.execute(req).map_err(fetch_error)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let mut message = resp.text().unwrap_or_default();
-            hidden.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            for value in hidden.iter().filter(|s| !s.is_empty()) {
-                message = message.replace(value, "***");
-            }
-            return Err(format!(
-                "fetch OpenAPI document {shown}: HTTP {status}\n{message}"
-            ));
-        }
+        let resp = nusage_spec::fetch::fetch("fetch OpenAPI document", url, &args.header, |url| {
+            reqwest::blocking::Client::new().get(url)
+        })?;
+        source_url = Some(nusage_spec::fetch::public_url(resp.url().clone()));
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -143,7 +97,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
             .to_ascii_lowercase();
         let text = resp
             .text()
-            .map_err(|err| format!("read OpenAPI document {shown}: {}", err.without_url()))?;
+            .map_err(|err| format!("read OpenAPI document: {}", err.without_url()))?;
         let is_yaml = content_type.contains("yaml")
             || url.ends_with(".yaml")
             || url.ends_with(".yml")
@@ -189,7 +143,13 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         paths: args.path.clone(),
         tags: args.tag.clone(),
     };
-    transform_with_base(&document, base_dir.as_deref(), &options).map_err(|err| err.to_string())
+    transform_document(
+        &document,
+        base_dir.as_deref(),
+        source_url.as_ref(),
+        &options,
+    )
+    .map_err(|err| err.to_string())
 }
 
 /// Options controlling the generated spec, HTTP mapping, and overlays.
@@ -292,6 +252,15 @@ pub fn transform_with_base(
     base_dir: Option<&Path>,
     options: &Options,
 ) -> Result<Transformed, Error> {
+    transform_document(document, base_dir, None, options)
+}
+
+fn transform_document(
+    document: &Value,
+    base_dir: Option<&Path>,
+    source_url: Option<&reqwest::Url>,
+    options: &Options,
+) -> Result<Transformed, Error> {
     let fallback = Login::from_args(&options.auths)?;
     let mut resolver = Resolver::new(document.clone(), base_dir.map(Path::to_path_buf));
     let warnings = &mut resolver.warnings;
@@ -350,8 +319,20 @@ pub fn transform_with_base(
     }
 
     let mut http = Vec::new();
-    if let Some(server) = doc.servers.first() {
-        http.push(Node::new("base").arg(expand_server_url(server)));
+    let server = doc.servers.first().map(expand_server_url);
+    let path = server.as_deref().unwrap_or("/");
+    if reqwest::Url::parse(path).is_ok() {
+        http.push(Node::new("base").arg(path));
+    } else if let Some(url) = source_url.and_then(|url| url.join(path).ok()) {
+        http.push(Node::new("base").arg(nusage_spec::fetch::public_url(url).as_str()));
+    } else if server.is_some() {
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let path = if let Some(authority) = path.strip_prefix("//") {
+            authority.split_once('/').map_or("", |(_, p)| p)
+        } else {
+            path
+        };
+        warnings.add("server",format!("relative server path `{path}` has no origin, include it in the service URL override"));
     }
     let default_login = Login::read(
         &doc,
@@ -782,14 +763,7 @@ struct Param {
     location: String,
     required: bool,
     help: Option<String>,
-    ty: ParamType,
-}
-
-enum ParamType {
-    Text,
-    Typed(&'static str),
-    Choices(Vec<String>),
-    List(Box<ParamType>),
+    ty: FlagType,
 }
 
 struct Body {
@@ -832,6 +806,26 @@ impl Command {
                     });
                 }
             }
+            let default_style = match resolved["in"].as_str() {
+                Some("query" | "cookie") => "form",
+                _ => "simple",
+            };
+            if resolved.get("content").is_some()
+                || resolved["style"]
+                    .as_str()
+                    .is_some_and(|s| s != default_style)
+                || resolved["explode"]
+                    .as_bool()
+                    .is_some_and(|e| e != (default_style == "form"))
+            {
+                resolver.warnings.add(
+                    at,
+                    format!(
+                        "parameter `{}` uses unsupported serialization (style, explode or content)",
+                        resolved["name"].as_str().unwrap()
+                    ),
+                );
+            }
             let parameter: Parameter =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),
@@ -845,7 +839,7 @@ impl Command {
 
         let mut positionals = Vec::new();
         let mut flags = Vec::new();
-        let mut used_flags = BTreeSet::new();
+        let mut used_flags = nusage_spec::emit::reserved_flags();
         let mut used_positionals = BTreeSet::new();
 
         for (parameter, param_file) in parameters {
@@ -858,13 +852,16 @@ impl Command {
                 // Cookies are not a CLI's to set.
                 _ => continue,
             };
-            let ty = param_type(
-                resolver,
-                param_file.as_deref(),
-                parameter.schema.as_ref(),
-                at,
-                0,
-            )?;
+            let ty = if let Some(schema) = &parameter.schema {
+                let schema = match resolver.bundle(param_file.as_deref(), at, schema) {
+                    Ok(bundled) => bundled,
+                    // A flag doesn't show the inside of an object, so a missing reference in there doesn't matter.
+                    Err(_) => resolver.deref_chain(param_file.as_deref(), schema, at)?.0,
+                };
+                param_type(&schema)
+            } else {
+                FlagType::default()
+            };
             let param = Param {
                 wire: parameter.name.clone(),
                 spec: spec_name,
@@ -1076,38 +1073,25 @@ impl Command {
             if param.required {
                 flag = flag.flag("required");
             }
-            let (ty, choices) = match &param.ty {
-                ParamType::List(inner) => {
-                    flag = flag.flag("var");
-                    annotation(inner)
-                }
-                other => annotation(other),
-            };
-            let value = format!("<{}>", param.spec.to_uppercase().replace('-', "_"));
-            let mut arg = Node::new("arg").typed_arg(ty, value);
-            if let Some(choices) = choices {
-                arg = arg.child(Node::new("choices").args(choices));
+            if param.ty.repeated {
+                flag = flag.flag("var");
             }
+            let value = format!("<{}>", param.spec.to_uppercase().replace('-', "_"));
+            let arg = param.ty.annotate(Node::new("arg").arg(value));
             cmd = cmd.child(flag.child(arg));
         }
         for param in &self.positionals {
-            let (ty, choices) = annotation(&param.ty);
-            let mut arg = Node::new("arg").typed_arg(ty, format!("<{}>", param.spec));
+            let mut arg = param
+                .ty
+                .annotate(Node::new("arg").arg(format!("<{}>", param.spec)));
             if let Some(help) = &param.help {
                 arg = arg.prop("help", help);
-            }
-            if let Some(choices) = choices {
-                arg = arg.child(Node::new("choices").args(choices));
             }
             cmd = cmd.child(arg);
         }
         match &self.output {
             Some(CommandOutput::JsonSchema(file)) => {
-                let output = Node::new("output")
-                    .arg("json")
-                    .prop("framing", "json")
-                    .flag("default")
-                    .child(Node::new("schema").prop("file", file));
+                let output = json_output().child(Node::new("schema").prop("file", file));
                 cmd = cmd.child(output);
             }
             Some(CommandOutput::Binary(media)) => {
@@ -1409,10 +1393,7 @@ impl Resolver {
             state.defs.insert(key, def_schema);
         }
         let mut bundled = Map::new();
-        bundled.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+        set_dialect(&mut bundled);
         if !state.defs.is_empty() {
             bundled.insert("$defs".into(), Value::Object(state.defs));
         }
@@ -1492,36 +1473,8 @@ impl Resolver {
 }
 
 fn decode_pointer_segment(seg: &str) -> String {
-    let pct = percent_decode(seg);
+    let pct = nusage_spec::schema_flag::percent_decode(seg);
     pct.replace("~1", "/").replace("~0", "~")
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn resolve_json_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
@@ -1621,100 +1574,17 @@ fn has_uri_scheme(s: &str) -> bool {
 // Parameter Typing, Media Selection, Server Variables, Auth & Overlays
 // ============================================================================
 
-fn annotation(ty: &ParamType) -> (Option<&'static str>, Option<&[String]>) {
-    match ty {
-        ParamType::Text => (None, None),
-        ParamType::Typed(ty) => (Some(ty), None),
-        ParamType::Choices(choices) => (None, Some(choices)),
-        ParamType::List(inner) => annotation(inner),
-    }
-}
-
-fn param_type(
-    resolver: &mut Resolver,
-    current_file: Option<&Path>,
-    schema: Option<&Value>,
-    at: &str,
-    depth: usize,
-) -> Result<ParamType, Error> {
-    if depth >= 16 {
-        return Ok(ParamType::Text);
-    }
-    let Some(schema) = schema else {
-        return Ok(ParamType::Text);
-    };
-    let (resolved, file) = resolver.deref_chain(current_file, schema, at)?;
-    if let Some(values) = resolved.get("enum").and_then(Value::as_array) {
-        let choices: Vec<String> = values
-            .iter()
-            .filter_map(|value| match value {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !choices.is_empty() {
-            return Ok(ParamType::Choices(choices));
-        }
-    }
-    let ty = match resolved.get("type") {
-        Some(Value::String(ty)) if ty != "null" => Some(ty.as_str()),
-        Some(Value::Array(types)) => types
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|t| *t != "null"),
-        _ => None,
-    };
-    if let Some(ty) = ty {
-        return Ok(match ty {
-            "integer" => ParamType::Typed("int"),
-            "number" => ParamType::Typed("float"),
-            "boolean" => ParamType::Typed("bool"),
-            "string" if resolved.get("format").and_then(Value::as_str) == Some("date-time") => {
-                ParamType::Typed("datetime")
-            }
-            "array" => ParamType::List(Box::new(param_type(
-                resolver,
-                file.as_deref(),
-                resolved.get("items"),
-                at,
-                depth + 1,
-            )?)),
-            _ => ParamType::Text,
-        });
-    }
-    for kw in ["anyOf", "oneOf"] {
-        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
-            for branch in branches {
-                if is_null_schema(resolver, file.as_deref(), branch) {
-                    continue;
-                }
-                let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
-                if !matches!(inner, ParamType::Text) {
-                    return Ok(inner);
-                }
-            }
-        }
-    }
-    if let Some(branches) = resolved.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
-            if !matches!(inner, ParamType::Text) {
-                return Ok(inner);
-            }
-        }
-    }
-    Ok(ParamType::Text)
-}
-
-fn is_null_schema(resolver: &mut Resolver, current_file: Option<&Path>, schema: &Value) -> bool {
-    let resolved = resolver
-        .deref_chain(current_file, schema, "schema")
-        .map(|(v, _)| v)
-        .unwrap_or_else(|_| schema.clone());
-    matches!(resolved.get("type"), Some(Value::String(s)) if s == "null")
-        || matches!(resolved.get("const"), Some(Value::Null))
+/// The type of a parameter. One that takes any text or a list is a list, because a list can also hold just one.
+fn param_type(schema: &Value) -> FlagType {
+    let resolved = resolve_ref(schema, schema, 0);
+    ["anyOf", "oneOf"]
+        .iter()
+        .filter_map(|keyword| resolved[*keyword].as_array())
+        .flatten()
+        .map(|branch| FlagType::from_schema(branch, schema))
+        .find(|ty| !ty.is_text())
+        .filter(|ty| ty.repeated)
+        .unwrap_or_else(|| FlagType::from_schema(schema, schema))
 }
 
 fn expand_server_url(server: &Server) -> String {
@@ -1864,13 +1734,7 @@ impl Login {
     }
 
     fn emit(&self, bin: &str, http: &mut Vec<Node>, overlay: &mut Vec<Node>) {
-        for scheme in &self.schemes {
-            let auth = Node::new("auth");
-            http.push(match scheme.split_once(':') {
-                Some((kind, name)) => auth.arg(kind).prop("name", name),
-                None => auth.arg(scheme),
-            });
-        }
+        http.extend(auth_nodes(&self.schemes));
         if !self.optional {
             overlay.extend(auth_requirements(bin, "API", &self.schemes));
         }
