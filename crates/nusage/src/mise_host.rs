@@ -923,17 +923,32 @@ fn resolve_live_task_types(
     Ok(task_types)
 }
 
-/// One native task listing per canonical discovery directory per invocation, even when a template introduces a task type.
+/// `mise tasks ls --all` covers the whole monorepo, even when queried from a subproject.
+/// Keep directory-local discovery outside the monorepo identified by the calling task.
+fn task_listing_key(root: &Path, env: Option<&BTreeMap<String, String>>) -> PathBuf {
+    let dir = discovery_dir(root);
+    let monorepo = match env {
+        Some(vars) => vars.get("MISE_MONOREPO_ROOT").map(PathBuf::from),
+        None => std::env::var_os("MISE_MONOREPO_ROOT").map(PathBuf::from),
+    };
+    monorepo
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok())
+        .filter(|path| dir.starts_with(path))
+        .unwrap_or(dir)
+}
+
+/// One native task listing per discovery scope per invocation, even when a template introduces a task type.
 #[derive(Default)]
 pub(crate) struct Resolver {
     cached: BTreeMap<PathBuf, Vec<MiseListedTask>>,
 }
 
 impl Resolver {
-    /// The active tasks that run a file with secrets, reusing this resolver's cached `mise tasks ls` per canonical directory.
+    /// The active tasks that run a file with secrets, reusing this resolver's cached `mise tasks ls`.
     /// Without Mise there are none; an error says why Mise could not list them.
     pub(crate) fn granted_tasks(&mut self, dir: &Path) -> Result<Vec<GrantedTask>, String> {
-        let key = discovery_dir(dir);
+        let key = task_listing_key(dir, None);
         if let Some(tasks) = self.cached.get(&key) {
             return Ok(granted_tasks_from(dir, tasks));
         }
@@ -977,7 +992,7 @@ impl Resolver {
                 nusage_spec::DependencyKind::Mount => continue,
             }
         }
-        let key = discovery_dir(root);
+        let key = task_listing_key(root, env);
         let mut slot = self.cached.remove(&key);
         let res = (|| {
             facts
@@ -1349,7 +1364,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn resolver_caches_task_listings_per_canonical_discovery_dir() {
+    fn resolver_shares_a_monorepo_listing_but_keeps_other_projects_separate() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir =
@@ -1393,6 +1408,7 @@ exit 1
 
         let mut env = BTreeMap::new();
         env.insert("PATH".into(), format!("{}:/bin:/usr/bin", bin.display()));
+        env.insert("MISE_MONOREPO_ROOT".into(), proj_a.display().to_string());
 
         let dep_a = nusage_spec::Dependency {
             kind: nusage_spec::DependencyKind::Template,
@@ -1423,10 +1439,12 @@ exit 1
             .unwrap();
         assert!(facts_b.templates["base"].usage.contains("--from-b"));
 
-        // Second lookup in proj_a hits proj_a's cached listing (no 3rd `mise tasks ls`).
+        // A lookup below proj_a can reuse its --all listing.
+        let nested = proj_a.join("nested");
+        std::fs::create_dir(&nested).unwrap();
         let mut facts_a2 = SpecContext::default();
         resolver
-            .supply_in_env(&script_a, &mut facts_a2, &[&dep_a], Some(&env))
+            .supply_in_env(&nested, &mut facts_a2, &[&dep_a], Some(&env))
             .unwrap();
         assert!(facts_a2.templates["base"].usage.contains("--from-a"));
 
