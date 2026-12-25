@@ -1279,7 +1279,7 @@ fn extract_fetch_errors_hide_query_and_header_credentials() {
     for protocol in ["openapi", "openrpc", "graphql"] {
         let (url, server) = serve(vec![(
             401,
-            "Unknown ticket: s3cret s3%63ret Basic bG9naW46cGFzcw== key-value",
+            "Unknown ticket: s3cret s3%63ret Basic bG9naW46cGFzcw== key-value. Send application/json or */*",
         )]);
         let output = Command::new(env!("CARGO_BIN_EXE_nus"))
             .args([
@@ -1304,6 +1304,10 @@ fn extract_fetch_errors_hide_query_and_header_credentials() {
             assert!(!message.contains(secret), "{message}");
         }
         assert!(message.contains(&format!("{url}/api")) && message.contains("Unknown ticket"));
+        assert!(
+            message.contains("Send application/json or */*"),
+            "{message}"
+        );
         assert!(!message.contains("login:pass") && !message.contains("hidden"));
         let seen = server.join().unwrap();
         assert_eq!(seen[0].header("x-key"), Some("key-value"));

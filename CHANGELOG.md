@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Regenerated GraphQL, JSON-RPC, MCP and gRPC clients omit absent optional booleans, so bare `--active` stops working and callers write `--active true` or `--active false` instead (mounted MCP commands keep the switch).
+- A list of `date-time` strings in a generated OpenRPC client takes Nushell dates, as a single one does. Write `[2026-12-25]` or `[('2026-12-25' | into datetime)]` instead of strings.
 - A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
 - When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr, and `$err.details.code` has the exit code, as in `nus::exit::23`. A `nus` script that doesn't catch it still exits with the tool's exit code. In plain `nu`, it now exits with 1.
 - The same goes for `mise run` of a task with a declared output, other than text. Its stderr still shows while it runs.

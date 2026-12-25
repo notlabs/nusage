@@ -836,7 +836,7 @@ fn rewrite_refs(
             let mut out = Map::new();
             if let Some(Value::String(reference)) = map.get("$ref") {
                 if let Some(def_name) = reference.strip_prefix("#/components/schemas/") {
-                    let clean_key = def_name
+                    let clean_key = nusage_spec::schema_flag::percent_decode(def_name)
                         .replace("~1", "_")
                         .replace("~0", "_")
                         .replace('/', "_");
@@ -848,7 +848,7 @@ fn rewrite_refs(
                     }
                     out.insert("$ref".into(), Value::String(format!("#/$defs/{clean_key}")));
                 } else if let Some(def_name) = reference.strip_prefix("#/$defs/") {
-                    let clean_key = def_name
+                    let clean_key = nusage_spec::schema_flag::percent_decode(def_name)
                         .replace("~1", "_")
                         .replace("~0", "_")
                         .replace('/', "_");
@@ -1355,6 +1355,15 @@ mod tests {
                 .contains_key("update")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoded_references_still_resolve_after_bundling() {
+        let doc = json!({"components":{"schemas":{"café":{"type":"integer"}}}});
+        let schema = json!({"$ref":"#/components/schemas/caf%C3%A9"});
+        let bundled = bundle_schema(&doc, &schema, "lookup").unwrap();
+        assert_eq!(schema_primary_type(&bundled, &bundled, 0), Some("integer"));
+        assert_eq!(bundled["$defs"]["café"]["type"], "integer");
     }
 
     #[test]

@@ -5,7 +5,7 @@ def "nus rpc-prepare" [req: record]: nothing -> record {
         let base_list = ($req.param_list? | default []) | each --keep-empty { nus protocol-value }
         let body = $req.body? | default null
         let raw_idx = $req.body_index? | default null
-        if $body != null {
+        let list = if $body != null {
             let idx = if $raw_idx != null {
                 [$raw_idx ($base_list | length)] | math min
             } else {
@@ -17,6 +17,8 @@ def "nus rpc-prepare" [req: record]: nothing -> record {
         } else {
             $base_list
         }
+        # What the caller left out at the end isn't sent. Before another value, null keeps the positions.
+        $list | reverse | skip while {|value| $value == null } | reverse
     } else {
         let base_map = ($req.params? | default {}) | transpose k v | where v != null | reduce --fold {} {|row, acc|
             $acc | insert $row.k ($row.v | nus protocol-value)
