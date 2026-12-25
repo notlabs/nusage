@@ -343,8 +343,10 @@ fn select_in(
                     _ => return Ok(None),
                 }
             }
-            "--no-deps" | "--skip-deps" => skip_deps = true,
-            "-f"
+            "--skip-deps" => skip_deps = true,
+            // This one is about `[deps]` providers, not the dependencies of a task.
+            "--no-deps"
+            | "-f"
             | "--force"
             | "-r"
             | "--raw"
@@ -440,7 +442,13 @@ fn select_in(
     let contract = match resolved.output.clone() {
         Some(output) => own(Some(output)),
         None if !skip_deps && resolved.effective_outputs.is_empty() => {
-            if let Some(end) = resolve_depends_facade(task, &resolved.parsed, &caller, root)? {
+            let end = match resolve_depends_facade(task, &resolved.parsed, &caller, root) {
+                Ok(None) => None,
+                // Only a dependency that Mise runs prints a result.
+                _ if task::skips_dependencies(cwd, &context_refs, env) => None,
+                end => end?,
+            };
+            if let Some(end) = end {
                 Contract {
                     typed_errors: resolved.typed_errors || end.typed_errors,
                     ..end

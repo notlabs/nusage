@@ -239,12 +239,6 @@ pub fn calls_that_only_mise_understands(root: &Path, start: Start) {
     assert_eq!(result, json!({"value": "fresh"}));
     assert!(line.contains("Task not found: fresh"), "{line}");
 
-    let (result, line, _) = unread(
-        start(&project, &code(&["mise run broken_facade"])).env("MISE_TASK_SKIP_DEPENDS", "1"),
-    );
-    assert_eq!(result, json!({"value": ""}));
-    assert!(line.contains("its dependency `nowhere`"), "{line}");
-
     // A Mise that prints JSON of a shape nobody knows yet.
     let newer = Project::new(&root.join("newer"), CONFIG);
     newer.script(
@@ -360,6 +354,32 @@ depends = [{ task = "arg {{ usage.val }}", optional = true }]
         json!({"val": "hi", "more": ""}),
     ]
     .map(|value| json!({ "value": value }));
+    assert_eq!(results, expected, "{stderr}");
+    quiet(&stderr);
+}
+
+/// Mise runs only the named task when a setting, its variable or `--skip-deps` says so, but not for `--no-deps`.
+pub fn skipped_dependencies(root: &Path, start: Start) {
+    let decoded = json!({"value": {"ok": true}});
+    let nothing = json!({"value": ""});
+
+    let project = Project::new(&root.join("project"), CONFIG);
+    let (results, stderr) = calls(&mut start(
+        &project,
+        &code(&["mise run --no-deps facade", "mise run --skip-deps facade"]),
+    ));
+    assert_eq!(results, [decoded.clone(), nothing.clone()], "{stderr}");
+    quiet(&stderr);
+
+    let facades = code(&["mise run facade", "mise run broken_facade", "mise run rows"]);
+    let expected = [nothing.clone(), nothing, decoded];
+    let (results, stderr) = calls(start(&project, &facades).env("MISE_TASK_SKIP_DEPENDS", "1"));
+    assert_eq!(results, expected, "{stderr}");
+    quiet(&stderr);
+
+    let config = format!("[settings.task]\nskip_depends = true\n{CONFIG}");
+    let project = Project::new(&root.join("setting"), &config);
+    let (results, stderr) = calls(&mut start(&project, &facades));
     assert_eq!(results, expected, "{stderr}");
     quiet(&stderr);
 }

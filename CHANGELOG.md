@@ -57,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nus mise-output` answers `{warning: ...}` then, instead of failing.
 - A task with only `depends` in another project of a monorepo returns the result of the dependency in that project, or of the global task if the project has none of that name.
 - A task that passes an argument on, as `depends = ["build {{ usage.target }}"]` does, returns the declared result of `build`.
+- `mise run --no-deps` returns the result of a dependency, which Mise still runs then.
+  With the setting `task.skip_depends`, a task with only `depends` returns text, because Mise doesn't run them.
 - `mise run -- a` is read as Mise does, as the default task with the argument `a`.
 - Tasks with `parallel` scripts or with options on their `tools` no longer fail in `nus plan`, `model` and `explain`.
 - `nus model`, `explain` and `plan` read the task details that Mise 2026.12.17 writes, in `--context` and for the Effect client.

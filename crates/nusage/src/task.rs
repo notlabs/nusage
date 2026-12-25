@@ -273,6 +273,31 @@ fn mise_error(said: &str) -> String {
     }
 }
 
+fn mise(
+    dir: &Path,
+    context: &[&str],
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("mise");
+    cmd.args(context).current_dir(dir);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    cmd
+}
+
+/// Whether Mise runs tasks without their dependencies, by its setting or the variable for it.
+pub(crate) fn skips_dependencies(
+    dir: &Path,
+    context: &[&str],
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    mise(dir, context, env)
+        .args(["settings", "get", "task.skip_depends"])
+        .output()
+        .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"true")
+}
+
 /// Ask Mise for a task by a name that [`task_name`] accepts.
 pub(crate) fn query_in(
     name: &str,
@@ -281,20 +306,16 @@ pub(crate) fn query_in(
     env: Option<&std::collections::BTreeMap<String, String>>,
     lookup: Lookup,
 ) -> Result<Resolved, Failed> {
-    let mut cmd = std::process::Command::new("mise");
-    cmd.args(context)
+    let output = mise(dir, context, env)
         .args(["tasks", "info", "--json"])
         .args(lookup.options())
         .args(["--", name])
-        .current_dir(dir);
-    if let Some(vars) = env {
-        cmd.env_clear().envs(vars);
-    }
-    let output = cmd.output().map_err(|e| {
-        Failed::Unanswered(format!(
-            "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
-        ))
-    })?;
+        .output()
+        .map_err(|e| {
+            Failed::Unanswered(format!(
+                "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
+            ))
+        })?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(match said.trim() {
