@@ -286,6 +286,11 @@ fn select_in(
     };
     let mut report = var("MISE_TASK_REPORT_FILE").filter(|path| !path.is_empty());
     let mut cache_mode = var("MISE_TASK_CACHE");
+    // Mise reads `-E` only up to the first word that is neither a flag nor a profile, which can also be the value of another flag.
+    let is_profile = |flag: &str| matches!(flag, "-E" | "--env" | "-P" | "--profile");
+    let profiles_end = (0..words.len())
+        .find(|&at| !words[at].starts_with('-') && !(at > 0 && is_profile(&words[at - 1])))
+        .unwrap_or(words.len());
     let mut iter = words.iter().enumerate();
     let index = loop {
         let Some((index, word)) = iter.next() else {
@@ -304,12 +309,14 @@ fn select_in(
                 context.push("-C".into());
                 context.push(value.clone());
             }
-            "-E" | "--env" | "-P" | "--profile" => {
+            flag if is_profile(flag) => {
                 let Some((_, value)) = iter.next() else {
                     return Ok(None);
                 };
-                context.push("-E".into());
-                context.push(value.clone());
+                if index < profiles_end {
+                    context.push("-E".into());
+                    context.push(value.clone());
+                }
             }
             w if w.starts_with("--cd=") || w.starts_with("-C=") => {
                 let value = w.split_once('=').unwrap().1;
@@ -322,9 +329,11 @@ fn select_in(
                 || w.starts_with("--profile=")
                 || w.starts_with("-P=") =>
             {
-                let value = w.split_once('=').unwrap().1;
-                context.push("-E".into());
-                context.push(value.to_string());
+                if index < profiles_end {
+                    let value = w.split_once('=').unwrap().1;
+                    context.push("-E".into());
+                    context.push(value.to_string());
+                }
             }
             "-o" | "--output" => {
                 let Some((_, value)) = iter.next() else {

@@ -60,6 +60,12 @@ fn a_task_without_its_dependencies_returns_text() {
 }
 
 #[test]
+fn a_task_is_looked_up_with_the_profile_that_mise_uses() {
+    let temp = tempfile::tempdir().unwrap();
+    mise_lookup::profiles(temp.path(), script);
+}
+
+#[test]
 fn a_dependency_is_looked_up_in_the_project_of_its_task() {
     let temp = tempfile::tempdir().unwrap();
     mise_lookup::dependencies_in_a_monorepo(temp.path(), script);

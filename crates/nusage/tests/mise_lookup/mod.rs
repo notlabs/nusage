@@ -401,6 +401,38 @@ pub fn skipped_dependencies(root: &Path, start: Start) {
     quiet(&stderr);
 }
 
+/// Mise ignores `-E` after the value of another flag, such as `-C sub`, so the lookup has to as well.
+pub fn profiles(root: &Path, start: Start) {
+    let project = Project::new(root, "[tasks.base]\nrun = \"echo base\"\n");
+    fs::write(
+        project.dir().join("mise.test.toml"),
+        r##"
+[tasks.base]
+usage = '''output ("record<ok: bool>")"json" default=#true'''
+run = '''echo '{"ok":true}' '''
+"##,
+    )
+    .unwrap();
+    let (results, stderr) = calls(&mut start(
+        &project,
+        &code(&[
+            "mise run -E test base",
+            "mise run --env=test -C . base",
+            "mise run -q -E test -j 1 base",
+            "mise run -C . -E test base",
+            "mise run -j 1 --env=test base",
+        ]),
+    ));
+    let decoded = json!({"value": {"ok": true}});
+    let text = json!({"value": "base"});
+    assert_eq!(
+        results,
+        [&decoded, &decoded, &decoded, &text, &text].map(Value::clone),
+        "{stderr}"
+    );
+    quiet(&stderr);
+}
+
 /// A dependency belongs to the project of the task that names it, not to the one of the current directory.
 pub fn dependencies_in_a_monorepo(root: &Path, start: Start) {
     let project = Project::new(
