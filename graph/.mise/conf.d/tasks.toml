@@ -31,7 +31,6 @@ sources = [
   "**/*.toml",
   "**/*.json",
   "**/*.kdl",
-  "**/*.gotmpl",
   "plugin/**/*.lua",
 ]
 outputs = []
