@@ -123,6 +123,46 @@ fn nus_check_rejects_broken_nu_syntax_type_errors_and_usage_arg_typos() {
 }
 
 #[test]
+fn check_distinguishes_standalone_headers_from_plain_nushell() {
+    let dir = temp_dir("standalone-header");
+    let script = dir.join("hello.nu");
+    let check = |src: &str| {
+        fs::write(&script, src).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    let src = "#USAGE arg \"<name>\"\nprint $usage.args.name\n";
+    let valid = check(src);
+    assert!(valid.status.success(), "{valid:?}");
+    let invalid = check(&src.replace(".name", ".nme"));
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("line 2 [undeclared_usage_field]"),
+        "{invalid:?}"
+    );
+    let plain = check(&format!("#!/usr/bin/env nu\n{src}"));
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("#!/usr/bin/env nus"),
+        "{plain:?}"
+    );
+    let local = check(
+        "#!/usr/bin/env nu\n#USAGE arg \"<name>\"\ndef main [usage: string] { print $usage }\n",
+    );
+    assert!(local.status.success(), "{local:?}");
+    fs::write(dir.join(".hello.nu.usage.kdl"), "arg \"<name>\"\n").unwrap();
+    let first = check("print $usage.args.nme\n");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("line 1 [undeclared_usage_field]"),
+        "{first:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn nus_check_directory_traverses_mod_nu_and_child_subcommands() {
     let dir = temp_dir("dir-tree");
     let tree = dir.join("cli");

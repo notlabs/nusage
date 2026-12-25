@@ -1117,6 +1117,25 @@ fn check_program_syntax(
             nu_protocol::ParseError::ModuleNotFound(_, name) => {
                 format!("Module `{name}` not found.")
             }
+            nu_protocol::ParseError::VariableNotFound(_, _)
+                if span.start >= content_start
+                    && span.end <= content_start + prog.orig_source.len()
+                    && matches!(working_set.get_span_contents(span), b"$usage" | b"$mise")
+                    && prog
+                        .orig_source
+                        .lines()
+                        .next()
+                        .and_then(|line| line.strip_prefix("#!"))
+                        .is_some_and(|line| {
+                            line.split_whitespace()
+                                .any(|word| word == "nu" || word.ends_with("/nu"))
+                        }) =>
+            {
+                format!(
+                    "{} is unavailable because this shebang starts plain Nushell. Use `#!/usr/bin/env nus`.",
+                    prog.span_text(span)
+                )
+            }
             _ => err.to_string(),
         };
         if let Some(origin) = working_set.find_file_by_span(span)

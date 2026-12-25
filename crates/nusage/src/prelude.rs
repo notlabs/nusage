@@ -337,6 +337,14 @@ pub(crate) fn analyze_with_cache_in_env(
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
     cache: Option<&mut AnalysisCache>,
 ) -> Result<Analysis, Diagnostic> {
+    // Editor buffers need a shebang to replace. The CLI has already selected its interpreter.
+    if !calls::names_nusage(source) {
+        return Err(Diagnostic::new(
+            script,
+            "not a script nusage runs: its first line is no shebang naming nusage",
+        )
+        .at_line(1));
+    }
     let mut host = crate::mise_host::Resolver::default();
     analyze_with_cache_in_env_and_host(
         script,
@@ -363,13 +371,6 @@ fn analyze_with_cache_in_env_and_host(
     mut cache: Option<&mut AnalysisCache>,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<Analysis, Diagnostic> {
-    if !calls::names_nusage(source) {
-        return Err(Diagnostic::new(
-            script,
-            "not a script nusage runs: its first line is no shebang naming nusage",
-        )
-        .at_line(1));
-    }
     let mut texts = texts.clone();
     texts.insert(script.to_path_buf(), source.to_string());
     let mut nu_lib_dirs = Vec::new();
@@ -487,10 +488,13 @@ fn analyze_with_cache_in_env_and_host(
             error_catalog.set_errors(&words, &tags);
         }
     }
-    let check_src = match source.split_once('\n') {
-        Some((_, rest)) => format!("{line}\n{rest}"),
-        None => line.clone(),
+    let standalone = !source.starts_with("#!");
+    let body = if standalone {
+        source
+    } else {
+        source.split_once('\n').map_or("", |(_, rest)| rest)
     };
+    let check_src = format!("{line}\n{body}");
     let usage_check_fields = if let Some((primary, alone, owned)) = &resolved_commands {
         let allow_external = if *alone {
             primary.usage.external_subcommand
@@ -571,6 +575,15 @@ fn analyze_with_cache_in_env_and_host(
         error_diagnostics.extend(crate::script_contract::check_static_outputs(
             cmd, None, exits,
         ));
+    }
+    if standalone {
+        for line in syntax_errors
+            .iter_mut()
+            .map(|e| &mut e.line)
+            .chain(error_diagnostics.iter_mut().map(|e| &mut e.line))
+        {
+            *line = line.saturating_sub(1).max(1);
+        }
     }
     Ok(Analysis {
         handlers,
@@ -659,7 +672,14 @@ fn command_of(
     host: &mut crate::mise_host::Resolver,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
-    let (root, path) = calls::place_in_tree_in(script, texts)?;
+    let (root, path) = if texts
+        .get(script)
+        .is_some_and(|source| !source.starts_with("#!"))
+    {
+        (script.to_path_buf(), nusage_model::CommandPath::root())
+    } else {
+        calls::place_in_tree_in(script, texts)?
+    };
     let tree = crate::declared_with_host(&root, &path, texts, spec_context, host, views)?;
     let commands = tree.commands;
     let command = commands

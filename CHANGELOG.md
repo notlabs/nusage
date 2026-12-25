@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus check` no longer rejects a returned record or table for fields added after its `mut` declaration.
 - `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.
 - `nus check` accepts an error guard that leaves the loop iteration with `break` or `continue`.
+- `nus check` reads a standalone script's header without a shebang and explains when a plain `nu` shebang leaves `$usage` or `$mise` unbound.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
   It stopped with "the `nu` on PATH leads back to `nus nu`".
 - `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.

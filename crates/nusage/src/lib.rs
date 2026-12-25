@@ -303,7 +303,10 @@ fn check_script_file(
         .map_err(|err| Diagnostic::new(abs, format!("cannot read: {err}")))?;
 
     let mut findings: Vec<String> = Vec::new();
-    let error_diags = if calls::names_nusage(&source) {
+    // A shebang chooses the interpreter. Without one, follow `nus nu`'s standalone routing.
+    let error_diags = if calls::names_nusage(&source)
+        || (!source.starts_with("#!") && interpret::asks_for_nusage(abs, &source))
+    {
         let analysis = prelude::analyze_with_host(
             abs,
             &source,
@@ -329,7 +332,8 @@ fn check_script_file(
             findings.push(format!("line {line}: {}", call_finding.message));
         }
         for syntax_err in analysis.syntax_errors {
-            if syntax_err.line == 1 && (header_failed || modules_failed) {
+            if source.starts_with("#!") && syntax_err.line == 1 && (header_failed || modules_failed)
+            {
                 continue;
             }
             findings.push(format!(
@@ -455,7 +459,14 @@ pub(crate) fn declare_with_mise(
 ) -> Result<(nusage_spec::Assembled, SpecContext, Option<Diagnostic>), Diagnostic> {
     let mut facts = explicit.cloned().unwrap_or_default();
     loop {
-        let assembled = nusage_spec::declare_in(root, texts, &facts)?;
+        let assembled = if texts
+            .get(root)
+            .is_some_and(|source| !source.starts_with("#!"))
+        {
+            nusage_spec::declare_script(root, texts, &facts)?
+        } else {
+            nusage_spec::declare_in(root, texts, &facts)?
+        };
         if explicit.is_none() {
             let needs: Vec<_> = assembled
                 .unresolved
