@@ -178,6 +178,7 @@ fn schema_enum_values(schema: &Value, root: &Value, depth: usize) -> Vec<String>
         return match c {
             Value::String(s) => vec![s.clone()],
             Value::Number(n) => vec![n.to_string()],
+            Value::Bool(b) => vec![b.to_string()],
             _ => Vec::new(),
         };
     }
