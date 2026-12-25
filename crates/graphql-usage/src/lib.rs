@@ -186,6 +186,9 @@ pub enum Error {
     /// Invalid introspection JSON.
     #[error("invalid GraphQL introspection JSON: {0}")]
     Introspection(String),
+    /// The server returned errors without a schema.
+    #[error("GraphQL introspection failed: {0}")]
+    IntrospectionFailed(String),
     /// Invalid GraphQL SDL document.
     #[error("invalid GraphQL SDL: {0}")]
     Sdl(String),
@@ -271,7 +274,17 @@ pub fn transform_introspection(value: &Value, options: &Options) -> Result<Trans
         .get("data")
         .and_then(|d| d.get("__schema"))
         .or_else(|| value.get("__schema"))
-        .unwrap_or(value);
+        .filter(|schema| !schema.is_null());
+    if schema_val.is_none()
+        && let Some(errors) = value["errors"].as_array().filter(|e| !e.is_empty())
+    {
+        let messages = errors
+            .iter()
+            .map(|error| error["message"].as_str().unwrap_or("unknown error"))
+            .collect::<Vec<_>>();
+        return Err(Error::IntrospectionFailed(messages.join("\n")));
+    }
+    let schema_val = schema_val.unwrap_or(value);
     let raw: RawIntrospectionSchema = serde_json::from_value(schema_val.clone())
         .map_err(|e| Error::Introspection(e.to_string()))?;
     let schema = Schema::from_introspection(raw);
@@ -1943,6 +1956,18 @@ mod tests {
         assert!(schema.is_valid(&json!({"id":"1","state":null,"required":"OPEN"})));
         assert!(!schema.is_valid(&json!({"id":"1","state":null,"required":null})));
         assert!(!schema.is_valid(&json!({"id":"1","state":"BAD","required":"OPEN"})));
+    }
+
+    #[test]
+    fn reports_introspection_errors_when_there_is_no_schema() {
+        let value = json!({"data":null, "errors":[{"message":"introspection disabled"},{"message":"access denied"}]});
+        let err = transform_introspection(&value, &Options::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("introspection disabled\naccess denied"),
+            "{err}"
+        );
     }
 
     const SAMPLE_SDL: &str = r#"

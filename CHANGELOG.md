@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus extract graphql` reports the server’s introspection errors when no schema was returned.
 - `nus plan` treats the raw GraphQL `query` command as a mutation because it accepts arbitrary documents, including mutations.
 - GraphQL schemas allow null for nullable enum fields.
 - OpenAPI extraction resolves relative servers against the final document URL and warns when a local file supplies no origin for a relative server.
