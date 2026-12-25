@@ -19,6 +19,9 @@ nu-cmd-lang.workspace = true
 nu-command.workspace = true
 nu-cmd-extra.workspace = true
 nu-std.workspace = true
+nu-cmd-plugin.workspace = true
+# Not used here, but `nu-cmd-plugin` turns off its default feature `local-socket`, and without that `nu-plugin-engine` doesn't compile (E0004).
+nu-plugin-engine.workspace = true
 nusage-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
