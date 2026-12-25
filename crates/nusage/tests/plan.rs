@@ -1331,15 +1331,6 @@ fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_di
 
 #[test]
 fn residual_matches_original_execution_under_nu() {
-    let nu_ok = Command::new("nu").arg("--version").output().is_ok();
-    if !nu_ok {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return;
-    }
-
     let dir = std::env::temp_dir().join(format!("nusage-plan-metamorphic-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

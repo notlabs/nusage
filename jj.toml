@@ -21,10 +21,6 @@ patterns = [
 command = ["taplo", "fmt", "--no-auto-config", "-"]
 patterns = ["glob:'**/*.toml'"]
 
-[fix.tools.gofmt]
-command = ["gofmt"]
-patterns = ["glob:'**/*.go'"]
-
 [fix.tools.ryl]
 command = ["ryl", "format", "--stdin-filename", "$path", "-"]
 patterns = ["glob:'**/*.yml'", "glob:'**/*.yaml'"]

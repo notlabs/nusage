@@ -694,11 +694,6 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
 fn nus_check_resolves_mise_extends_and_task_types_when_unresolved() {
     use std::os::unix::fs::PermissionsExt;
 
-    if Command::new("mise").arg("--version").output().is_err() {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "missing mise");
-        return;
-    }
-
     let dir = temp_dir("mise-extends");
     let nus = env!("CARGO_BIN_EXE_nus");
     let mise_cmd = |root: &std::path::Path, cwd: &std::path::Path, args: &[&str]| {

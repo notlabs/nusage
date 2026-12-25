@@ -38,16 +38,6 @@ fn run_explain(args: &[&str], env: &[(&str, &str)]) -> Value {
     report
 }
 
-fn has_mise_and_nu() -> bool {
-    for tool in ["nu", "mise"] {
-        if Command::new(tool).arg("--version").output().is_err() {
-            assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "missing {tool}");
-            return false;
-        }
-    }
-    true
-}
-
 fn isolated_mise_command(dir: &Path, program: &Path) -> Command {
     let nu = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
@@ -1019,9 +1009,6 @@ $usage
 
 #[test]
 fn mise_output_hardening_flags_pipeline_typed_errors_schema_formats_and_facades() {
-    if !has_mise_and_nu() {
-        return;
-    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
 
@@ -1290,9 +1277,6 @@ if $usage.flags.fail {
 
 #[test]
 fn mise_host_plain_tera_template_fallback_and_shared_kind_arg() {
-    if !has_mise_and_nu() {
-        return;
-    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let tasks_dir = dir.join(".config/mise/tasks/demo");

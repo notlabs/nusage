@@ -1,10 +1,7 @@
 # nextest runs the tests of every file at once, where `cargo test` runs one file at a time.
-# It has no doc tests, which stay with Cargo.
+# Nextest skips doc tests. Add a Cargo step when the first Rust example lands.
 [test]
-run = [
-  "cargo nextest run --locked --no-tests=pass",
-  "cargo test --locked --doc",
-]
+run = "cargo nextest run --locked --no-tests=pass"
 # Tests run scripts. Their traces are not for the collector that the environment may name.
 env.OTEL_SDK_DISABLED = "true"
 outputs = []
