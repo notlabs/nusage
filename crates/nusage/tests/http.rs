@@ -1,5 +1,4 @@
 //! Generated clients against a server of the test's own, including what each wrapper sends and what it returns.
-//! Nushell runs the module, so without `nu` on PATH the test is skipped, except in CI, where it fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -78,40 +77,29 @@ fn serve_after(
     (url, handle)
 }
 
-/// `code` run by `nu` with the petstore module in scope, pointed at `url`; the output, or `None` without a `nu` to run it.
-fn run(url: &str, code: &str) -> Option<std::process::Output> {
+/// `code` run by `nu` with the petstore module in scope, pointed at `url`.
+fn run(url: &str, code: &str) -> std::process::Output {
     run_with(url, &[], code)
 }
 
 /// [`run`], with these variables as well.
-fn run_with(url: &str, env: &[(&str, &str)], code: &str) -> Option<std::process::Output> {
+fn run_with(url: &str, env: &[(&str, &str)], code: &str) -> std::process::Output {
     let script = format!(
         "use {} *\n{code}",
         nuon_string(&petstore().to_string_lossy())
     );
-    Some(
-        nu()?
-            .arg(script)
-            .env("PETSTORE_URL", url)
-            .env("PETSTORE_TOKEN", "s3cret")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap(),
-    )
+    nu().arg(script)
+        .env("PETSTORE_URL", url)
+        .env("PETSTORE_TOKEN", "s3cret")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
 }
 
-fn nu() -> Option<Command> {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return None;
-    }
+fn nu() -> Command {
     let mut command = Command::new("nu");
     command.args(["-n", "-c"]);
-    Some(command)
+    command
 }
 
 fn petstore() -> PathBuf {
@@ -149,15 +137,15 @@ fn answer(answers: Vec<fn(&mut TcpStream)>) -> String {
 }
 
 /// The message `call` fails with, then the error as Nushell prints it, and how long the call takes, without the start of Nushell.
-fn failure(url: &str, env: &[(&str, &str)], call: &str) -> Option<(String, Duration)> {
+fn failure(url: &str, env: &[(&str, &str)], call: &str) -> (String, Duration) {
     let code = format!(
         "let started = date now; try {{ {call} }} catch {{|err| print ((date now) - $started | into int); print --stderr $err.msg $err.rendered; exit 1 }}"
     );
-    let output = run_with(url, env, &code)?;
+    let output = run_with(url, env, &code);
     let message = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{message}");
     let took = String::from_utf8(output.stdout).unwrap();
-    Some((message, Duration::from_nanos(took.trim().parse().unwrap())))
+    (message, Duration::from_nanos(took.trim().parse().unwrap()))
 }
 
 const PET: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"id\": 7,\"name\": \"Kit\"}";
@@ -168,9 +156,7 @@ fn a_request_that_gets_no_answer_fails_within_its_time_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let code = "petstore show-pet-by-id 9";
-    let Some((stderr, took)) = failure(&url, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
-        return;
-    };
+    let (stderr, took) = failure(&url, &[("PETSTORE_TIMEOUT", "1sec")], code);
     assert!(
         stderr.contains(&format!(
             "GET {url}/pets/9 failed: no complete answer within 1sec; set $env.PETSTORE_TIMEOUT"
@@ -189,9 +175,7 @@ fn an_answer_that_does_not_end_is_an_error_and_not_a_short_body() {
         std::thread::sleep(Duration::from_secs(60));
     }]);
     let code = "petstore show-pet-by-id 7";
-    let Some((stderr, _)) = failure(&stalled, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
-        return;
-    };
+    let (stderr, _) = failure(&stalled, &[("PETSTORE_TIMEOUT", "1sec")], code);
     assert!(
         stderr.contains("no complete answer within 1sec"),
         "{stderr}"
@@ -200,7 +184,7 @@ fn an_answer_that_does_not_end_is_an_error_and_not_a_short_body() {
     let cut = answer(vec![|stream| {
         stream.write_all(&PET[..PET.len() - 5]).unwrap();
     }]);
-    let (stderr, _) = failure(&cut, &[], code).unwrap();
+    let (stderr, _) = failure(&cut, &[], code);
     assert!(
         stderr.contains(&format!(
             "GET {cut}/pets/7 failed: the answer broke off after status 200"
@@ -212,9 +196,7 @@ fn an_answer_that_does_not_end_is_an_error_and_not_a_short_body() {
 #[test]
 fn a_lost_connection_gives_its_reason() {
     let url = answer(vec![|_| {}]);
-    let Some((stderr, _)) = failure(&url, &[], "petstore delete-pets-pet-id 7") else {
-        return;
-    };
+    let (stderr, _) = failure(&url, &[], "petstore delete-pets-pet-id 7");
     assert!(
         stderr.contains(&format!(
             "DELETE {url}/pets/7 failed: transport error (timeout, DNS failure, connection refused, etc.)"
@@ -236,9 +218,7 @@ let longer = with-env {PETSTORE_TIMEOUT: 5min} { petstore show-pet-by-id 7 | get
 let limited = try { petstore show-pet-by-id 7 | get name } catch { 'gave up' }
 [$none $longer $limited] | str join ' '
 ";
-    let Some(output) = run_with(&url, &[("PETSTORE_TIMEOUT", "1sec")], code) else {
-        return;
-    };
+    let output = run_with(&url, &[("PETSTORE_TIMEOUT", "1sec")], code);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stdout.trim(), "Kit Kit gave up", "{stderr}");
@@ -249,9 +229,7 @@ fn a_time_limit_that_is_no_duration_is_refused() {
     for limit in ["soon", "-1sec", "9999999999"] {
         let env = [("PETSTORE_TIMEOUT", limit)];
         let code = "petstore show-pet-by-id 7";
-        let Some((stderr, _)) = failure("http://127.0.0.1:1", &env, code) else {
-            return;
-        };
+        let (stderr, _) = failure("http://127.0.0.1:1", &env, code);
         assert!(
             stderr.contains(&format!("$env.PETSTORE_TIMEOUT is `{limit}`")),
             "{stderr}"
@@ -347,7 +325,7 @@ fn protocol_posts_send_credentials_but_never_print_them() {
     ] {
         for declared in [false, true] {
             for auth in ["query", "header"] {
-                let Some(mut nu) = nu() else { return };
+                let mut nu = nu();
                 let import = protocol_client(dir.path(), protocol, auth, declared);
                 let case = format!("{protocol}, {auth}, declared={declared}");
                 nu.arg(format!(
@@ -520,9 +498,7 @@ fn every_method_has_the_time_limit_and_its_error_names_no_credentials() {
             (method, call, "api_key=***")
         }));
     for (method, call, query) in calls {
-        let Some((message, _)) = failure("", &env, &format!("{import}; {call}")) else {
-            return;
-        };
+        let (message, _) = failure("", &env, &format!("{import}; {call}"));
         let sent = method.to_uppercase();
         assert!(
             message.contains(&format!(
@@ -546,9 +522,7 @@ fn a_url_that_nushell_refuses_is_named_without_credentials() {
         ("ana:passw0rd@localhost:notaport", "***@localhost:notaport"),
     ] {
         let env = [("KEYED_URL", url), ("KEYED_TOKEN", "t0ken")];
-        let Some((message, _)) = failure("", &env, &format!("{import}; keyed get")) else {
-            return;
-        };
+        let (message, _) = failure("", &env, &format!("{import}; keyed get"));
         assert!(
             message.contains(&format!(
                 "GET {shown}/pets?api_key=*** failed: Unsupported input: "
@@ -575,9 +549,7 @@ fn the_error_of_a_refused_request_names_no_credentials() {
     let url = address.replace("http://", "http://ana:passw0rd@");
     let env = [("KEYED_URL", &*url), ("KEYED_TOKEN", "t0ken")];
     let code = format!("{import}; keyed get --session s3ssion");
-    let Some((message, _)) = failure("", &env, &code) else {
-        return;
-    };
+    let (message, _) = failure("", &env, &code);
     let shown = address.replace("http://", "http://***@");
     assert!(
         message.contains(&format!(
@@ -605,9 +577,7 @@ fn an_error_names_the_query_parameters_and_hides_every_value() {
     ] {
         let (url, server) = serve(vec![(404, "Nope")]);
         let call = format!("petstore list-pets {flags}");
-        let Some((message, _)) = failure(&url, &[], &call) else {
-            return;
-        };
+        let (message, _) = failure(&url, &[], &call);
         let seen = server.join().unwrap();
         assert_eq!(seen[0].line, format!("GET /pets{sent} HTTP/1.1"));
         assert!(
@@ -643,9 +613,7 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
     ] {
         let env = [("KEYED_URL", base), ("KEYED_TOKEN", "Secret")];
         let call = format!("{import}; keyed get --session Secret");
-        let Some((message, _)) = failure("", &env, &call) else {
-            return;
-        };
+        let (message, _) = failure("", &env, &call);
         assert!(
             message.contains(&format!("GET {shown} failed: ")),
             "{base}: {message}"
@@ -660,7 +628,7 @@ fn an_error_hides_what_the_base_url_and_the_path_may_hold() {
 ['/pets?filter=Secret' '/users/@me?limit=Secret'] | each {{|path| $\"http://ana:Secret@host($path)\" | nus shown-url http://ana:Secret@host }} | to nuon",
         nuon_string(&petstore().to_string_lossy())
     );
-    let output = run_with("", &[], &code).unwrap();
+    let output = run_with("", &[], &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
@@ -698,9 +666,7 @@ fn a_trace_request_takes_brackets_in_its_url_and_shows_nothing_that_curl_prints(
         "answered 403\nNope\n",
         "failed: curl ended with exit code 52",
     ] {
-        let Some((message, _)) = failure("", &env, &code) else {
-            return;
-        };
+        let (message, _) = failure("", &env, &code);
         assert!(
             message.contains(&format!(
                 "TRACE {shown}/v[beta]/pets?session=***&api_key=*** {outcome}"
@@ -736,9 +702,7 @@ fn an_answer_without_a_body_is_complete() {
         },
     ]);
     let code = format!("{import}; [(keyed head) (keyed delete) (keyed get)] | to nuon");
-    let Some(output) = run_with("", &[("KEYED_URL", &url)], &code) else {
-        return;
-    };
+    let output = run_with("", &[("KEYED_URL", &url)], &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.trim(), r#"["", "", ""]"#, "{stderr}");
@@ -753,9 +717,7 @@ let given = [null, '', 45, ' 45 ', 1.5, '1e2', '2min', 1min, 0, '0sec']
 $given | each --keep-empty {{|limit| with-env {{PETSTORE_TIMEOUT: $limit}} {{ nus timeout petstore }} }} | to nuon",
         nuon_string(&module.to_string_lossy())
     );
-    let Some(output) = run_with("", &[], &code) else {
-        return;
-    };
+    let output = run_with("", &[], &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let limits = "[30sec, 30sec, 45sec, 45sec, 1500ms, 100sec, 2min, 1min, null, null]";
@@ -788,9 +750,7 @@ let gone = petstore delete-pets-pet-id 7 --force
     where: (petstore),
 } | to nuon
 "#;
-    let Some(output) = run(&url, code) else {
-        return;
-    };
+    let output = run(&url, code);
     let seen = server.join().unwrap();
     assert!(
         output.status.success(),
@@ -859,9 +819,7 @@ let gone = petstore delete-pets-pet-id 7 --force
 #[test]
 fn a_response_that_is_not_a_success_is_an_error_naming_the_status() {
     let (url, server) = serve(vec![(404, r#"{"code": 404, "message": "no such pet"}"#)]);
-    let Some(output) = run(&url, "petstore show-pet-by-id 9") else {
-        return;
-    };
+    let output = run(&url, "petstore show-pet-by-id 9");
     server.join().unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -875,15 +833,6 @@ fn a_response_that_is_not_a_success_is_an_error_naming_the_status() {
 
 #[test]
 fn http_wrapper_supports_head_options_binary_path_encoding_and_explicit_false() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = std::env::temp_dir().join(format!("nusage-http-parity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1067,7 +1016,7 @@ fn generate_library(dir: &Path, doc: &serde_json::Value, auth: &[&str]) {
 
 #[test]
 fn openapi_194_repeated_auth_is_one_login_and_respects_public_operations() {
-    let Some(mut client) = nu() else { return };
+    let mut client = nu();
     let dir = tempfile::tempdir().unwrap();
     let doc = serde_json::json!({
         "openapi":"3.1.0", "info":{"title":"Library"}, "paths":{
@@ -1103,7 +1052,7 @@ fn openapi_194_repeated_auth_is_one_login_and_respects_public_operations() {
 
 #[test]
 fn openapi_194_legacy_authorization_uses_available_credentials() {
-    let Some(mut client) = nu() else { return };
+    let mut client = nu();
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("library.usage.kdl");
     let mapping = dir.path().join("library.http.kdl");
@@ -1130,7 +1079,7 @@ fn openapi_194_legacy_authorization_uses_available_credentials() {
 
 #[test]
 fn openapi_194_typed_error_data_is_never_redacted() {
-    let Some(mut client) = nu() else { return };
+    let mut client = nu();
     let dir = tempfile::tempdir().unwrap();
     let doc = serde_json::json!({"openapi":"3.1.0", "info":{"title":"Library"}, "paths":{
         "/read":{"get":{"operationId":"read", "responses":{"401":{"content":{
@@ -1181,15 +1130,12 @@ fn openapi_194_typed_error_data_is_never_redacted() {
 #[test]
 fn openapi_194_only_the_selected_operation_sends_its_login() {
     use serde_json::json;
-    if nu().is_none() {
-        return;
-    }
     for (security, inherited) in [(json!([]), None), (json!([{"key": []}]), Some("s3cret"))] {
         let dir = tempfile::tempdir().unwrap();
         library(dir.path(), security);
         for token in [None, Some("s3cret")] {
             let (url, server) = serve(vec![(200, "{}"); 4]);
-            let mut client = nu().unwrap();
+            let mut client = nu();
             client
                 .current_dir(dir.path())
                 .env("LIBRARY_URL", url)
@@ -1320,7 +1266,7 @@ fn extract_fetch_errors_hide_query_and_header_credentials() {
 
 #[test]
 fn openapi_194_hides_a_login_repeated_by_the_server() {
-    let Some(mut client) = nu() else { return };
+    let mut client = nu();
     let dir = tempfile::tempdir().unwrap();
     library(dir.path(), serde_json::json!([]));
     let (url, server) = serve(vec![(401, "Unknown ticket: s3cret czNjcmV0")]);
@@ -1480,15 +1426,6 @@ fn openapi_194_plan_and_explain_follow_the_request() {
 
 #[test]
 fn extracted_openapi_boolean_params_send_explicit_false() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let doc = serde_json::json!({
         "openapi": "3.1.0",
         "info": { "title": "Flags API", "version": "1.0.0" },
@@ -1566,14 +1503,6 @@ let b = (flags-api list-items --active true)
 
 #[test]
 fn cookie_parameters_serialize_into_cookie_header_end_to_end() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
     let dir = std::env::temp_dir().join(format!("nusage-http-cookie-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1670,16 +1599,15 @@ fn json_body(schema: serde_json::Value) -> serde_json::Value {
 }
 
 /// `code` run by the `nu` on PATH, which itself has an empty PATH, so there is no `nus`, and no plugin.
-fn run_alone(url: &str, code: &str) -> Option<std::process::Output> {
-    let found = run_with("", &[], "$nu.current-exe")?;
+fn run_alone(url: &str, code: &str) -> std::process::Output {
+    let found = run_with("", &[], "$nu.current-exe");
     let nu = String::from_utf8(found.stdout).unwrap();
-    let output = Command::new(nu.trim())
+    Command::new(nu.trim())
         .args(["-n", "-c", code])
         .env("PATH", "")
         .env("EXAMPLE_URL", url)
         .output()
-        .unwrap();
-    Some(output)
+        .unwrap()
 }
 
 #[test]
@@ -1734,9 +1662,7 @@ fn a_body_that_its_schema_refuses_is_not_sent() {
         let code = format!(
             "{import}; try {{ {body} | example patch-plain 1 }} catch {{|err| print --stderr $err.msg $err.rendered; exit 1 }}"
         );
-        let Some(output) = run_alone(&url, &code) else {
-            return;
-        };
+        let output = run_alone(&url, &code);
         let message = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{body}: {message}");
         assert!(message.contains(says), "{body}: {message}");
@@ -1788,9 +1714,7 @@ fn a_field_that_the_schema_does_not_list_is_sent_with_a_hint() {
     let code = format!(
         "{import}; {sent} | example patch-plain 1; {{disabled: true, size: {{large: 1}}}} | example patch-plain 1; null"
     );
-    let Some(output) = run_alone(&url, &code) else {
-        return;
-    };
+    let output = run_alone(&url, &code);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
     let seen = server.join().unwrap();
@@ -1878,9 +1802,7 @@ fn a_checked_body_is_sent_as_it_was() {
             assert_eq!(module.contains("| nus checked-body"), checked, "{module}");
             let (url, server) = serve(vec![(200, "")]);
             let code = format!("{import}; {body} | example patch-plain 1");
-            let Some(output) = run_alone(&url, &code) else {
-                return;
-            };
+            let output = run_alone(&url, &code);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{body}: {stderr}");
             sent.push(server.join().unwrap().remove(0).body);
@@ -1921,9 +1843,7 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
         let (_, import) = example(dir.path(), &doc);
         let (url, server) = serve(vec![(200, ""); bodies.len()]);
         let calls = bodies.map(|body| format!("{body} | example patch-plain 1"));
-        let Some(output) = run_alone(&url, &format!("{import}; {}", calls.join("; "))) else {
-            return;
-        };
+        let output = run_alone(&url, &format!("{import}; {}", calls.join("; ")));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{media}: {stderr}");
         let seen = server.join().unwrap();
@@ -1957,9 +1877,7 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
     let (_, import) = example(dir.path(), &doc);
     let (url, server) = serve(vec![(200, "")]);
     let call = "{a: 1} | example patch-plain 1 --content-type application/vnd.own+json";
-    let Some(output) = run_alone(&url, &format!("{import}; {call}")) else {
-        return;
-    };
+    let output = run_alone(&url, &format!("{import}; {call}"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
@@ -2044,9 +1962,7 @@ fn a_body_may_leave_out_what_is_read_only() {
             nuon_string(&helpers.to_string_lossy()),
             check.unwrap()
         );
-        let Some(output) = run_alone(&url, &code) else {
-            return;
-        };
+        let output = run_alone(&url, &code);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{schema}: {stderr}");
         assert!(!stderr.contains("hint:"), "{schema}: {stderr}");
@@ -2238,9 +2154,7 @@ $cases.schemas | each {{|schema|
         nuon_string(&helpers.to_string_lossy()),
         nuon_string(&cases.to_string_lossy()),
     );
-    let Some(output) = run_with("", &[], &code) else {
-        return;
-    };
+    let output = run_with("", &[], &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let accepted: Vec<Vec<bool>> = serde_json::from_slice(&output.stdout).unwrap();
@@ -2291,9 +2205,7 @@ for schema in [
 }}"###,
         nuon_string(&helpers.to_string_lossy()),
     );
-    let Some(output) = run_with("", &[], &code) else {
-        return;
-    };
+    let output = run_with("", &[], &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
 }
@@ -2321,9 +2233,7 @@ fn help_lists_the_fields_of_the_body() {
         }))),
     );
     let code = format!("{import}; help example patch-plain");
-    let Some(output) = run_alone("", &code) else {
-        return;
-    };
+    let output = run_alone("", &code);
     let help = String::from_utf8(output.stdout).unwrap();
     let fields = r#"
 Body: record
@@ -2357,9 +2267,7 @@ fn a_bare_operation_is_described_by_its_request_and_may_have_a_parameter_named_b
     let code = format!(
         "{import}; {{a: 1}} | example patch-plain 1 --body full | ignore; help example patch-plain"
     );
-    let Some(output) = run_alone(&url, &code) else {
-        return;
-    };
+    let output = run_alone(&url, &code);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let seen = server.join().unwrap().remove(0);

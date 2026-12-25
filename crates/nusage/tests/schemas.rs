@@ -410,10 +410,6 @@ fn live_model_json_outputs_conform_to_model_schema() {
 
 #[test]
 fn live_observe_events_conform_to_observe_event_schema() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return;
-    }
     let event_schema = include_str!("../schemas/observe-event.schema.json");
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -473,10 +469,6 @@ fn live_observe_events_conform_to_observe_event_schema() {
 
 #[test]
 fn live_mise_output_plans_conform_to_mise_output_schema() {
-    if Command::new("mise").arg("--version").output().is_err() {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return;
-    }
     let output_schema = include_str!("../schemas/mise-output.schema.json");
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

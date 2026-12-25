@@ -875,114 +875,15 @@ function extract_id(line,    s) {{
 
 #[test]
 fn cli_ws_send_binary_sends_binary_frame() {
-    use base64::Engine as _;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::process::{Command, Stdio};
-
-    // Minimal pure-Rust SHA-1 (RFC 3174) for RFC 6455 Sec-WebSocket-Accept handshake in tests.
-    fn sha1(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [
-            0x6745_2301,
-            0xEFCD_AB89,
-            0x98BA_DCFE,
-            0x1032_5476,
-            0xC3D2_E1F0,
-        ];
-        let mut msg = data.to_vec();
-        let bit_len = (data.len() as u64) * 8;
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                    _ => (b ^ c ^ d, 0xCA62_C1D6),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut ws_key = String::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':')
-                && k.eq_ignore_ascii_case("sec-websocket-key")
-            {
-                ws_key = v.trim().to_string();
-            }
-        }
-        let accept_src = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let accept = base64::engine::general_purpose::STANDARD.encode(sha1(accept_src.as_bytes()));
-        let handshake = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        reader.get_mut().write_all(handshake.as_bytes()).unwrap();
-
-        // Read one masked client WebSocket frame and verify opcode == 0x2 (binary).
-        let mut hdr = [0u8; 2];
-        reader.read_exact(&mut hdr).unwrap();
-        let opcode = hdr[0] & 0x0f;
-        let masked = (hdr[1] & 0x80) != 0;
-        let len = (hdr[1] & 0x7f) as usize;
-        assert!(masked, "client WS frames must be masked");
-        let mut mask = [0u8; 4];
-        reader.read_exact(&mut mask).unwrap();
-        let mut payload = vec![0u8; len];
-        reader.read_exact(&mut payload).unwrap();
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-        (opcode, payload)
+        tungstenite::accept(stream).unwrap().read().unwrap()
     });
 
     let raw_bytes: &[u8] = &[0x00, 0xfe, 0xca, 0xff, 0x42];
@@ -997,15 +898,14 @@ fn cli_ws_send_binary_sends_binary_frame() {
         .unwrap();
     child.stdin.take().unwrap().write_all(raw_bytes).unwrap();
     let out = child.wait_with_output().unwrap();
-    let (opcode, payload) = server.join().unwrap();
+    let frame = server.join().unwrap();
 
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(opcode, 0x2, "expected WebSocket binary frame opcode (0x2)");
-    assert_eq!(payload, raw_bytes);
+    assert_eq!(frame, tungstenite::Message::binary(raw_bytes));
 }
 
 #[cfg(unix)]
@@ -1016,15 +916,6 @@ fn protocol_wrappers_cover_graphql_opname_fields_rpc_position_either_events_mcp_
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
-
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
 
     let dir = std::env::temp_dir().join(format!("nusage-protocol-parity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1370,15 +1261,6 @@ let grpc_out = (gsvc ping --msg hi)
 #[test]
 fn protocol_helpers_preserve_positional_and_explicit_nulls_and_grpc_streaming_lists() {
     use std::process::Command;
-
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
 
     let dir = temp_dir("nulls-and-grpc-list");
     let rpc_spec = dir.join("rpc.usage.kdl");

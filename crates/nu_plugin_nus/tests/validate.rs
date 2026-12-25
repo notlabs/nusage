@@ -229,18 +229,6 @@ fn a_schema_that_holds_nothing_is_an_error() {
 /// Skipped without `nu`, except in CI, where it fails.
 #[test]
 fn the_binary_serves_nushell() {
-    if std::process::Command::new("nu")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
     let schema = schema_file("binary", SCHEMA);
     let plugin = env!("CARGO_BIN_EXE_nu_plugin_nus");
     let code = format!(
@@ -265,18 +253,6 @@ fn the_binary_serves_nushell() {
 /// Register the built `nu_plugin_nus` binary into an isolated temporary plugin config via `nus plugin register`'s helper and confirm Nushell lists it.
 #[test]
 fn plugin_register_writes_isolated_plugin_config() {
-    if std::process::Command::new("nu")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
     let dir = std::env::temp_dir().join(format!("nu-plugin-register-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

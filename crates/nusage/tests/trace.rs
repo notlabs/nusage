@@ -1,5 +1,4 @@
 //! The traces of scripts, as a collector gets them, and that a script runs the same with one as without.
-//! Nushell runs the scripts, so without `nu` on PATH a test is skipped, except in CI, where it fails.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -158,21 +157,13 @@ fn attributes(span: &Span) -> Vec<String> {
     all
 }
 
-/// A directory with these files, or `None` without a `nu` to run them.
-fn scripts(files: &[(&str, &str)]) -> Option<tempfile::TempDir> {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return None;
-    }
+/// A directory with these files.
+fn scripts(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     for (name, text) in files {
         std::fs::write(dir.path().join(name), text).unwrap();
     }
-    Some(dir)
+    dir
 }
 
 /// This command without what the environment of the tests says about tracing.
@@ -206,7 +197,7 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn a_script_sends_its_command_and_steps_in_the_trace_it_is_in() {
-    let Some(dir) = scripts(&[
+    let dir = scripts(&[
         ("mod.nu", "#!/usr/bin/env nus\n#USAGE bin \"pets\"\n"),
         (
             "feed.nu",
@@ -217,9 +208,7 @@ with-span \"broken\" { ^$env.NUS missing.nu }
 ",
         ),
         ("other.nu", "#!/usr/bin/env nus\nexit 0\n"),
-    ]) else {
-        return;
-    };
+    ]);
     let collector = Server::collector();
     let output = traced(&dir.path().join("feed.nu"), &collector.url)
         .arg("Kit")
@@ -290,16 +279,14 @@ const REFUSED: &str =
 
 #[test]
 fn a_request_is_a_span_that_the_service_can_continue() {
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "ask.nu",
         "#!/usr/bin/env nus
 use pets.nu *
 with-span \"look\" { pets show 7 } | ignore
 with-env {PETS_URL: $env.BROKEN} { try { pets show 7 } }
 ",
-    )]) else {
-        return;
-    };
+    )]);
     client(dir.path());
     let collector = Server::collector();
     let (service, refusing) = (Server::start(Some(PETS)), Server::start(Some(REFUSED)));
@@ -347,9 +334,7 @@ with-env {PETS_URL: $env.BROKEN} { try { pets show 7 } }
 
 #[test]
 fn a_request_carries_the_trace_on_without_a_collector() {
-    let Some(dir) = scripts(&[]) else {
-        return;
-    };
+    let dir = scripts(&[]);
     client(dir.path());
     let service = Server::start(Some(PETS));
     let create = "{a: 1} | pets create";
@@ -389,7 +374,7 @@ fn a_request_carries_the_trace_on_without_a_collector() {
 
 #[test]
 fn a_trace_holds_no_value_that_could_be_a_secret() {
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "ask.nu",
         "#!/usr/bin/env nus
 #USAGE bin \"ask\"
@@ -404,9 +389,7 @@ with-span \"step\" {
 }
 error make {msg: $\"5ecret-last ($usage.args.key)\"}
 ",
-    )]) else {
-        return;
-    };
+    )]);
     client(dir.path());
     let refusing = Server::start(Some(REFUSED));
     let address = refusing.url.replace("http://", "");
@@ -443,7 +426,7 @@ error make {msg: $\"5ecret-last ($usage.args.key)\"}
 
 #[test]
 fn a_script_runs_the_same_whatever_the_collector_does() {
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "work.nu",
         "#!/usr/bin/env nus
 print 'out'
@@ -452,9 +435,7 @@ with-span 'step' { print $in }
 date now | into int | save ended
 error make --unspanned {msg: 'on purpose'}
 ",
-    )]) else {
-        return;
-    };
+    )]);
     let script = dir.path().join("work.nu");
     let run = |command: &mut Command| -> (Output, Duration) {
         let input = std::fs::File::open(&script).unwrap();
@@ -503,15 +484,13 @@ error make --unspanned {msg: 'on purpose'}
 
 #[test]
 fn nothing_is_sent_with_tracing_off() {
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "work.nu",
         "#!/usr/bin/env nus
 #USAGE arg \"[word]\"
 with-span 'step' { $env.NUS_TRACE_FILE? | describe | print }
 ",
-    )]) else {
-        return;
-    };
+    )]);
     let script = dir.path().join("work.nu");
     let collector = Server::collector();
     let unsampled = AROUND.replace("-01", "-00");
@@ -543,7 +522,7 @@ with-span 'step' { $env.NUS_TRACE_FILE? | describe | print }
 
 #[test]
 fn a_step_runs_the_same_with_and_without_a_trace() {
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "steps.nu",
         r#"#!/usr/bin/env nus
 print (1.. | with-span "lazy input" { first 3 } | to nuon)
@@ -554,9 +533,7 @@ print (try { with-span "program" { ^$env.NUS missing.nu } } catch {|error| $erro
 print (try { with-span "error" { error make {msg: "own words"} } } catch { get msg })
 with-span "outer" { with-span "inner" { exit 4 } }
 "#,
-    )]) else {
-        return;
-    };
+    )]);
     let script = dir.path().join("steps.nu");
     let collector = Server::collector();
     let expected = "[1, 2, 3]\n7\nnothing\n5\n2\nown words\n";
@@ -576,7 +553,7 @@ with-span "outer" { with-span "inner" { exit 4 } }
 
 #[test]
 fn a_called_script_and_the_checker_know_the_steps() {
-    let Some(dir) = scripts(&[
+    let dir = scripts(&[
         (
             "caller.nu",
             "#!/usr/bin/env nus
@@ -591,9 +568,7 @@ with-span \"own\" { print $word }
 with-span \"in it\" { \"word\" }
 ",
         ),
-    ]) else {
-        return;
-    };
+    ]);
     let script = dir.path().join("caller.nu");
     let collector = Server::collector();
     let output = traced(&script, &collector.url).output().unwrap();
@@ -616,7 +591,7 @@ with-span \"in it\" { \"word\" }
 
 #[test]
 fn a_plan_sees_what_a_step_does() {
-    let Some(dir) = scripts(&[
+    let dir = scripts(&[
         (
             "pure.nu",
             "#!/usr/bin/env nus\n[1 2] | with-span sum { math sum }\n",
@@ -634,9 +609,7 @@ fn a_plan_sees_what_a_step_does() {
             "own.nu",
             "#!/usr/bin/env nus\nconst A = 1; def with-span [name: string, step: closure] { rm gone.txt }\nwith-span x { 1 }\n",
         ),
-    ]) else {
-        return;
-    };
+    ]);
     for (script, verdict) in [
         ("pure.nu", "pure"),
         ("write.nu", "workspace"),
@@ -661,7 +634,7 @@ fn a_script_can_have_a_step_of_its_own_or_none_of_nusage() {
 def --env \"with-span\" [name: string] { $\"own ($name)\" }
 print (with-span x)
 ";
-    let Some(dir) = scripts(&[
+    let dir = scripts(&[
         ("own.nu", own),
         ("later.nu", &own.replace("\ndef", "\nconst A = 1; def")),
         (
@@ -673,9 +646,7 @@ print (with-span x)
             "plain.nu",
             "# without a with-span\ndef main [...rest] { print $rest.0 }\n",
         ),
-    ]) else {
-        return;
-    };
+    ]);
     for (args, expected) in [
         (&["own.nu"][..], "own x\n"),
         (&["check", "own.nu"], ""),
@@ -700,15 +671,13 @@ print (with-span x)
 
 #[test]
 fn only_the_first_script_of_a_run_waits_for_a_collector_that_hangs() {
-    let Some(dir) = scripts(&[
+    let dir = scripts(&[
         (
             "outer.nu",
             "#!/usr/bin/env nus\n1..3 | each { ^$env.NUS inner.nu } | str join ' ' | print\n",
         ),
         ("inner.nu", "#!/usr/bin/env nus\nprint hi\n"),
-    ]) else {
-        return;
-    };
+    ]);
     let hanging = Server::start(None);
     let output = traced(&dir.path().join("outer.nu"), &hanging.url)
         .current_dir(dir.path())
@@ -736,9 +705,7 @@ fn ignoring(signal: &str, nus: &Command) -> Command {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_traced_script_runs_once_when_its_end_goes_unreported() {
-    let Some(dir) = scripts(&[("once.nu", "#!/usr/bin/env nus\nprint once\nexit 7\n")]) else {
-        return;
-    };
+    let dir = scripts(&[("once.nu", "#!/usr/bin/env nus\nprint once\nexit 7\n")]);
     let collector = Server::collector();
     let nus = traced(&dir.path().join("once.nu"), &collector.url);
     let output = ignoring("CHLD", &nus).output().unwrap();
@@ -766,10 +733,7 @@ fn ends(pid: nix::unistd::Pid) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_traced_script_ends_when_its_terminal_closes() {
-    let Some(dir) = scripts(&[("wait.nu", "#!/usr/bin/env nus\nprint $nu.pid\nsleep 1min\n")])
-    else {
-        return;
-    };
+    let dir = scripts(&[("wait.nu", "#!/usr/bin/env nus\nprint $nu.pid\nsleep 1min\n")]);
     let collector = Server::collector();
     let mut terminal = untraced("script");
     let terminal = terminal
@@ -802,14 +766,12 @@ fn a_signal_ends_a_traced_script_as_it_would_any() {
     use nix::unistd::Pid;
     use std::os::unix::process::ExitStatusExt as _;
 
-    let Some(dir) = scripts(&[(
+    let dir = scripts(&[(
         "wait.nu",
         "#!/usr/bin/env nus
 try { print $nu.pid; sleep 1min } finally { print cleaned }
 ",
-    )]) else {
-        return;
-    };
+    )]);
     let script = dir.path().join("wait.nu");
     let collector = Server::collector();
     let mut sent = Vec::new();
@@ -866,9 +828,7 @@ fn a_signal_reaches_what_a_script_becomes_once() {
     use nix::unistd::Pid;
 
     let collector = Server::collector();
-    let Some((dir, mut nus)) = serving(&collector) else {
-        return;
-    };
+    let (dir, mut nus) = serving(&collector);
     let pid = Pid::from_raw(nus.id().cast_signed());
     let mut out = BufReader::new(nus.stdout.take().unwrap());
     let mut said = String::new();
@@ -915,7 +875,7 @@ fn a_signal_reaches_what_a_script_becomes_once() {
 
 /// A script in a process group of its own that says which signals it gets, until there is a file `done`.
 #[cfg(unix)]
-fn serving(collector: &Server) -> Option<(tempfile::TempDir, std::process::Child)> {
+fn serving(collector: &Server) -> (tempfile::TempDir, std::process::Child) {
     use std::os::unix::process::CommandExt as _;
 
     let dir = scripts(&[
@@ -925,14 +885,14 @@ fn serving(collector: &Server) -> Option<(tempfile::TempDir, std::process::Child
             // It is busy all the time, as two signals at once count as one where it sleeps.
             "trap 'echo int' INT\ntrap 'echo term' TERM\necho ready\nwhile [ ! -e done ]; do :; done\n",
         ),
-    ])?;
+    ]);
     let nus = traced(&dir.path().join("serve.nu"), &collector.url)
         .current_dir(dir.path())
         .process_group(0)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    Some((dir, nus))
+    (dir, nus)
 }
 
 /// The script can be ready before the process that tells whether the group had a signal.
@@ -943,9 +903,7 @@ fn a_signal_to_the_group_as_a_script_starts_reaches_it_once() {
     use nix::unistd::Pid;
 
     let collector = Server::collector();
-    let Some((dir, mut nus)) = serving(&collector) else {
-        return;
-    };
+    let (dir, mut nus) = serving(&collector);
     let pid = Pid::from_raw(nus.id().cast_signed());
     // Hold that process back from its first moment on.
     let children = format!("/proc/{pid}/task/{pid}/children");
@@ -979,9 +937,7 @@ fn a_signal_to_the_group_as_a_script_starts_reaches_it_once() {
 
 #[test]
 fn a_run_that_is_not_sampled_says_so_to_the_scripts_in_it() {
-    let Some(dir) = scripts(&[("ask.nu", "#!/usr/bin/env nus\nprint $env.TRACEPARENT\n")]) else {
-        return;
-    };
+    let dir = scripts(&[("ask.nu", "#!/usr/bin/env nus\nprint $env.TRACEPARENT\n")]);
     let collector = Server::collector();
     let output = traced(&dir.path().join("ask.nu"), &collector.url)
         .env("OTEL_TRACES_SAMPLER", "always_off")

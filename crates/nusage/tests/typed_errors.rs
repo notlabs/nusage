@@ -33,23 +33,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn find_nu() -> Option<String> {
-    if Command::new("nu").arg("--version").output().is_ok() {
-        return Some("nu".to_string());
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let mise_nu = format!("{home}/.local/share/mise/installs/nu/latest/.mise-bins/nu");
-        if Path::new(&mise_nu).is_file() {
-            return Some(mise_nu);
-        }
-    }
-    assert!(
-        std::env::var("CI").as_deref() != Ok("true"),
-        "nu is not on PATH"
-    );
-    None
-}
-
 fn nus_bin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nus"))
         .parent()
@@ -58,14 +41,13 @@ fn nus_bin_dir() -> PathBuf {
 }
 
 fn run_nu(script: &str, extra_path: &[&Path], env_vars: &[(&str, &str)]) -> std::process::Output {
-    let nu = find_nu().expect("nu available");
     let mut paths: Vec<PathBuf> = extra_path.iter().map(|p| p.to_path_buf()).collect();
     paths.push(nus_bin_dir());
     if let Some(existing) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
     let joined = std::env::join_paths(paths).unwrap();
-    let mut cmd = Command::new(nu);
+    let mut cmd = Command::new("nu");
     cmd.args(["-n", "-c", script]).env("PATH", joined);
     for (k, v) in env_vars {
         cmd.env(k, v);
@@ -119,11 +101,6 @@ fn serve_http(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<(
 #[cfg(unix)]
 #[test]
 fn binary_typed_errors_and_static_checks_end_to_end() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
-
     let dir = temp_dir("binary");
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -402,11 +379,6 @@ let defect_raised = (try {{ checker review --mode defect_undeclared; false }} ca
 
 #[test]
 fn http_typed_errors_end_to_end() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
-
     let dir = temp_dir("http");
     std::fs::write(
         dir.join("schemas/get-item.schema.json"),
@@ -542,11 +514,6 @@ let undeclared_500 = (try {{ items get-item crash; null }} catch {{|err| $err | 
 
 #[test]
 fn rpc_typed_errors_http_end_to_end() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
-
     let dir = temp_dir("openrpc");
     std::fs::write(
         dir.join("schemas/math-divide.schema.json"),
@@ -779,10 +746,6 @@ cmd "verify" {
 
 #[test]
 fn script_typed_errors_sibling_exhaustiveness_and_process_mise_boundaries() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
     let dir = temp_dir("script-nusage-error");
     let nus = env!("CARGO_BIN_EXE_nus");
 
@@ -1133,7 +1096,7 @@ match (./query.nu --mode $usage.flags.mode) {
     assert_eq!(json_err_bad.status.code(), Some(1), "{json_err_bad:?}");
 
     // 5. Real Mise `depends` facade propagates exit 3, empty stdout, and decodable Err on stderr.
-    if Command::new("mise").arg("--version").output().is_ok() {
+    {
         let mise_root = dir.join("mise-proj");
         std::fs::create_dir_all(&mise_root).unwrap();
         std::fs::write(
@@ -1144,7 +1107,7 @@ match (./query.nu --mode $usage.flags.mode) {
             ),
         )
         .unwrap();
-        let nu_exe = Command::new(find_nu().unwrap())
+        let nu_exe = Command::new("nu")
             .args(["-n", "-c", "$nu.current-exe"])
             .output()
             .unwrap();
@@ -1237,10 +1200,6 @@ match (./query.nu --mode $usage.flags.mode) {
 #[cfg(unix)]
 #[test]
 fn grpc_server_streaming_typed_errors_validate_jsonl_envelopes() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
     let dir = temp_dir("grpc-stream-errors");
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1362,11 +1321,6 @@ let internal_raised = (try {{ stream watch --mode internal; false }} catch {{ tr
 
 #[test]
 fn http_typed_errors_match_status_classes_and_default() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = temp_dir("http-status-class-default");
     std::fs::write(
         dir.join("schemas/check.schema.json"),
@@ -1511,11 +1465,6 @@ cmd "check" method="get" path="/check"
 
 #[test]
 fn graphql_typed_errors_match_extensions_code() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = temp_dir("graphql-typed-errors");
     let spec_path = dir.join("gapi.usage.kdl");
     let gql_path = dir.join("gapi.graphql.kdl");
@@ -1615,11 +1564,6 @@ let undeclared_raised = (try {{ gapi user --id 3; false }} catch {{ true }})
 #[test]
 fn mcp_typed_errors_match_tool_is_error_and_rpc_code() {
     use std::os::unix::fs::PermissionsExt;
-
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
 
     let dir = temp_dir("mcp-typed-errors");
     let bin_dir = dir.join("bin");
@@ -1753,10 +1697,6 @@ let undeclared_raised = (try {{ tool run --mode crash; false }} catch {{ true }}
 #[cfg(unix)]
 #[test]
 fn decoded_strict_raises_defect_when_neither_plugin_nor_nus_is_available() {
-    let Some(nu) = find_nu() else {
-        eprintln!("skipped: nu is not available");
-        return;
-    };
     let dir = temp_dir("missing-nus");
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -1796,7 +1736,7 @@ cmd "go" {
     std::fs::write(&mod_path, &generated).unwrap();
 
     // Resolve the actual `nu` binary (not a mise command-wrapper/shim that would re-inject `nus` into PATH).
-    let real_nu_out = Command::new(&nu)
+    let real_nu_out = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
         .output()
         .unwrap();
@@ -1845,10 +1785,6 @@ cmd "go" {
 
 #[test]
 fn large_schema_exceeding_argv_limit_validates_without_argument_list_too_long() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
     let dir = temp_dir("large-schema");
     let mut props = serde_json::Map::new();
     props.insert("ok".into(), json!({"type": "boolean"}));

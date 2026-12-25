@@ -1,5 +1,4 @@
 //! usage's argv corpus through `nus parse`: each vector's spec becomes a script's `#USAGE` header, the script is parsed with the vector's argv and environment, and the `$usage` record has to hold everything `expect.ok` binds, or the arguments have to be rejected when the vector expects an error.
-//! The corpus is usage's own, at `$NUS_CORPUS` (the `corpus/` directory of its source, which `mise.toml` installs); without it the test is skipped, except in CI, where it fails.
 //! The format is usage's:
 //! <https://github.com/jdx/usage/blob/main/corpus/README.md>
 //!
@@ -16,16 +15,8 @@ use usage::kdl::{KdlDocument, KdlNode};
 
 #[test]
 fn usage_corpus_binds_the_same() {
-    let Ok(corpus) = std::env::var("NUS_CORPUS") else {
-        // The mise task sets it; a bare `cargo test` without the corpus says so, and in CI
-        // that is a failure, since a check that did not run proves nothing.
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "NUS_CORPUS is not set; `mise run //nusage:test` sets it to usage's corpus"
-        );
-        eprintln!("NUS_CORPUS is not set; usage's corpus is not posed");
-        return;
-    };
+    let corpus = std::env::var("NUS_CORPUS")
+        .expect("`mise run //crates/nusage:test` sets NUS_CORPUS to the Usage corpus");
     let corpus = Path::new(&corpus);
     let mut files: Vec<_> = std::fs::read_dir(corpus)
         .unwrap_or_else(|err| panic!("{}: {err}", corpus.display()))

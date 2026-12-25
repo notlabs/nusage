@@ -9,15 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// A directory with a stand-in for the CLI of `fixtures/binary-everyday`, or nothing without `nu`.
-fn project(name: &str) -> Option<PathBuf> {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return None;
-    }
+/// A directory with a stand-in for the CLI of `fixtures/binary-everyday`.
+fn project(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nusage-uncaught-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -35,7 +28,7 @@ echo '{"id":"a"}'
     )
     .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    Some(dir)
+    dir
 }
 
 fn module() -> PathBuf {
@@ -95,9 +88,7 @@ const NUS: &str = env!("CARGO_BIN_EXE_nus");
 
 #[test]
 fn an_uncaught_failure_exits_as_the_tool_did_and_shows_its_text_once() {
-    let Some(dir) = project("failure") else {
-        return;
-    };
+    let dir = project("failure");
     let said = "no such revision";
     for (body, args, input, stdout) in [
         (
@@ -188,9 +179,7 @@ fn an_uncaught_failure_exits_as_the_tool_did_and_shows_its_text_once() {
 
 #[test]
 fn a_failure_in_a_command_that_nus_defines_exits_as_the_tool_did() {
-    let Some(dir) = project("defined") else {
-        return;
-    };
+    let dir = project("defined");
     let child = dir.join("child.nu");
     fs::rename(write(&dir, "repo log -r nope"), &child).unwrap();
     let package = dir.join("package/repo");
@@ -226,9 +215,7 @@ fn a_failure_in_a_command_that_nus_defines_exits_as_the_tool_did() {
 /// Nushell itself is what these are compared with, so its own changes don't matter here.
 #[test]
 fn everything_else_ends_as_in_nushell() {
-    let Some(dir) = project("same") else {
-        return;
-    };
+    let dir = project("same");
     for (body, input) in [
         ("repo log", None),
         ("[[a b]; [1 {c: 2}] [3 [4 5]]]", None),
@@ -286,9 +273,7 @@ fn everything_else_ends_as_in_nushell() {
 /// The list holds until the test has read its first row, so the row can only have come before the end.
 #[test]
 fn a_slow_list_shows_as_it_arrives() {
-    let Some(dir) = project("slow") else {
-        return;
-    };
+    let dir = project("slow");
     // Nushell shows the rows of each second together.
     let script = write(
         &dir,
@@ -314,9 +299,7 @@ fn a_slow_list_shows_as_it_arrives() {
 /// The input stays open while the script runs, as in a terminal or below a program that holds the pipe.
 #[test]
 fn a_script_does_not_wait_for_input_it_never_reads() {
-    let Some(dir) = project("open") else {
-        return;
-    };
+    let dir = project("open");
     for (body, code) in [
         ("repo log", 0),
         ("[1 2]", 0),
@@ -352,9 +335,7 @@ fn a_script_does_not_wait_for_input_it_never_reads() {
 /// A program at the end of a script writes to the script's own stdout, such as a terminal, and not into a pipe.
 #[test]
 fn an_external_at_the_end_has_the_stdout_of_the_script() {
-    let Some(dir) = project("stdout") else {
-        return;
-    };
+    let dir = project("stdout");
     let external = "^sh -c 'if [ -f /dev/stdout ]; then echo own; else echo pipe; fi'";
     for (body, expected) in [
         (external.to_string(), "own"),

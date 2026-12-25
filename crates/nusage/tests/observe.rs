@@ -10,24 +10,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn installed_nu() -> Option<&'static str> {
-    static NU: OnceLock<Option<String>> = OnceLock::new();
+fn installed_nu() -> &'static str {
+    static NU: OnceLock<String> = OnceLock::new();
     NU.get_or_init(|| {
-        let Ok(nu) = Command::new("nu")
+        let nu = Command::new("nu")
             .args(["-n", "-c", "$nu.current-exe"])
             .output()
-        else {
-            assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-            return None;
-        };
+            .unwrap();
         assert!(nu.status.success(), "{nu:?}");
-        Some(String::from_utf8(nu.stdout).unwrap().trim().to_owned())
+        String::from_utf8(nu.stdout).unwrap().trim().to_owned()
     })
-    .as_deref()
 }
 
-fn project(label: &str, body: &str) -> Option<(TempDir, Command)> {
-    let nu = installed_nu()?;
+fn project(label: &str, body: &str) -> (TempDir, Command) {
+    let nu = installed_nu();
     let temp = tempfile::Builder::new()
         .prefix(&format!("nus-observe-{label}-"))
         .tempdir()
@@ -49,7 +45,7 @@ fn project(label: &str, body: &str) -> Option<(TempDir, Command)> {
         .env_remove("NUS_MISE")
         .env_remove("NUS_MISE_VARS")
         .arg("observe");
-    Some((temp, command))
+    (temp, command)
 }
 
 fn events(bytes: &[u8]) -> Vec<Value> {
@@ -81,7 +77,7 @@ fn stream(events: &[Value], name: &str) -> Vec<u8> {
 #[cfg(unix)]
 fn observe_preserves_words_stdin_bytes_stderr_and_exit_code() {
     use std::io::Write;
-    let Some((dir, mut cmd)) = project(
+    let (dir, mut cmd) = project(
         "bytes",
         r#"#USAGE arg "<message>"
 let input = ($in | into string)
@@ -90,9 +86,7 @@ print -n $input
 print -n -e 'progress'
 ^cat payload
 exit 23"#,
-    ) else {
-        return;
-    };
+    );
     let payload: Vec<_> = (0..=255u8).cycle().take(131_073).collect();
     fs::write(dir.path().join("payload"), &payload).unwrap();
     let mut child = cmd
@@ -121,9 +115,7 @@ exit 23"#,
 
 #[test]
 fn observe_deadline_stops_a_silent_child() {
-    let Some((_dir, mut cmd)) = project("timeout", "sleep 20sec") else {
-        return;
-    };
+    let (_dir, mut cmd) = project("timeout", "sleep 20sec");
     let out = cmd
         .args(["--timeout-ms", "120", "run.nu"])
         .output()
@@ -147,9 +139,7 @@ fn terminal_input_reaches_the_observed_process_group() {
         io::{BufRead, BufReader, Read, Write},
     };
     // This foreground reader deliberately handles Ctrl-C by ignoring it.
-    let Some((dir, cmd)) = project("tty", "exec env --ignore-signal=INT cat /dev/tty") else {
-        return;
-    };
+    let (dir, cmd) = project("tty", "exec env --ignore-signal=INT cat /dev/tty");
     // Give the observer its own controlling terminal, with an ordinary
     // pipe for events. A reader left in the background would stop on SIGTTIN.
     let tty = nix::pty::openpty(None, None).unwrap();
@@ -216,9 +206,7 @@ fn observer_reclaims_the_terminal_after_a_nested_handoff() {
         assert!(result.status.success(), "{result:?}");
         return;
     }
-    let Some((_dir, mut cmd)) = project("nested-tty", "print ready; sleep 20sec") else {
-        return;
-    };
+    let (_dir, mut cmd) = project("nested-tty", "print ready; sleep 20sec");
     let mut observer = cmd
         .args(["--timeout-ms", "5000", "run.nu"])
         .stdout(Stdio::piped())
@@ -260,9 +248,7 @@ fn observer_reclaims_the_terminal_after_a_nested_handoff() {
 
 #[test]
 fn zero_timeout_still_brackets_the_invocation() {
-    let Some((_dir, mut cmd)) = project("zero", "sleep 20sec") else {
-        return;
-    };
+    let (_dir, mut cmd) = project("zero", "sleep 20sec");
     let out = cmd.args(["--timeout-ms", "0", "run.nu"]).output().unwrap();
     assert_eq!(out.status.code(), Some(124), "{out:?}");
     let events = events(&out.stdout);
@@ -276,9 +262,7 @@ fn a_full_event_pipe_does_not_delay_process_group_cancellation() {
         io::{BufRead, BufReader, Read},
         time::{Duration, Instant},
     };
-    let Some((dir, mut cmd)) = project("slow-reader", "^cat payload; sleep 20sec") else {
-        return;
-    };
+    let (dir, mut cmd) = project("slow-reader", "^cat payload; sleep 20sec");
     fs::write(dir.path().join("payload"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
     let mut child = cmd
         .args(["--timeout-ms", "1200", "run.nu"])
@@ -341,12 +325,10 @@ fn terminate_after_progress(mut cmd: Command) -> Value {
 #[cfg(unix)]
 #[test]
 fn supervisor_can_stop_a_running_descendant_after_reading_progress() {
-    let Some((dir, cmd)) = project(
+    let (dir, cmd) = project(
         "term",
         r#"^$env.OBSERVE_NU -n -c 'print "ready"; sleep 2sec; "late" | save escaped'"#,
-    ) else {
-        return;
-    };
+    );
     let finished = terminate_after_progress(cmd);
     assert_eq!(
         finished["signal"],
@@ -361,21 +343,17 @@ fn supervisor_can_stop_a_running_descendant_after_reading_progress() {
 fn cancellation_finishes_even_when_a_detached_writer_holds_the_pipe() {
     // The writer exits when the test directory goes away, or after five seconds
     // even if an observer regression makes the parent wait for EOF.
-    let Some((_dir, cmd)) = project(
+    let (_dir, cmd) = project(
         "detached",
         r#"^setsid $env.OBSERVE_NU -n -c 'print "ready"; for _ in 1..100 { if not ("run.nu" | path exists) { break }; sleep 50ms }'"#,
-    ) else {
-        return;
-    };
+    );
     let finished = terminate_after_progress(cmd);
     assert_eq!(finished["failure"]["output_incomplete"], true);
 }
 
 #[test]
 fn a_broken_event_sink_stops_the_invocation() {
-    let Some((dir, mut cmd)) = project("sink", "sleep 2sec; 'late' | save escaped") else {
-        return;
-    };
+    let (dir, mut cmd) = project("sink", "sleep 2sec; 'late' | save escaped");
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let out = cmd.arg("run.nu").stdout(writer).output().unwrap();
@@ -383,14 +361,10 @@ fn a_broken_event_sink_stops_the_invocation() {
     assert!(!dir.path().join("escaped").exists());
 }
 
-fn mise_project(task: &str) -> Option<(TempDir, Command)> {
-    if Command::new("mise").arg("--version").output().is_err() {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return None;
-    }
-    let (temp, mut cmd) = project("mise", "")?;
+fn mise_project(task: &str) -> (TempDir, Command) {
+    let (temp, mut cmd) = project("mise", "");
     let dir = temp.path();
-    let nu = installed_nu().unwrap();
+    let nu = installed_nu();
     let shell = serde_json::to_string(&format!(r#""{nu}" -n -c"#)).unwrap();
     // File tasks run outside the configured inline shell. Give their shebang
     // interpreter the same Nu even when Mise rebuilds PATH for this project.
@@ -416,7 +390,7 @@ fn mise_project(task: &str) -> Option<(TempDir, Command)> {
         .env_remove("__MISE_DIFF")
         .env_remove("__MISE_ORIG_PATH")
         .env_remove("__MISE_SESSION");
-    Some((temp, cmd))
+    (temp, cmd)
 }
 
 #[test]
@@ -427,16 +401,14 @@ fn observe_mise_runs_once_in_the_callers_project() {
 }
 
 fn observe_mise_alias(draft: bool) {
-    let Some((dir, mut cmd)) = mise_project(
+    let (dir, mut cmd) = mise_project(
         r#"alias = "rows"
 usage = 'arg "<message>"'
 run = '''
 "x" | save -a -r calls
 print $env.usage_message
 '''"#,
-    ) else {
-        return;
-    };
+    );
     let dir = dir.path();
     fs::create_dir(dir.join("rows")).unwrap();
     // A project cannot replace the observing entry point with a local script.
@@ -461,7 +433,7 @@ print $env.usage_message
 
 #[test]
 fn observe_mise_leaves_the_lines_of_a_task_as_it_printed_them() {
-    let Some((_dir, mut cmd)) = mise_project(
+    let (_dir, mut cmd) = mise_project(
         r#"depends = ["left", "right"]
 output = "prefix"
 run = "print done"
@@ -469,9 +441,7 @@ run = "print done"
 run = "print left"
 [tasks.right]
 run = "print right""#,
-    ) else {
-        return;
-    };
+    );
     let out = cmd
         .arg("record")
         .env("MISE_TASK_OUTPUT", "prefix")
@@ -505,15 +475,13 @@ fn observe_mise_preserves_the_checked_separator_once() {
         ("required", &["-h"]),
         ("preserve", &["--"]),
     ] {
-        let Some((dir, mut cmd)) = mise_project(&format!(
+        let (dir, mut cmd) = mise_project(&format!(
             r#"usage = '''
 flag "--format"
 arg "<message>..." double_dash="{mode}"
 '''
 run = '[$env.usage_message? $env.usage_format?] | to json -r | save received'"#
-        )) else {
-            return;
-        };
+        ));
         let out = cmd
             .args(["--draft-json", &message_draft(values), "record"])
             .output()
@@ -550,9 +518,7 @@ run = '[$env.usage_message? $env.usage_format?] | to json -r | save received'"#
 fn observe_mise_checks_both_file_argv_and_task_binding() {
     use std::os::unix::fs::PermissionsExt;
     for mode in ["optional", "required"] {
-        let Some((dir, mut cmd)) = mise_project(r#"file = "record.nu""#) else {
-            return;
-        };
+        let (dir, mut cmd) = mise_project(r#"file = "record.nu""#);
         let script = dir.path().join("record.nu");
         fs::write(
             &script,
@@ -600,7 +566,7 @@ fn observe_mise_checks_both_file_argv_and_task_binding() {
 #[test]
 fn observe_mise_uses_the_nested_contract_and_leaves_raw_invocations_alone() {
     for draft in [false, true] {
-        let Some((dir, mut cmd)) = mise_project(
+        let (dir, mut cmd) = mise_project(
             r#"usage = '''
 cmd "show" {
     flag "--format"
@@ -608,9 +574,7 @@ cmd "show" {
 }
 '''
 run = '$env.usage_message | save received'"#,
-        ) else {
-            return;
-        };
+        );
         if draft {
             let mut fields: Value = serde_json::from_str(&message_draft(&["--format"])).unwrap();
             fields["command"] = serde_json::json!(["show"]);
@@ -747,12 +711,10 @@ fn graceful_cancel_reaps_immediately_without_waiting_out_grace() {
         io::{BufRead, BufReader},
         time::{Duration, Instant},
     };
-    let Some((_dir, mut cmd)) = project(
+    let (_dir, mut cmd) = project(
         "grace-fast",
         r#"exec sh -c 'trap "echo bye; exit 0" TERM; sh -c "echo ready; exec sleep 20" & wait'"#,
-    ) else {
-        return;
-    };
+    );
     let mut child = cmd
         .args(["--grace-ms", "4000", "--timeout-ms", "15000", "run.nu"])
         .stdout(Stdio::piped())
@@ -806,12 +768,10 @@ fn graceful_cancel_lets_one_shot_trap_child_finish_cleanup() {
     };
     // A descendant whose SIGTERM handler resets to the default disposition (`trap - TERM`)
     // and runs an unshielded cleanup command must finish within the grace period.
-    let Some((dir, mut cmd)) = project(
+    let (dir, mut cmd) = project(
         "grace-one-shot-cleanup",
         r#"exec sh -c 'sh ./worker.sh </dev/null >/dev/null 2>&1 & while [ ! -f worker.ready ]; do sleep 0.01; done; trap "echo bye; exit 0" TERM; sh -c "echo ready; exec sleep 20" & wait'"#,
-    ) else {
-        return;
-    };
+    );
     fs::write(
         dir.path().join("worker.sh"),
         "trap 'trap - TERM; sleep 0.3; echo cleaned > cleaned.txt; exit 0' TERM\nsh -c ': > worker.ready; exec sleep 20' &\nwait\n",
@@ -862,12 +822,10 @@ fn graceful_cancel_lets_one_shot_trap_child_finish_cleanup() {
 #[test]
 fn normal_exit_with_detached_grandchild_finishes_within_drain_limit() {
     use std::time::{Duration, Instant};
-    let Some((_dir, mut cmd)) = project(
+    let (_dir, mut cmd) = project(
         "detached-normal",
         r#"^sh -c 'setsid sh -c "sleep 10" </dev/null & echo done; exit 0'"#,
-    ) else {
-        return;
-    };
+    );
     let before = Instant::now();
     let out = cmd
         .args(["--drain-ms", "100", "--timeout-ms", "15000", "run.nu"])
@@ -906,9 +864,7 @@ fn runs(pid: &str) -> bool {
 #[test]
 fn what_a_script_leaves_running_neither_holds_the_observer_nor_ends_with_it() {
     use std::time::{Duration, Instant};
-    let Some((_dir, mut cmd)) = project("left", LEAVES_ONE) else {
-        return;
-    };
+    let (_dir, mut cmd) = project("left", LEAVES_ONE);
     let before = Instant::now();
     let out = cmd.arg("run.nu").output().unwrap();
     let elapsed = before.elapsed();
@@ -928,12 +884,10 @@ fn what_a_script_leaves_running_neither_holds_the_observer_nor_ends_with_it() {
 #[test]
 fn a_program_that_holds_the_output_delays_the_observer_by_the_drain_limit_alone() {
     use std::time::{Duration, Instant};
-    let Some((_dir, mut cmd)) = project(
+    let (_dir, mut cmd) = project(
         "left-pipe",
         r#"^cmd /c "start /b ping -n 20 127.0.0.1"; print done"#,
-    ) else {
-        return;
-    };
+    );
     let before = Instant::now();
     let out = cmd.args(["--drain-ms", "100", "run.nu"]).output().unwrap();
     let elapsed = before.elapsed();
@@ -955,9 +909,7 @@ fn stopping_the_observer_stops_all_that_the_script_started() {
     };
     for kill in [true, false] {
         let body = format!("{LEAVES_ONE}\nsleep 30sec");
-        let Some((_dir, mut cmd)) = project("stop", &body) else {
-            return;
-        };
+        let (_dir, mut cmd) = project("stop", &body);
         let mut child = cmd
             .args(["--timeout-ms", "12000", "run.nu"])
             .stdout(Stdio::piped())
@@ -992,12 +944,10 @@ fn a_slow_reader_gets_all_that_the_script_printed() {
         time::Duration,
     };
     // More than the pipe of events holds, and little enough for the script to end unread.
-    let Some((_dir, mut cmd)) = project(
+    let (_dir, mut cmd) = project(
         "slow-reader",
         r#"print -n ("" | fill --character "x" --width 100000)"#,
-    ) else {
-        return;
-    };
+    );
     let mut child = cmd
         .args(["--drain-ms", "50", "--timeout-ms", "15000", "run.nu"])
         .stdout(Stdio::piped())
@@ -1034,9 +984,7 @@ fn sighup_cancels_observed_process_group() {
         io::{BufRead, BufReader},
         time::{Duration, Instant},
     };
-    let Some((_dir, mut cmd)) = project("sighup", "print ready; sleep 20sec") else {
-        return;
-    };
+    let (_dir, mut cmd) = project("sighup", "print ready; sleep 20sec");
     let mut child = cmd
         .args(["--timeout-ms", "15000", "run.nu"])
         .stdout(Stdio::piped())
@@ -1067,13 +1015,11 @@ fn sighup_cancels_observed_process_group() {
 
 #[test]
 fn typed_error_exit_code_is_surfaced_in_finished() {
-    let Some((_dir, mut cmd)) = project(
+    let (_dir, mut cmd) = project(
         "typed-err",
         r#"#NUSAGE nusage-error ("record<id: int>")"NotFound"
 {_tag: "Err", error: {_tag: "NotFound", data: {id: 7}}}"#,
-    ) else {
-        return;
-    };
+    );
     let out = cmd.arg("run.nu").output().unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let events = events(&out.stdout);
@@ -1093,9 +1039,7 @@ fn typed_error_exit_code_is_surfaced_in_finished() {
 #[test]
 fn stdin_null_detaches_child_from_parent_stdin() {
     use std::io::Write;
-    let Some((_dir, mut cmd)) = project("stdin-null", r#"print -n ($in | describe)"#) else {
-        return;
-    };
+    let (_dir, mut cmd) = project("stdin-null", r#"print -n ($in | describe)"#);
     let mut child = cmd
         .args(["--stdin-null", "run.nu"])
         .stdin(Stdio::piped())
@@ -1259,9 +1203,7 @@ fn observe_runs_http_kdl_wrapper_and_draft() {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
     };
-    let Some(nu) = installed_nu() else {
-        return;
-    };
+    let nu = installed_nu();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
@@ -1376,12 +1318,10 @@ fn cancellation_kills_same_group_descendant_after_leader_exits_and_pipes_close()
         io::{BufRead, BufReader},
         time::{Duration, Instant},
     };
-    let Some((dir, mut cmd)) = project(
+    let (dir, mut cmd) = project(
         "group-kill",
         r#"exec sh -c 'sh -c "trap \"\" TERM; exec >/dev/null 2>&1; echo \$\$ > child.pid.tmp; mv child.pid.tmp child.pid; exec sleep 10" & while [ ! -f child.pid ]; do sleep 0.01; done; trap "exit 0" TERM; echo ready; sleep 20 & wait'"#,
-    ) else {
-        return;
-    };
+    );
     let mut observer = cmd
         .args(["--grace-ms", "150", "--timeout-ms", "15000", "run.nu"])
         .stdout(Stdio::piped())
@@ -1449,11 +1389,9 @@ fn cancellation_kills_a_mise_task_that_ignores_it() {
         io::{BufRead, BufReader},
         time::{Duration, Instant},
     };
-    let Some((_dir, mut cmd)) = mise_project(
+    let (_dir, mut cmd) = mise_project(
         "shell = \"sh -c\"\nrun = \"trap '' TERM; echo $$; while :; do sleep 0.1; done\"",
-    ) else {
-        return;
-    };
+    );
     let mut observer = cmd
         // What a Mise that runs this test tells the one it starts: that a group is there already.
         .env_remove("MISE_TASK_PGID_MANAGED")
@@ -1491,9 +1429,7 @@ fn observe_protocol_wrapper_draft_context_does_not_leak_into_live_execution() {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
     };
-    let Some(nu) = installed_nu() else {
-        return;
-    };
+    let nu = installed_nu();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
