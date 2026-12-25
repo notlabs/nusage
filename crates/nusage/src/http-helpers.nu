@@ -182,15 +182,16 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
         } else {
             let data = $body
             # `http` writes a record or list as JSON for `application/json` only, so it is told
-            # that type for the others too, and a header names the operation's own.
+            # that type for the others too, and a header names the operation's own, unless the call
+            # has one.
             let as_json = (
                 $request.media != "application/json"
-                and $request.media =~ '(?i)^(application/json|[^;]*\+json)\s*(;|$)'
+                and $request.media =~ '(?i)^\s*(application/json|[^;]*\+json)\s*(;|$)'
                 and ($data | describe) =~ '^(record|table|list)'
             )
             let media = if $as_json { "application/json" } else { $request.media }
-            let headers = if $as_json {
-                $headers | merge {Content-Type: $request.media}
+            let headers = if $as_json and "content-type" not-in ($headers | columns | str lowercase) {
+                $headers | insert Content-Type $request.media
             } else {
                 $headers
             }

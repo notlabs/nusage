@@ -1845,6 +1845,14 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
         "[1 two]",
         "[]",
     ];
+    let types = |request: &Seen| -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "content-type")
+            .map(|(_, value)| value.trim_end_matches("; charset=utf-8").to_string())
+            .collect()
+    };
     let mut sent = Vec::new();
     for (method, media) in [
         ("patch", "application/json"),
@@ -1868,13 +1876,7 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
         let seen = server.join().unwrap();
         for request in &seen {
             assert!(request.line.starts_with(&method.to_uppercase()));
-            let types: Vec<_> = request
-                .headers
-                .iter()
-                .filter(|(name, _)| name == "content-type")
-                .map(|(_, value)| value.trim_end_matches("; charset=utf-8"))
-                .collect();
-            assert_eq!(types, [media]);
+            assert_eq!(types(request), [media]);
         }
         sent.push(
             seen.into_iter()
@@ -1890,6 +1892,26 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
             serde_json::json!([1, "two"]),
             serde_json::json!([]),
         ]
+    );
+
+    // A type that the call itself gives goes instead.
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = patch_plain(serde_json::json!({ "application/merge-patch+json": {} }));
+    doc["paths"]["/plain/{id}"]["patch"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "name": "content-type", "in": "header", "schema": { "type": "string" } }));
+    let (_, import) = example(dir.path(), &doc);
+    let (url, server) = serve(vec![(200, "")]);
+    let call = "{a: 1} | example patch-plain 1 --content-type application/vnd.own+json";
+    let Some(output) = run_alone(&url, &format!("{import}; {call}")) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        types(&server.join().unwrap()[0]),
+        ["application/vnd.own+json"]
     );
 }
 
