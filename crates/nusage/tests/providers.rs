@@ -28,12 +28,6 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn has_nu() -> bool {
-    let available = Command::new("nu").arg("--version").output().is_ok();
-    assert!(available || std::env::var("CI").as_deref() != Ok("true"));
-    available
-}
-
 fn declaration(dir: &Path, path: &[&str]) -> nusage_model::Command {
     let assembled = nusage_spec::declare_in(dir, &Default::default(), &Default::default()).unwrap();
     nusage_model::model(&assembled)
@@ -122,19 +116,17 @@ fn check_flag(dir: &Path, script: &str, before: &[&str], after: &[&str]) {
     let checked = dir.join("checked");
     let handled = dir.join("handled");
     assert!(!checked.exists() && !handled.exists());
-    if has_nu() {
-        let bad = nus(dir, &[&[script][..], &invalid].concat());
-        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
-        assert!(checked.exists() && !handled.exists(), "{bad:?}");
-        fs::remove_file(&checked).unwrap();
-        let out = success(nus(dir, &[&[script][..], &valid].concat()));
-        assert!(checked.exists() && handled.exists(), "{out}");
-        let value = nuon::from_nuon(out.trim(), None).unwrap();
-        assert_eq!(
-            nusage_plugin::value::to_json(&value).unwrap(),
-            json!({"cmd":path,"args":{},"flags":{"target":"dev"}})
-        );
-    }
+    let bad = nus(dir, &[&[script][..], &invalid].concat());
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    assert!(checked.exists() && !handled.exists(), "{bad:?}");
+    fs::remove_file(&checked).unwrap();
+    let out = success(nus(dir, &[&[script][..], &valid].concat()));
+    assert!(checked.exists() && handled.exists(), "{out}");
+    let value = nuon::from_nuon(out.trim(), None).unwrap();
+    assert_eq!(
+        nusage_plugin::value::to_json(&value).unwrap(),
+        json!({"cmd":path,"args":{},"flags":{"target":"dev"}})
+    );
 }
 
 #[test]
@@ -178,9 +170,7 @@ fn the_migration_target_completer_accepts_unlisted_values() {
     let bound = preview(&dir, "mod.nu", &args, false);
     assert_eq!(bound["cmd"], json!(["db", "migrate"]));
     assert_eq!(bound["args"]["target"], "outside");
-    if has_nu() {
-        success(nus(&dir, &[&["mod.nu"][..], &args].concat()));
-    }
+    success(nus(&dir, &[&["mod.nu"][..], &args].concat()));
 }
 
 #[test]
@@ -198,11 +188,9 @@ fn earlier_values_can_require_a_validator_even_if_the_final_value_is_static() {
     assert_eq!(bound, local);
     replay(&dir, "tool.nu", &bound, false);
     assert!(!dir.join("checked").exists());
-    if has_nu() {
-        let out = nus(&dir, &[&["tool.nu"][..], &args].concat());
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        assert!(dir.join("checked").exists() && !dir.join("handled").exists());
-    }
+    let out = nus(&dir, &[&["tool.nu"][..], &args].concat());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(dir.join("checked").exists() && !dir.join("handled").exists());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -246,24 +234,20 @@ fn a_sibling_completer_leaves_other_commands_validation_intact() {
         preview(&dir, "mod.nu", &["other", "outside"], false),
         expected
     );
-    if has_nu() {
-        success(nus(&dir, &["mod.nu", "other", "--help"]));
-        let out = success(nus(&dir, &["mod.nu", "other", "outside"]));
-        let value = nuon::from_nuon(out.trim(), None).unwrap();
-        assert_eq!(nusage_plugin::value::to_json(&value).unwrap(), expected);
-    }
+    success(nus(&dir, &["mod.nu", "other", "--help"]));
+    let out = success(nus(&dir, &["mod.nu", "other", "outside"]));
+    let value = nuon::from_nuon(out.trim(), None).unwrap();
+    assert_eq!(nusage_plugin::value::to_json(&value).unwrap(), expected);
     check_flag(&dir, "mod.nu", &["leaf"], &[]);
     assert!(!dir.join("suggested").exists());
-    if has_nu() {
-        // A direct invocation proves the marker would detect a provider call.
-        success(
-            Command::new(dir.join("suggest.nu"))
-                .current_dir(&dir)
-                .output()
-                .unwrap(),
-        );
-        assert!(dir.join("suggested").exists());
-    }
+    // A direct invocation proves the marker would detect a provider call.
+    success(
+        Command::new(dir.join("suggest.nu"))
+            .current_dir(&dir)
+            .output()
+            .unwrap(),
+    );
+    assert!(dir.join("suggested").exists());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -292,10 +276,8 @@ $usage
     let args = ["leaf", "-t", "outside"];
     let bound = preview(&dir, "mod.nu", &args, false);
     assert_eq!(bound["flags"]["target"], "outside");
-    if has_nu() {
-        success(nus(&dir, &[&["mod.nu"][..], &args].concat()));
-        assert!(dir.join("handled").exists());
-    }
+    success(nus(&dir, &[&["mod.nu"][..], &args].concat()));
+    assert!(dir.join("handled").exists());
     assert!(!dir.join("checked").exists() && !dir.join("suggested").exists());
     fs::remove_dir_all(dir).unwrap();
 }
@@ -318,11 +300,9 @@ fn a_positional_and_flag_can_share_a_name_without_sharing_a_provider() {
     let bound = preview(&dir, "mod.nu", &args, true);
     assert_eq!(bound["args"]["target"], "outside");
     assert!(!dir.join("checked").exists());
-    if has_nu() {
-        let out = nus(&dir, &[&["mod.nu"][..], &args].concat());
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
-        assert!(dir.join("checked").exists() && !dir.join("handled").exists());
-    }
+    let out = nus(&dir, &[&["mod.nu"][..], &args].concat());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(dir.join("checked").exists() && !dir.join("handled").exists());
     assert!(!dir.join("suggested").exists());
     fs::remove_dir_all(dir).unwrap();
 }

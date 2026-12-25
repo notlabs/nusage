@@ -1,6 +1,6 @@
 # Prose packs whole sentences into lines of up to 95 columns, and a longer sentence keeps a
 # line of its own; tables and code keep their width. Rust's doc comments are Markdown too.
-# release-plz writes the changelog.
+# Keep the handwritten release notes and the headings release-plz inserts intact.
 [global]
 include = ["**/*.md", "**/*.rs"]
 exclude = ["CHANGELOG.md"]

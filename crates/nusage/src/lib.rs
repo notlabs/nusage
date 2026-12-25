@@ -413,7 +413,7 @@ fn assemble(
         None if overlays.is_empty()
             && source.extension().and_then(|e| e.to_str()) != Some("kdl") =>
         {
-            mise_host::assemble_script(source, &nusage_spec::Texts::new(), None)
+            mise_host::assemble_script(source, &nusage_spec::Texts::new())
         }
         None => nusage_spec::assemble_with(source, overlays),
     }
@@ -541,7 +541,7 @@ fn assemble_and_model(
         && overlays.is_empty()
         && source.extension().and_then(|e| e.to_str()) != Some("kdl")
     {
-        return mise_host::assemble_and_model(source, &nusage_spec::Texts::new(), None);
+        return mise_host::assemble_and_model(source, &nusage_spec::Texts::new());
     }
     let assembled = assemble(source, overlays, protocol)?;
     let tree = nusage_model::model(&assembled)?;
@@ -573,13 +573,9 @@ fn prelude_with_context(
     Ok((line, findings))
 }
 
-/// Serve Nushell's language server for the scripts nusage runs, on standard input and output: `nu --lsp`, with `args` after it, sees a script whose shebang names `nus` with the line [`prelude`] writes in place of its first.
+/// Serve Nushell's language server on standard input and output, preloading the error catalogs in `specs`.
+/// `nu --lsp` receives `args` and sees the line [`prelude`] writes in place of each `nus` shebang.
 /// The exit code is Nushell's.
-pub fn lsp(args: &[String]) -> std::io::Result<i32> {
-    lsp::serve_with_specs(args, &[])
-}
-
-/// [`lsp`], pre-loading additional `.usage.kdl` error-catalog spec files into the language server's static analysis.
 pub fn lsp_with_specs(args: &[String], specs: &[PathBuf]) -> std::io::Result<i32> {
     lsp::serve_with_specs(args, specs)
 }
@@ -588,11 +584,6 @@ pub fn lsp_with_specs(args: &[String], specs: &[PathBuf]) -> std::io::Result<i32
 /// The exit code is what ran's.
 pub fn nu(args: &[String]) -> std::io::Result<i32> {
     nu::run(args)
-}
-
-/// What the interpreter `source`s before the script: the imports of the modules its calls name, and the shadows of the scripts it calls, each running its script by its absolute path.
-pub fn prelude_run(script: &Path) -> Result<String, Diagnostic> {
-    prelude::definitions(script, Some(&SpecContext::default()))
 }
 
 /// The command model derived from the source, as NUON: what a target is handed, after every decision between usage's vocabulary and a Nushell signature is made and before any Nushell is written.

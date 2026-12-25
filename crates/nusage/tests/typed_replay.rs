@@ -46,19 +46,11 @@ fn round_trip(dir: &Path, script: &str, args: &[&str], check: impl Fn(&Value)) -
         let plan: nusage_nu::plan::PlanReport = serde_json::from_str(&out).unwrap();
         assert_eq!(&plan.call.bound_arguments, usage.as_object().unwrap());
         let code = format!("do {{ {} }} | to nuon", plan.partial_eval.residual_script);
-        let run = match Command::new("nu")
+        let run = Command::new("nu")
             .current_dir(dir)
             .args(["-n", "-c", &code])
             .output()
-        {
-            Err(err)
-                if err.kind() == std::io::ErrorKind::NotFound
-                    && std::env::var("CI").as_deref() != Ok("true") =>
-            {
-                continue;
-            }
-            result => result.unwrap(),
-        };
+            .unwrap();
         check(&nuon::from_nuon(success(run).trim(), None).unwrap());
     }
     usage.clone()

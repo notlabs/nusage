@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use graphql_parser::query as gql_query;
 use graphql_parser::schema as gql_schema;
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
-    unique_name as unique_flag_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, json_output, kebab_case, one_line,
+    render_nodes, set_dialect, unique_name as unique_flag_name,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -102,29 +102,22 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     };
 
     if let Some(url) = &args.introspect {
-        let client = reqwest::blocking::Client::new();
-        let mut req = client
-            .post(url)
-            .json(&json!({ "query": INTROSPECTION_QUERY }));
-        if let Some(token) = &args.token {
-            req = req.bearer_auth(token);
-        }
-        for raw in &args.header {
-            let (k, v) = parse_header(raw)?;
-            req = req.header(k, v);
-        }
-        let resp = req
-            .send()
-            .map_err(|err| format!("introspect {url}: {err}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("introspect {url}: HTTP {status}\n{body}"));
-        }
+        let build = |url| {
+            let req = reqwest::blocking::Client::new()
+                .post(url)
+                .json(&json!({ "query": INTROSPECTION_QUERY }));
+            if let Some(token) = &args.token {
+                req.bearer_auth(token)
+            } else {
+                req
+            }
+        };
+        let (resp, hidden) =
+            nusage_spec::fetch::fetch_with_hidden("introspect", url, &args.header, build)?;
         let json_doc: Value = resp
             .json()
-            .map_err(|err| format!("introspect {url}: invalid JSON: {err}"))?;
-        transform_introspection(&json_doc, &options).map_err(|e| e.to_string())
+            .map_err(|err| format!("introspect: invalid JSON: {}", err.without_url()))?;
+        transform_introspection(&json_doc, &options).map_err(|e| hidden.redact(e.to_string()))
     } else if let Some(path) = &args.schema {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -195,6 +188,9 @@ pub enum Error {
     /// Invalid introspection JSON.
     #[error("invalid GraphQL introspection JSON: {0}")]
     Introspection(String),
+    /// The server returned errors without a schema.
+    #[error("GraphQL introspection failed: {0}")]
+    IntrospectionFailed(String),
     /// Invalid GraphQL SDL document.
     #[error("invalid GraphQL SDL: {0}")]
     Sdl(String),
@@ -280,7 +276,17 @@ pub fn transform_introspection(value: &Value, options: &Options) -> Result<Trans
         .get("data")
         .and_then(|d| d.get("__schema"))
         .or_else(|| value.get("__schema"))
-        .unwrap_or(value);
+        .filter(|schema| !schema.is_null());
+    if schema_val.is_none()
+        && let Some(errors) = value["errors"].as_array().filter(|e| !e.is_empty())
+    {
+        let messages = errors
+            .iter()
+            .map(|error| error["message"].as_str().unwrap_or("unknown error"))
+            .collect::<Vec<_>>();
+        return Err(Error::IntrospectionFailed(messages.join("\n")));
+    }
+    let schema_val = schema_val.unwrap_or(value);
     let raw: RawIntrospectionSchema = serde_json::from_value(schema_val.clone())
         .map_err(|e| Error::Introspection(e.to_string()))?;
     let schema = Schema::from_introspection(raw);
@@ -858,13 +864,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     if let Some(ep) = &options.endpoint {
         gql_nodes.push(Node::new("endpoint").arg(ep));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            gql_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            gql_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    gql_nodes.extend(auth_nodes(&options.auths));
 
     let mut overlay_nodes = auth_requirements(&bin, "GraphQL", &options.auths);
     let mut schemas = BTreeMap::new();
@@ -975,8 +975,11 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     };
     let mut raw_spec = Node::new("cmd")
         .arg(raw_cmd_name)
-        .prop("help", "Execute an ad-hoc GraphQL query document")
-        .prop("effect", "read");
+        .prop(
+            "help",
+            "Execute an ad-hoc GraphQL query or mutation document",
+        )
+        .prop("effect", "write");
     raw_spec.push(
         Node::new("flag")
             .arg("--variables <json>")
@@ -987,14 +990,9 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
             .arg("<query>")
             .prop("help", "GraphQL query or mutation document"),
     );
-    raw_spec.push(
-        Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true),
-    );
+    raw_spec.push(json_output());
     spec_nodes.push(raw_spec);
-    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "observe"));
+    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "mutate"));
 
     let mut raw_gql = Node::new("cmd").arg(raw_cmd_name).prop_bool("raw", true);
     raw_gql.push(Node::new("query_arg").arg("query"));
@@ -1081,10 +1079,21 @@ fn build_root_field_cmd(
     let mut var_decls = Vec::new();
     let mut field_args = Vec::new();
     let mut body_assigned = false;
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
 
     for arg in &field.args {
-        var_decls.push(format!("${}: {}", arg.name, arg.ty.to_gql_syntax()));
+        // Without its default, a server refuses a non-null variable that the caller left out.
+        let default = arg
+            .default_value
+            .as_ref()
+            .filter(|_| arg.ty.is_non_null())
+            .map(|value| format!(" = {value}"))
+            .unwrap_or_default();
+        var_decls.push(format!(
+            "${}: {}{default}",
+            arg.name,
+            arg.ty.to_gql_syntax()
+        ));
         field_args.push(format!("{}: ${}", arg.name, arg.name));
 
         let named_ty = arg.ty.named();
@@ -1096,7 +1105,7 @@ fn build_root_field_cmd(
         if is_input_obj && !body_assigned {
             body_assigned = true;
             let schema_path = format!("schemas/{cmd_name}.input.schema.json");
-            let input_schema = input_type_json_schema(schema, &arg.ty, &mut BTreeSet::new());
+            let input_schema = input_type_json_schema(schema, &arg.ty);
             schemas.insert(schema_path.clone(), input_schema);
             let mut bv = Node::new("body_var")
                 .arg(&arg.name)
@@ -1109,7 +1118,7 @@ fn build_root_field_cmd(
         }
 
         let flag_name = unique_flag_name(kebab_case(&arg.name), &mut used_flags);
-        if is_input_obj {
+        if is_input_obj || is_json_scalar(named_ty) {
             s_cmd.push(json_input_arg_flag(arg, &flag_name));
             g_cmd.push(
                 Node::new("var")
@@ -1174,10 +1183,7 @@ fn build_root_field_cmd(
             g_cmd.push(Node::new("document").arg(&doc));
             let mut s = scalar_or_list_schema(schema, &field.ty);
             if let Some(m) = s.as_object_mut() {
-                m.insert(
-                    "$schema".into(),
-                    Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                );
+                set_dialect(m);
             }
             s
         }
@@ -1185,10 +1191,7 @@ fn build_root_field_cmd(
 
     let out_schema_path = format!("schemas/{cmd_name}.schema.json");
     schemas.insert(out_schema_path.clone(), output_schema);
-    let mut out_node = Node::new("output")
-        .arg("json")
-        .prop("framing", "json")
-        .prop_bool("default", true);
+    let mut out_node = json_output();
     out_node.push(Node::new("schema").prop("file", &out_schema_path));
     s_cmd.push(out_node);
 
@@ -1224,7 +1227,7 @@ fn build_custom_op_cmd(
     }
     g_cmd.push(Node::new("document").arg(doc_text));
 
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     let mut body_assigned = false;
     for vd in var_defs {
         let ty = query_type_to_ref(&vd.var_type);
@@ -1241,10 +1244,7 @@ fn build_custom_op_cmd(
         if is_input_obj && !body_assigned {
             body_assigned = true;
             let schema_path = format!("schemas/{cmd_name}.input.schema.json");
-            schemas.insert(
-                schema_path.clone(),
-                input_type_json_schema(schema, &ty, &mut BTreeSet::new()),
-            );
+            schemas.insert(schema_path.clone(), input_type_json_schema(schema, &ty));
             let mut bv = Node::new("body_var")
                 .arg(&vd.name)
                 .prop("schema", &schema_path);
@@ -1255,7 +1255,7 @@ fn build_custom_op_cmd(
             continue;
         }
         let flag_name = unique_flag_name(kebab_case(&vd.name), &mut used_flags);
-        if is_input_obj {
+        if is_input_obj || is_json_scalar(ty.named()) {
             s_cmd.push(json_input_arg_flag(&iv, &flag_name));
             g_cmd.push(
                 Node::new("var")
@@ -1274,19 +1274,13 @@ fn build_custom_op_cmd(
     } else {
         schema.query_type.as_deref()
     };
-    let mut out_node = Node::new("output")
-        .arg("json")
-        .prop("framing", "json")
-        .prop_bool("default", true);
+    let mut out_node = json_output();
     if let Some(root_name) = root_type_name
         && let Some(mut op_schema) =
             derive_selection_set_schema(schema, root_name, selection_set, fragments, 0)
     {
         if let Some(m) = op_schema.as_object_mut() {
-            m.insert(
-                "$schema".into(),
-                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-            );
+            set_dialect(m);
         }
         let out_schema_path = format!("schemas/{cmd_name}.schema.json");
         schemas.insert(out_schema_path.clone(), op_schema);
@@ -1426,10 +1420,19 @@ fn query_type_to_ref(ty: &gql_query::Type<'_, String>) -> TypeRef {
     }
 }
 
+fn is_json_scalar(name: &str) -> bool {
+    matches!(
+        name,
+        "JSON" | "JSONObject" | "JSONB" | "jsonb" | "json" | "Map" | "Any"
+    )
+}
+
 fn json_input_arg_flag(arg: &GqlInputValue, flag_name: &str) -> Node {
     let required = arg.ty.is_non_null() && arg.default_value.is_none();
     let kind = if arg.ty.is_list() {
         "JSON array"
+    } else if is_json_scalar(arg.ty.named()) {
+        "JSON value"
     } else {
         "JSON object"
     };
@@ -1455,20 +1458,6 @@ fn input_arg_flag(schema: &Schema, arg: &GqlInputValue, flag_name: &str) -> Node
     let required = arg.ty.is_non_null() && arg.default_value.is_none();
     let is_list = arg.ty.is_list();
     let base_name = arg.ty.named();
-    let is_bool = !is_list && base_name == "Boolean";
-
-    if is_bool && !required {
-        let mut f = Node::new("flag").arg(format!("--{flag_name}"));
-        if let Some(desc) = arg
-            .description
-            .as_deref()
-            .map(one_line)
-            .filter(|s| !s.is_empty())
-        {
-            f = f.prop("help", desc);
-        }
-        return f;
-    }
 
     let placeholder = flag_name.replace('-', "_");
     let ty_annot = match base_name {
@@ -1524,10 +1513,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
         let (sel, obj_schema) = polymorphic_selection(schema, gql_ty, &BTreeSet::new(), true);
         let mut root_schema = wrap_schema_for_ref(ty, obj_schema);
         if let Some(m) = root_schema.as_object_mut() {
-            m.insert(
-                "$schema".into(),
-                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-            );
+            set_dialect(m);
         }
         return Some(SelectionPlan {
             default_selection: sel,
@@ -1696,10 +1682,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
 
     let mut root_schema = wrap_schema_for_ref(ty, Value::Object(obj));
     if let Some(m) = root_schema.as_object_mut() {
-        m.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+        set_dialect(m);
     }
 
     Some(SelectionPlan {
@@ -1850,6 +1833,9 @@ fn make_nullable(schema: Value) -> Value {
             Some(Value::String(ty)) if ty != "null" => {
                 let mut copy = obj.clone();
                 copy.insert("type".into(), json!([ty, "null"]));
+                if let Some(Value::Array(values)) = copy.get_mut("enum") {
+                    values.push(Value::Null);
+                }
                 return Value::Object(copy);
             }
             Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => {
@@ -1876,50 +1862,48 @@ fn leaf_json_schema(schema: &Schema, name: &str) -> Value {
         "Float" => json!({ "type": "number" }),
         "Boolean" => json!({ "type": "boolean" }),
         "Time" | "DateTime" | "Timestamp" => json!({ "type": "string", "format": "date-time" }),
-        "JSON" | "Map" | "Any" => json!({}),
-        _ => json!({ "type": "string" }),
+        "String" | "ID" | "UUID" | "URI" | "URL" | "Date" => json!({ "type": "string" }),
+        _ => json!({}),
     }
 }
 
-fn input_type_json_schema(schema: &Schema, ty: &TypeRef, visiting: &mut BTreeSet<String>) -> Value {
-    let named = ty.named();
-    let inner = if let Some(t) = schema.types.get(named)
-        && t.kind == TypeKind::InputObject
-    {
-        if !visiting.insert(named.to_string()) {
-            json!({ "type": "object" })
-        } else {
-            let mut props = Map::new();
-            let mut req = Vec::new();
-            for f in &t.input_fields {
-                props.insert(
-                    f.name.clone(),
-                    input_type_json_schema(schema, &f.ty, visiting),
-                );
-                if f.ty.is_non_null() && f.default_value.is_none() {
-                    req.push(Value::String(f.name.clone()));
-                }
-            }
-            visiting.remove(named);
-            let mut obj = Map::new();
-            obj.insert("type".into(), Value::String("object".into()));
-            obj.insert("properties".into(), Value::Object(props));
-            if !req.is_empty() {
-                obj.insert("required".into(), Value::Array(req));
-            }
-            Value::Object(obj)
-        }
-    } else {
-        leaf_json_schema(schema, named)
-    };
-    let mut wrapped = wrap_schema_for_ref(ty, inner);
-    if let Some(m) = wrapped.as_object_mut() {
-        m.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+fn input_type_json_schema(schema: &Schema, ty: &TypeRef) -> Value {
+    let mut defs = Map::new();
+    let mut root = input_schema_ref(schema, ty, &mut defs);
+    if let Some(obj) = root.as_object_mut() {
+        set_dialect(obj);
+        obj.insert("$defs".into(), Value::Object(defs));
     }
-    wrapped
+    root
+}
+
+fn input_schema_ref(schema: &Schema, ty: &TypeRef, defs: &mut Map<String, Value>) -> Value {
+    let named = ty.named();
+    let Some(t) = schema
+        .types
+        .get(named)
+        .filter(|t| t.kind == TypeKind::InputObject)
+    else {
+        return scalar_or_list_schema(schema, ty);
+    };
+    if !defs.contains_key(named) {
+        // Reserve the name before descending so recursive edges are references too.
+        defs.insert(named.into(), Value::Null);
+        let mut props = Map::new();
+        let mut req = Vec::new();
+        for f in &t.input_fields {
+            props.insert(f.name.clone(), input_schema_ref(schema, &f.ty, defs));
+            if f.ty.is_non_null() && f.default_value.is_none() {
+                req.push(Value::String(f.name.clone()));
+            }
+        }
+        let mut obj = json!({"type": "object", "properties": props});
+        if !req.is_empty() {
+            obj["required"] = Value::Array(req);
+        }
+        defs.insert(named.into(), obj);
+    }
+    wrap_schema_for_ref(ty, json!({"$ref": format!("#/$defs/{named}")}))
 }
 
 fn pascal_case(s: &str) -> String {
@@ -1941,6 +1925,63 @@ fn pascal_case(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_inputs_share_definitions_and_keep_list_nullability() {
+        let out = transform_sdl(
+            "input A { x: B! y: B! } input B { back: [A!] } type Query { search(where: A!): Int }",
+            &Options::default(),
+        )
+        .unwrap();
+        let root = &out.schemas["schemas/search.input.schema.json"];
+        assert_eq!(root["$defs"].as_object().unwrap().len(), 2);
+        let a = &root["$defs"]["A"];
+        assert_eq!(a["properties"]["x"]["$ref"], "#/$defs/B");
+        assert_eq!(a["properties"]["x"], a["properties"]["y"]);
+        let back = &root["$defs"]["B"]["properties"]["back"];
+        assert_eq!(back["items"]["$ref"], "#/$defs/A");
+        assert_eq!(back["type"], json!(["array", "null"]));
+        assert!(a.get("$schema").is_none());
+    }
+
+    #[test]
+    fn custom_scalars_accept_native_values_and_json_arguments_are_decoded() {
+        let out = transform_sdl("scalar JSONObject scalar BigInt scalar jsonb input Patch { size: BigInt meta: JSONObject! } type Query { item(input: Patch!, data: jsonb, count: BigInt): JSONObject! }", &Options::default()).unwrap();
+        let body =
+            nushell_schema::validate::Schema::new(&out.schemas["schemas/item.input.schema.json"])
+                .unwrap();
+        assert!(body.is_valid(&json!({"size":5,"meta":{"a":1}})));
+        assert!(out.graphql.contains(r#"var "data" flag="data" json=#true"#));
+        assert!(out.spec.contains(r#"flag "--count <count>""#));
+        assert!(
+            out.schemas["schemas/item.schema.json"]
+                .get("type")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_nullable_enum_fields_accept_null() {
+        let out = transform_sdl("enum State { OPEN CLOSED } type Item { id: ID! state: State required: State! } type Query { item: Item! }", &Options::default()).unwrap();
+        let schema =
+            nushell_schema::validate::Schema::new(&out.schemas["schemas/item.schema.json"])
+                .unwrap();
+        assert!(schema.is_valid(&json!({"id":"1","state":null,"required":"OPEN"})));
+        assert!(!schema.is_valid(&json!({"id":"1","state":null,"required":null})));
+        assert!(!schema.is_valid(&json!({"id":"1","state":"BAD","required":"OPEN"})));
+    }
+
+    #[test]
+    fn reports_introspection_errors_when_there_is_no_schema() {
+        let value = json!({"data":null, "errors":[{"message":"introspection disabled"},{"message":"access denied"}]});
+        let err = transform_introspection(&value, &Options::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("introspection disabled\naccess denied"),
+            "{err}"
+        );
+    }
 
     const SAMPLE_SDL: &str = r#"
         scalar Time
@@ -1970,7 +2011,7 @@ mod tests {
         }
 
         type Query {
-            traces(limit: Int, from: Time, severity: Severity): TraceConnection!
+            traces(limit: Int, from: Time, severity: Severity, active: Boolean = true, archived: Boolean! = true): TraceConnection!
             trace(traceId: ID!): Trace
         }
 
@@ -2001,9 +2042,25 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("traces"));
+        assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
+        assert!(
+            out.graphql
+                .contains("$active: Boolean, $archived: Boolean! = true"),
+            "{}",
+            out.graphql
+        );
         assert!(parsed.cmd.subcommands.contains_key("trace"));
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
+        let raw = out
+            .spec
+            .lines()
+            .find(|line| line.starts_with(r#"cmd "query""#))
+            .unwrap();
+        assert!(raw.contains(r#"effect="write""#));
+        let overlay = out.overlay.as_deref().unwrap();
+        assert!(overlay.contains("cmd \"query\" {\n    nusage-effect \"mutate\""));
+        assert!(overlay.contains("cmd \"traces\" {\n    nusage-effect \"observe\""));
 
         assert!(out.graphql.contains(
             "default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""
