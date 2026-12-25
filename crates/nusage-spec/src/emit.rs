@@ -25,7 +25,11 @@ impl Value {
             Value::Str(text) => out.push_str(&kdl_str(text)),
             Value::Typed(ty, text) => {
                 out.push('(');
-                out.push_str(ty);
+                if ty.contains('<') {
+                    out.push_str(&kdl_str(ty));
+                } else {
+                    out.push_str(ty);
+                }
                 out.push(')');
                 out.push_str(&kdl_str(text));
             }

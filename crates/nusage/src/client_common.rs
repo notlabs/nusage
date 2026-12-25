@@ -11,7 +11,7 @@ use nusage_client::grpc::GrpcOutput;
 use nusage_client::jsonrpc::{Framing, Target as RpcTarget, is_cdp_ws_url};
 use nusage_client::mcp::{Introspected, McpTarget};
 use nusage_client::ws::WsKey;
-use nusage_spec::schema_flag::{resolve_ref, schema_items, schema_primary_type};
+use nusage_spec::schema_flag::{FlagType, resolve_ref, schema_items, schema_primary_type};
 use serde_json::{Map, Value};
 use usage::parse::{ParseOutput, ParseValue, Parser};
 
@@ -624,20 +624,25 @@ fn coerce_item(text: &str, schema: &Value, root: &Value) -> Result<Value, String
 }
 
 fn coerce_scalar(text: &str, schema: &Value, root: &Value) -> Result<Value, String> {
-    match schema_primary_type(schema, root, 0) {
-        Some("integer") => text
-            .parse::<i64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected integer, got `{text}`")),
-        Some("number") => text
-            .parse::<f64>()
-            .map(Value::from)
-            .map_err(|_| format!("expected number, got `{text}`")),
-        Some("boolean") => text
-            .parse::<bool>()
-            .map(Value::Bool)
-            .map_err(|_| format!("expected boolean, got `{text}`")),
-        _ => Ok(Value::String(text.to_string())),
+    let ty = FlagType::from_schema(schema, root);
+    // A word has no type information. Prefer a matching typed literal over the text fallback.
+    for kind in ["int", "float", "bool"] {
+        if !ty.types.contains(&kind) {
+            continue;
+        }
+        let value = match kind {
+            "int" => text.parse::<i64>().ok().map(Value::from),
+            "float" => text.parse::<f64>().ok().map(Value::from),
+            _ => text.parse::<bool>().ok().map(Value::from),
+        };
+        if let Some(value) = value {
+            return Ok(value);
+        }
+    }
+    if ty.types.is_empty() || ty.types.contains(&"string") || ty.types.contains(&"datetime") {
+        Ok(Value::String(text.to_owned()))
+    } else {
+        Err(format!("expected {}, got `{text}`", ty.types.join(" or ")))
     }
 }
 
@@ -729,6 +734,17 @@ mod tests {
         assert!(file.exists(), "rejected non-Unix file must not be unlinked");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mounted_scalar_unions_preserve_numbers_and_accept_text_in_either_order() {
+        for types in [json!(["string", "integer"]), json!(["integer", "string"])] {
+            let schema = json!({"type":types});
+            let parse =
+                |s: &str| coerce_parse_value(&ParseValue::String(s.into()), &schema).unwrap();
+            assert_eq!(parse("abc"), json!("abc"));
+            assert_eq!(parse("5"), json!(5));
+        }
     }
 
     #[test]

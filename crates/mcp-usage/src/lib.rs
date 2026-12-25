@@ -832,6 +832,7 @@ mod tests {
             "properties": {
                 "query": { "type": "string", "description": "Search text" },
                 "active": { "type": "boolean" },
+                "id": { "anyOf": [{"type":"integer"},{"type":"string"}] },
                 "limit": { "type": "integer" },
                 "mode": { "type": "string", "enum": ["exact", "fuzzy"] }
             }
@@ -878,6 +879,10 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("search-pages"));
+        assert!(
+            out.spec
+                .contains(r#"flag ("oneof<int, string>")"--id <id>""#)
+        );
         assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         assert!(out.mcp.contains("transport \"stdio\""));
         assert!(

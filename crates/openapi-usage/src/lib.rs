@@ -14,6 +14,7 @@ use nusage_spec::emit::{
     Node, OutputBundle, auth_nodes, auth_requirements, first_paragraph_line as line, json_output,
     kebab_case as word, render_nodes as document_text, set_dialect,
 };
+use nusage_spec::schema_flag::FlagType;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use usage_rs::{Args, Run};
@@ -733,14 +734,7 @@ struct Param {
     location: String,
     required: bool,
     help: Option<String>,
-    ty: ParamType,
-}
-
-enum ParamType {
-    Text,
-    Typed(&'static str),
-    Choices(Vec<String>),
-    List(Box<ParamType>),
+    ty: FlagType,
 }
 
 struct Body {
@@ -809,13 +803,12 @@ impl Command {
                 // Cookies are not a CLI's to set.
                 _ => continue,
             };
-            let ty = param_type(
-                resolver,
-                param_file.as_deref(),
-                parameter.schema.as_ref(),
-                at,
-                0,
-            )?;
+            let ty = if let Some(schema) = &parameter.schema {
+                let bundled = resolver.bundle(param_file.as_deref(), at, schema)?;
+                FlagType::from_schema(&bundled, &bundled)
+            } else {
+                FlagType::default()
+            };
             let param = Param {
                 wire: parameter.name.clone(),
                 spec: spec_name,
@@ -1027,28 +1020,19 @@ impl Command {
             if param.required {
                 flag = flag.flag("required");
             }
-            let (ty, choices) = match &param.ty {
-                ParamType::List(inner) => {
-                    flag = flag.flag("var");
-                    annotation(inner)
-                }
-                other => annotation(other),
-            };
-            let value = format!("<{}>", param.spec.to_uppercase().replace('-', "_"));
-            let mut arg = Node::new("arg").typed_arg(ty, value);
-            if let Some(choices) = choices {
-                arg = arg.child(Node::new("choices").args(choices));
+            if param.ty.repeated {
+                flag = flag.flag("var");
             }
+            let value = format!("<{}>", param.spec.to_uppercase().replace('-', "_"));
+            let arg = param.ty.annotate(Node::new("arg").arg(value));
             cmd = cmd.child(flag.child(arg));
         }
         for param in &self.positionals {
-            let (ty, choices) = annotation(&param.ty);
-            let mut arg = Node::new("arg").typed_arg(ty, format!("<{}>", param.spec));
+            let mut arg = param
+                .ty
+                .annotate(Node::new("arg").arg(format!("<{}>", param.spec)));
             if let Some(help) = &param.help {
                 arg = arg.prop("help", help);
-            }
-            if let Some(choices) = choices {
-                arg = arg.child(Node::new("choices").args(choices));
             }
             cmd = cmd.child(arg);
         }
@@ -1536,102 +1520,6 @@ fn has_uri_scheme(s: &str) -> bool {
 // ============================================================================
 // Parameter Typing, Media Selection, Server Variables, Auth & Overlays
 // ============================================================================
-
-fn annotation(ty: &ParamType) -> (Option<&'static str>, Option<&[String]>) {
-    match ty {
-        ParamType::Text => (None, None),
-        ParamType::Typed(ty) => (Some(ty), None),
-        ParamType::Choices(choices) => (None, Some(choices)),
-        ParamType::List(inner) => annotation(inner),
-    }
-}
-
-fn param_type(
-    resolver: &mut Resolver,
-    current_file: Option<&Path>,
-    schema: Option<&Value>,
-    at: &str,
-    depth: usize,
-) -> Result<ParamType, Error> {
-    if depth >= 16 {
-        return Ok(ParamType::Text);
-    }
-    let Some(schema) = schema else {
-        return Ok(ParamType::Text);
-    };
-    let (resolved, file) = resolver.deref_chain(current_file, schema, at)?;
-    if let Some(values) = resolved.get("enum").and_then(Value::as_array) {
-        let choices: Vec<String> = values
-            .iter()
-            .filter_map(|value| match value {
-                Value::String(text) => Some(text.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !choices.is_empty() {
-            return Ok(ParamType::Choices(choices));
-        }
-    }
-    let ty = match resolved.get("type") {
-        Some(Value::String(ty)) if ty != "null" => Some(ty.as_str()),
-        Some(Value::Array(types)) => types
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|t| *t != "null"),
-        _ => None,
-    };
-    if let Some(ty) = ty {
-        return Ok(match ty {
-            "integer" => ParamType::Typed("int"),
-            "number" => ParamType::Typed("float"),
-            "boolean" => ParamType::Typed("bool"),
-            "string" if resolved.get("format").and_then(Value::as_str) == Some("date-time") => {
-                ParamType::Typed("datetime")
-            }
-            "array" => ParamType::List(Box::new(param_type(
-                resolver,
-                file.as_deref(),
-                resolved.get("items"),
-                at,
-                depth + 1,
-            )?)),
-            _ => ParamType::Text,
-        });
-    }
-    for kw in ["anyOf", "oneOf"] {
-        if let Some(branches) = resolved.get(kw).and_then(Value::as_array) {
-            for branch in branches {
-                if is_null_schema(resolver, file.as_deref(), branch) {
-                    continue;
-                }
-                let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
-                if !matches!(inner, ParamType::Text) {
-                    return Ok(inner);
-                }
-            }
-        }
-    }
-    if let Some(branches) = resolved.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            let inner = param_type(resolver, file.as_deref(), Some(branch), at, depth + 1)?;
-            if !matches!(inner, ParamType::Text) {
-                return Ok(inner);
-            }
-        }
-    }
-    Ok(ParamType::Text)
-}
-
-fn is_null_schema(resolver: &mut Resolver, current_file: Option<&Path>, schema: &Value) -> bool {
-    let resolved = resolver
-        .deref_chain(current_file, schema, "schema")
-        .map(|(v, _)| v)
-        .unwrap_or_else(|_| schema.clone());
-    matches!(resolved.get("type"), Some(Value::String(s)) if s == "null")
-        || matches!(resolved.get("const"), Some(Value::Null))
-}
 
 fn expand_server_url(server: &Server) -> String {
     let mut url = server.url.clone();

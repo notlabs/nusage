@@ -6,6 +6,27 @@ use openapi_usage::{Options, Transformed, transform};
 use serde_json::json;
 
 #[test]
+fn scalar_unions_keep_all_types_and_open_choices() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"id","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"string"}]}},
+            {"name":"code","in":"query","schema":{"type":["string","integer","null"]}},
+            {"name":"model","in":"query","schema":{"anyOf":[{"type":"string"},{"enum":["m1","m2"]}]}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(
+        out.spec.contains(r#"arg ("oneof<int, string>")"<ID>""#),
+        "{}",
+        out.spec
+    );
+    assert!(out.spec.contains(r#"arg ("oneof<string, int>")"<CODE>""#));
+    assert!(out.spec.contains(r#"choices "m1" "m2" strict=#false"#));
+    out.spec.parse::<usage::Spec>().unwrap();
+}
+
+#[test]
 fn openapi_194_split_operation_keeps_its_login_and_relative_references() {
     let dir = std::env::temp_dir().join(format!("openapi-split-{}", std::process::id()));
     let resources = dir.join("resources");
