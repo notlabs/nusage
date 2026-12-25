@@ -169,9 +169,23 @@ pub struct Request {
     pub method: String,
     /// The path after the base, each path parameter as `{name}`.
     pub path: String,
+    /// The login for this command, or the service's when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auths: Vec<Auth>,
     /// The parameters on the wire, in the mapping's order.
     pub params: Vec<Wire>,
     pub body: Option<Body>,
+}
+
+impl Request {
+    /// The schemes sent together on this request.
+    pub fn auths<'a>(&'a self, service: &'a Service) -> &'a [Auth] {
+        if self.auths.is_empty() {
+            &service.auths
+        } else {
+            &self.auths
+        }
+    }
 }
 
 /// A parameter on the wire and the variable that carries it.

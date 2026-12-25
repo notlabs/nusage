@@ -772,6 +772,7 @@ impl Context<'_> {
         Ok(Request {
             method: mapped.method.clone(),
             path: mapped.path.clone(),
+            auths: mapped.auths.clone(),
             params,
             body,
         })

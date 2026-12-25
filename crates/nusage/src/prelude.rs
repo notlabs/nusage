@@ -43,9 +43,12 @@ impl AnalysisCache {
         }
     }
 
-    fn base_catalog(&mut self, specs: &[PathBuf]) -> nusage_nu::plan::EffectCatalog {
+    fn base_catalog(
+        &mut self,
+        specs: &[PathBuf],
+    ) -> Result<nusage_nu::plan::EffectCatalog, Diagnostic> {
         if specs.is_empty() {
-            return nusage_nu::plan::EffectCatalog::with_defaults();
+            return Ok(nusage_nu::plan::EffectCatalog::with_defaults());
         }
         let key: Vec<(PathBuf, u64)> = specs
             .iter()
@@ -60,15 +63,15 @@ impl AnalysisCache {
         if key == self.catalog_key
             && let Some(cached) = &self.catalog
         {
-            return (**cached).clone();
+            return Ok((**cached).clone());
         }
         let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
         for spec_path in specs {
-            cat.load_spec_file(spec_path);
+            cat.load_spec_file(spec_path)?;
         }
         self.catalog_key = key;
         self.catalog = Some(Arc::new(cat.clone()));
-        cat
+        Ok(cat)
     }
 }
 
@@ -463,11 +466,11 @@ fn analyze_with_cache_in_env_and_host(
         shadows.push((start..line.len(), shadow.target.clone()));
     }
     let mut error_catalog = match cache {
-        Some(c) => c.base_catalog(specs),
+        Some(c) => c.base_catalog(specs)?,
         None => {
             let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
             for spec_path in specs {
-                cat.load_spec_file(spec_path);
+                cat.load_spec_file(spec_path)?;
             }
             cat
         }

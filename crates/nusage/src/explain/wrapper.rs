@@ -409,7 +409,7 @@ fn wire_preview(tree: &CommandTree, cmd: &Command, out: &ParseOutput) -> Option<
                 }
             }
             let (base, auths) = match &tree.service {
-                Some(service) => (service.base.clone(), service.auths.clone()),
+                Some(service) => (service.base.clone(), req.auths(service).to_vec()),
                 None => (None, Vec::new()),
             };
             let body = req.body.as_ref().map(|b| WireBody {
