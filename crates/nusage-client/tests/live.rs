@@ -66,6 +66,40 @@ fn stateful_stdio_jsonrpc_reuses_persistent_process_across_calls() {
     assert!(pool.block_on(pool.rpc.sessions()).is_empty());
 }
 
+// Read the TLS handshake record type and close before negotiating a session.
+async fn tls_probe() -> (SocketAddr, tokio::task::JoinHandle<u8>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_u8().await.unwrap()
+        }),
+    )
+}
+
+#[test]
+fn secure_websockets_start_tls_for_plain_and_rpc_connections() {
+    let pool = ClientPool::one_shot().unwrap();
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    pool.block_on(async {
+        let (addr, probe) = tls_probe().await;
+        let key = WsKey {
+            url: format!("wss://{addr}"),
+            headers: BTreeMap::new(),
+        };
+        assert!(pool.ws.send_text(&key, "hello".into()).await.is_err());
+        assert_eq!(probe.await.unwrap(), 22);
+
+        let (addr, probe) = tls_probe().await;
+        let target = RpcTarget::ws(format!("wss://{addr}"), BTreeMap::new());
+        assert!(pool.rpc.call(&target, "hello", json!({})).await.is_err());
+        assert_eq!(probe.await.unwrap(), 22);
+    });
+}
+
 #[test]
 fn websocket_pool_and_jsonrpc_over_ws_work_live() {
     let pool = ClientPool::new().unwrap();

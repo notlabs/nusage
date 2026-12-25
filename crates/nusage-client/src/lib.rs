@@ -280,6 +280,8 @@ impl ClientPool {
         supervisor: PitchforkSupervisor,
         supervisor_mode: SupervisorMode,
     ) -> Self {
+        // Both ring and aws-lc can be enabled. Keep any provider already installed by the host.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let proto = proto::ProtoCache::new();
         Self {
             runtime: Arc::new(runtime),
