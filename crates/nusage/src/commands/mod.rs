@@ -1,6 +1,7 @@
 //! The commands nusage serves inside Nushell, as the plugin's: each written once as a [`nusage_plugin::Run`], with its signature from the CLI's own spec.
 
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
+use nusage_plugin::nu_protocol::{LabeledError, Span};
 use nusage_plugin::{Adapter, CommandTree};
 
 mod clients;
@@ -12,6 +13,10 @@ pub use clients::ClientCommands;
 pub use hotpaths::{HotPathCommands, MiseContext, MiseOutput, SchemaValue};
 pub use inspect::{Explain, Inspect, InspectionCommands, Model, Parse, Plan, Search};
 pub use validate::Validate;
+
+fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
+    LabeledError::new(msg.into()).with_label("this call", span)
+}
 
 /// The commands, built from the CLI's spec.
 #[derive(Clone)]
