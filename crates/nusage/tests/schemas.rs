@@ -279,9 +279,11 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "depends": ["lint", {"task": "gen", "args": ["--fast"]}],
             "outputs": {"auto": true},
             "tools": {"rust": "1.85.0"},
+            "mise_env": "ci,test",
             "run": ["cargo build", {"task": "check", "args": ["--all"]}],
             "usage_spec": {"name": "demo:build", "cmd": {"name": "demo:build"}}
         }),
+        json!({"name": "demo:build", "mise_env": null}),
         // 2. Native Mise Tera template context with execution env
         json!({
             "mise_env": ["dev"],

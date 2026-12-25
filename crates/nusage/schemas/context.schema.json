@@ -75,6 +75,7 @@
         "depends": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
         "depends_post": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
         "daemons": { "type": ["array", "null"] },
+        "mise_env": { "type": ["string", "null"] },
         "secrets": { "type": ["array", "null"], "items": { "type": "string" } },
         "wait_for": { "type": "array", "items": { "$ref": "#/$defs/task_dep" } },
         "env": { "type": ["array", "null"], "items": { "type": "string" } },

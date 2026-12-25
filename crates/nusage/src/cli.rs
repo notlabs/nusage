@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use nusage_spec::emit::replace_file;
 use usage_rs::{Args, Cli, Run, Subcommands};
 
 fn explain_report_schema() -> String {
@@ -138,12 +139,10 @@ impl Run for Generate {
                     path.display()
                 ));
             }
-            std::fs::write(&path, format!("{HEADER}{kdl}"))
-                .map_err(|err| format!("{}: {err}", path.display()))?;
+            replace_file(&path, format!("{HEADER}{kdl}").as_bytes())?;
         }
         match &self.out {
-            Some(out) => std::fs::write(out, generated.module)
-                .map_err(|err| format!("{}: {err}", out.display())),
+            Some(out) => replace_file(out, generated.module.as_bytes()),
             None => {
                 print!("{}", generated.module);
                 Ok(())
@@ -374,7 +373,7 @@ impl Run for MergeKdl {
         let merged =
             nusage_spec::merge_kdl(&read(&self.base)?, &read(&self.left)?, &read(&self.right)?)?;
         if let Some(out) = self.out {
-            std::fs::write(&out, merged).map_err(|err| format!("{}: {err}", out.display()))?;
+            replace_file(&out, merged.as_bytes())?;
         } else {
             print!("{merged}");
         }

@@ -124,6 +124,9 @@ pub struct MiseTaskContext {
     pub outputs: Option<MiseTaskOutputs>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, String>,
+    /// The config environments the task runs in, as `MISE_ENV` names them, instead of the caller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mise_env: Option<String>,
     /// The keys that Mise resolves for the task, see [`Self::task_secrets`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<String>>,
@@ -135,7 +138,22 @@ pub struct MiseTaskContext {
     pub usage_spec: Option<serde_json::Value>,
 }
 
+/// The config environments in a value of `MISE_ENV`, such as `ci,test`.
+pub fn profiles(mise_env: &str) -> Vec<String> {
+    mise_env
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 impl MiseTaskContext {
+    /// The config environments that the task chooses for itself.
+    pub fn profiles(&self) -> Vec<String> {
+        self.mise_env.as_deref().map(profiles).unwrap_or_default()
+    }
+
     /// The variables that hold secrets in the task.
     /// The script it runs gets them, and so does every script that one calls.
     pub fn task_secrets(&self) -> nusage_spec::TaskSecrets {
