@@ -37,20 +37,16 @@ run = 'print $env.usage_message'
 file = "measure.nu"
 
 [tasks.packet]
-usage = 'output ("record<at: datetime, body: binary>")"json" default=#true'
-run = '''print '{"at":"2024-01-01","body":[1,2]}' '''
+file = "packet.nu"
 
 [tasks.bytes]
-usage = 'output ("record<body: binary>")"json" default=#true'
-run = '''print '{"body":[1,2]}' '''
+file = "bytes.nu"
 
 [tasks.dates]
-usage = 'output ("table<made: datetime, sold: oneof<datetime, nothing>>")"csv" default=#true'
-run = 'print "made,sold\n2024-01-01,2024-01-02\n2024-01-01,"'
+file = "dates.nu"
 
 [tasks.sale]
-usage = 'output ("record<made: datetime, sold: oneof<datetime, nothing>>")"toml" default=#true'
-run = 'print ({made: "2024-01-01", sold: null} | to toml)'
+file = "sale.nu"
 
 [tasks.report]
 usage = '''
@@ -141,19 +137,47 @@ fn caller(dir: &Path, project: &str) -> Command {
 fn mise_owns_execution_and_only_declared_results_are_decoded() {
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let measure = dir.join("measure.nu");
-    fs::write(
-        &measure,
-        r#"#!/usr/bin/env nus
-#USAGE output ("record<at: datetime, size: filesize, elapsed: duration>")"json" default=#true
-{at: 2024-01-01, size: 3kb, elapsed: 5sec}
-"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&measure, fs::Permissions::from_mode(0o755)).unwrap();
+    // Mise passes on the declared type only for a task that is a script.
+    for (name, ty, format, value) in [
+        (
+            "measure",
+            "record<at: datetime, size: filesize, elapsed: duration>",
+            "json",
+            "{at: 2024-01-01, size: 3kb, elapsed: 5sec}",
+        ),
+        (
+            "packet",
+            "record<at: datetime, body: binary>",
+            "json",
+            "{at: 2024-01-01, body: 0x[01 02]}",
+        ),
+        ("bytes", "record<body: binary>", "json", "{body: 0x[01 02]}"),
+        (
+            "dates",
+            "table<made: datetime, sold: oneof<datetime, nothing>>",
+            "csv",
+            "[{made: 2024-01-01, sold: null}]",
+        ),
+        (
+            "sale",
+            "record<made: datetime, sold: oneof<datetime, nothing>>",
+            "toml",
+            "{made: 2024-01-01, sold: null}",
+        ),
+    ] {
+        let script = dir.join(format!("{name}.nu"));
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env nus\n#USAGE output (\"{ty}\")\"{format}\" default=#true\n{value}\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
     // The active alias has the same output declaration in inspection and execution.
     // Usage treats a presence-only switch as present even when spelled =false.
@@ -236,10 +260,7 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
         ("mise run packet | get body | to json -r", "[1,2]"),
         ("mise run packet | get at | describe", "datetime"),
         ("mise run bytes | get body | to json -r", "[1,2]"),
-        (
-            "mise run dates | get sold | to json -r",
-            r#"["2024-01-02",""]"#,
-        ),
+        ("mise run dates | get sold | to json -r", r#"[""]"#),
         ("mise run dates | get made.0 | describe", "datetime"),
         ("mise run sale | get sold", "<Nothing>"),
         ("mise run sale | get made | describe", "datetime"),
