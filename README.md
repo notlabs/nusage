@@ -12,6 +12,7 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 `nus script.nu` runs a script in the `nu` on PATH, with `$usage` bound from its arguments.
 Built-in commands and aliases take precedence over names in the current directory. Use an explicit path such as `nus ./parse` to run a same-named script.
 A script that calls another, `./other.nu ...`, calls a typed Nushell command defined for it, so the other script runs in the same Nushell and returns its value.
+An `exit` in the called script ends the caller too, even with `exit 0`, unless you run it in a separate process with `^./other.nu`.
 Direct execution, generated Nu commands and calls between scripts bind the same record with `cmd`, `args`, `flags` and, when declared, `clauses`.
 For example, `--env` on the CLI and `--env_` in Nu both bind `$usage.flags.env`.
 An argument and a flag named `id` bind `$usage.args.id` and `$usage.flags.id` independently.
