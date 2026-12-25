@@ -245,10 +245,10 @@ def "nus request-attributes" [request: record, base: string, status: oneof<int, 
     }
 }
 
-# Execute an HTTP request and return `{status, body, url, method}` without raising on non-2xx
+# Execute an HTTP request and return the response without raising on non-2xx
 # status codes. Shared by `nus request` and `nus request-raw`. A request that gets no complete
 # answer within `nus timeout` is an error. `url` is what `nus shown-url` gives.
-def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string> {
+def "nus http-send" [request: record]: nothing -> record<status: int, body: any, url: string, method: string, message: string> {
     let prefix = $request.service | str uppercase | str replace --all "-" "_"
     let base = nus base $request.service $request.base
     let limit = nus timeout $request.service
@@ -257,32 +257,27 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     }
     let token = $env | get --optional $"($prefix)_TOKEN"
     let user = $env | get --optional $"($prefix)_USER"
-    let password = $env | get --optional $"($prefix)_PASSWORD"
-    # A security requirement is one login. Never send just part of it.
-    let complete = $request.auth | all {|auth|
-        match $auth.kind {
-            "basic" => ($user != null and $password != null)
-            "header" | "query" | "bearer" => ($token != null)
-            _ => true
-        }
-    }
-    let login = if $complete { $request.auth } else { [] }
-    let credentials = $login | reduce --fold {headers: {}, query: {}} {|auth, carried|
-        match $auth.kind {
-            "bearer" => {
-                $carried | update headers { insert Authorization $"Bearer ($token)" }
-            }
-            "header" => {
-                $carried | update headers { insert $auth.name $token }
-            }
-            "query" => {
-                $carried | update query { insert $auth.name $token }
-            }
-            "basic" => {
+    let password = $env | get --optional $"($prefix)_PASSWORD" | default ""
+    # When schemes share a header, use the first one with a credential.
+    let credentials = $request.auth | reduce --fold {headers: {}, query: {}} {|auth, carried|
+        let name = $auth.name? | default "Authorization"
+        let value = match $auth.kind {
+            "bearer" if $token != null => $"Bearer ($token)"
+            "header" | "query" => $token
+            "basic" if $user != null => {
                 let encoded = $"($user):($password)" | encode base64
-                $carried | update headers { insert Authorization $"Basic ($encoded)" }
+                $"Basic ($encoded)"
             }
-            _ => $carried
+            _ => null
+        }
+        if $value == null {
+            $carried
+        } else if $auth.kind == "query" {
+            $carried | update query { upsert $name $value }
+        } else if ($name | str lowercase) in ($carried.headers | columns | str lowercase) {
+            $carried
+        } else {
+            $carried | update headers { insert $name $value }
         }
     }
     let cookies = ($request.cookies? | default {} | nus given) | transpose name value | each {|c|
@@ -395,18 +390,21 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     nus span end $span $"($request.method | str uppercase) ($request.path)" client (
         nus request-attributes $request $base $response.status
     ) $failed
-    # A service or a transport error can quote a credential from the request.
+    # Only the diagnostic is redacted. A typed error decodes the original response.
     let body = $response.body | default ""
-    let message = if $failure != null { $failure.reason } else { $body }
-    let safe = if ($login | is-not-empty) and ($failure != null or $response.status >= 400) and ($message | describe) == "string" {
-        let hidden = $login | each {|auth|
-            if $auth.kind == "basic" {
-                [$user $password ($"($user):($password)" | encode base64)]
-            } else {
-                [$token]
-            }
-        } | flatten | uniq | where {|value| $value != "" }
-        $hidden | reduce --fold $message {|value, text| $text | str replace --all $value "***" }
+    let message = if $failure != null {
+        $failure.reason
+    } else if $response.status not-in 200..299 and ($body | describe) == "string" {
+        $body
+    } else {
+        ""
+    }
+    let safe = if ($message | is-not-empty) and ($request.auth | is-not-empty) {
+        let hidden = [$token $password] | compact | where {|v| $v != "" }
+        let basic = if $user != null { $"($user):($password)" | encode base64 }
+        let encoded = $hidden | each { encode base64 }
+        [$basic ...$encoded ...$hidden] | compact | sort-by --reverse {|v| $v | str length }
+        | reduce --fold $message {|value, text| $text | str replace --all $value "***" }
     } else {
         $message
     }
@@ -415,7 +413,8 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     }
     {
         status: $response.status
-        body: $safe
+        body: $body
+        message: $safe
         url: $shown
         method: $request.method
     }
@@ -426,14 +425,14 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
 # query after it, a null dropped and a list repeated. The credentials are the environment's:
 # `$env.<SERVICE>_TOKEN` is the bearer token, or the key the service asks for in a header or
 # the query, and `$env.<SERVICE>_USER` with `$env.<SERVICE>_PASSWORD` is basic authentication;
-# a credential the environment lacks is not sent. A body goes as `http post` sends a value of
+# an absent password is empty. A body goes as `http post` sends a value of
 # its media type: a record as JSON for `application/json`. A response that is not a success is
 # an error naming the status, with the response's text.
 def "nus request" [request: record]: nothing -> any {
     let response = nus http-send $request
     if $response.status >= 400 {
         error make --unspanned {
-            msg: $"($response.method | str uppercase) ($response.url) answered ($response.status)\n($response.body)"
+            msg: $"($response.method | str uppercase) ($response.url) answered ($response.status)\n($response.message)"
         }
     }
     $response.body
