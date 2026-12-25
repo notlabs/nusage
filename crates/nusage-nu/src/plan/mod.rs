@@ -1079,32 +1079,12 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
         req.file,
         false,
     );
-    let mut syntax_errors = check_program_syntax(
+    let syntax_errors = check_program_syntax(
         &prog,
         req.has_synthetic_prelude,
         req.check_closed_usage,
         req.extra_usage,
     );
-    if let Some(id) = prog.entrypoint_decl
-        && prog.working_set.find_decl(b"main") == Some(id)
-        && nusage_spec::names_nusage(req.header_source)
-        && let Some(path) = req.file
-        && nusage_spec::has_usage_header(path, req.header_source)
-    {
-        let decl = prog.working_set.get_decl(id);
-        let sig = decl.signature();
-        if (sig.required_positional.len() > 1 || sig.named.iter().any(|f| f.long != "help"))
-            && let Some(span) = decl
-                .block_id()
-                .and_then(|bid| prog.working_set.get_block(bid).span)
-        {
-            syntax_errors.push(crate::ScriptCheckError {
-                line: prog.line_of(span),
-                code: "invalid_main_signature",
-                message: "nus passes at most the $usage record to main. Read flags from $usage.flags and arguments from $usage.args".into(),
-            });
-        }
-    }
     let error_diagnostics =
         errors::check_program_errors_with_header(&prog, req.header_source, req.catalog, req.file);
     let mut handler_exits = Vec::with_capacity(req.output_handlers.len());

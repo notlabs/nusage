@@ -10,45 +10,6 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
-fn nus_check_reports_main_parameters_that_usage_cannot_supply() {
-    let dir = temp_dir("main-signature");
-    let path = dir.join("main.nu");
-    for (shell, header, params, rejected) in [
-        (
-            "nus",
-            "#USAGE flag \"--event <event>\"",
-            "--event: string",
-            true,
-        ),
-        ("nus", "#USAGE arg \"<name>\"", "first second", true),
-        ("nus", "#USAGE arg \"<name>\"", "usage", false),
-        ("nus", "#USAGE arg \"<name>\"", "", false),
-        (
-            "nu",
-            "#USAGE flag \"--event <event>\"",
-            "--event: string",
-            false,
-        ),
-        ("nus", "", "--event: string", false),
-    ] {
-        let source = format!("#!/usr/bin/env {shell}\n{header}\ndef main [{params}] {{}}\n");
-        fs::write(&path, &source).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .arg("check")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert_eq!(!out.status.success(), rejected, "{source}\n{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stderr).contains("invalid_main_signature"),
-            rejected,
-            "{source}\n{out:?}"
-        );
-    }
-    fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn nus_check_rejects_broken_nu_syntax_type_errors_and_usage_arg_typos() {
     let dir = temp_dir("syntax-and-usage");
     let nus = env!("CARGO_BIN_EXE_nus");

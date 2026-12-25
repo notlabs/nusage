@@ -465,18 +465,13 @@ pub fn names_nusage(source: &str) -> bool {
     })
 }
 
-/// Whether the script itself has a Usage header, excluding sidecars and Mise templates.
-pub fn has_usage_header(path: &Path, source: &str) -> bool {
-    extract(path, source, false).is_ok_and(|lines| !lines.is_empty())
-}
-
 /// Whether a script declares anything of its own: `#USAGE` or `#NUSAGE` header lines, `#MISE extends`, or the sidecar beside it, a shebang or none.
 /// Misplaced header lines count, for reading the header to refuse.
 pub fn declares_usage(path: &Path, source: &str, texts: &Texts) -> bool {
     sidecar(path, texts).is_some()
         || script_mise_extends(source).is_some()
         || extract_nusage_lines(path, source).map_or(true, |lines| !lines.is_empty())
-        || has_usage_header(path, source)
+        || extract(path, source, false).is_ok_and(|lines| !lines.is_empty())
 }
 
 /// Read the script's own declared `output (<type>)` annotation directly without resolving `#MISE extends`.
