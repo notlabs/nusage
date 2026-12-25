@@ -302,15 +302,10 @@ impl Run for MiseOutput {
         let words = args.rest_strings(0)?;
         let cwd = PathBuf::from(cx.cwd()?);
         let env = env_map(cx)?;
-        let plan =
-            crate::mise_output::select_in(words, &cwd, Some(&env)).map_err(|e| err_at(e, span))?;
-        match plan {
-            Some(plan) => {
-                let json = serde_json::to_value(&plan).map_err(|e| err_at(e.to_string(), span))?;
-                Ok(PipelineData::value(value::from_json(json, span), None))
-            }
-            None => Ok(PipelineData::value(Value::nothing(span), None)),
-        }
+        let lookup = crate::task::Lookup::trusting(args.has_flag("trust"));
+        let answer = crate::mise_output::answer(words, &cwd, Some(&env), lookup);
+        let json = serde_json::to_value(&answer).map_err(|e| err_at(e.to_string(), span))?;
+        Ok(PipelineData::value(value::from_json(json, span), None))
     }
 }
 
