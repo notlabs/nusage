@@ -9,8 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Give `nus extract openapi` a login with `--auth bearer`, `--auth basic`, `--auth header:X-Key` or `--auth query:api_key` when the document omits `security`.
-
+- Give `nus extract openapi` a fallback login with `--auth bearer`, `--auth basic`, `--auth header:X-Key` or `--auth query:api_key` when a login is missing or unsupported.
 - Inspect typed fields, ordered occurrences, provider dependencies and output alternatives with `nus explain` for scripts, Mise tasks and Usage KDL wrappers.
 - Edit and resume explicit fields with `--draft` or `--draft-json` in `explain`, `plan` and `observe`. Supply `usage_env` to isolate argument defaults during validation.
 - Run a script or one Mise task with `nus observe` for JSON Lines events, byte counts, cancellation and exit status.
@@ -57,7 +56,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus extract openapi` warns about malformed optional fields and leaves `$ref` in examples and other data alone.
   A client respects each operation's login, including optional and public access.
   Extract and generate the client again to get the mapping and credential requirements for each command.
-
 - A `nus` script ahead of a package's program on `PATH` no longer hides its typed commands from scripts or its module from `nus modules`.
 - Errors from GraphQL, JSON-RPC (including event commands), WebSocket, gRPC and MCP hide logins, query values and fragments in service URLs.
   Generated GraphQL and JSON-RPC calls over HTTP now report lost connections and incomplete answers and have a 30-second limit.
