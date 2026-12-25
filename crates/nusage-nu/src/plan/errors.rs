@@ -2976,7 +2976,7 @@ impl ErrorChecker<'_> {
             Expr::Call(call) => {
                 let name = self.prog.working_set.get_decl(call.decl_id).name();
                 match name {
-                    "return" | "error make" | "exit" => true,
+                    "return" | "error make" | "exit" | "break" | "continue" => true,
                     "if" => {
                         let then_e = call.positional_iter().nth(1);
                         let else_e = call.positional_iter().nth(2);
@@ -3768,6 +3768,27 @@ tool check | do {
         assert!(diags.is_empty(), "{diags:?}");
 
         // 2. Early-return guard clauses.
+        for action in ["break", "continue", "loop { break }"] {
+            let src = format!(
+                r#"for x in 1..2 {{
+                let r = (tool check)
+                if $r._tag == "Err" {{ print skip; {action} }}
+                print $r.value
+            }}"#
+            );
+            let diags = check_script_errors(&src, None, &[], &cat);
+            if action == "loop { break }" {
+                assert!(
+                    diags
+                        .iter()
+                        .any(|d| d.code == "non_exhaustive_result_match"),
+                    "{diags:?}"
+                );
+            } else {
+                assert!(diags.is_empty(), "{action}: {diags:?}");
+            }
+        }
+
         let err_guard_return = r#"#!/usr/bin/env nus
 #NUSAGE nusage-error "ValidationFailed"
 #NUSAGE nusage-error "NotFound"

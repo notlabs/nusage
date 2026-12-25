@@ -519,6 +519,15 @@ fn resolve(dir: &Path, word: &str) -> PathBuf {
 pub(crate) use nusage_spec::is_command_tree_in;
 pub use nusage_spec::names_nusage;
 
+/// Whether a script has no shebang and therefore runs on its own, as `nus nu` runs it.
+/// One in the folder of a command tree is a command of that tree instead, or its root.
+pub(crate) fn is_standalone(path: &Path, source: &str, texts: &Texts) -> bool {
+    !source.starts_with("#!")
+        && !path
+            .parent()
+            .is_some_and(|dir| is_command_tree_in(dir, texts))
+}
+
 /// Whether the file is a script run by nusage: its shebang names it.
 pub fn is_nusage_script(path: &Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|source| names_nusage(&source))

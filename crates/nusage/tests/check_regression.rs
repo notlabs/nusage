@@ -151,6 +151,46 @@ fn nus_check_rejects_broken_nu_syntax_type_errors_and_usage_arg_typos() {
 }
 
 #[test]
+fn check_distinguishes_standalone_headers_from_plain_nushell() {
+    let dir = temp_dir("standalone-header");
+    let script = dir.join("hello.nu");
+    let check = |src: &str| {
+        fs::write(&script, src).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap()
+    };
+    let src = "#USAGE arg \"<name>\"\nprint $usage.args.name\n";
+    let valid = check(src);
+    assert!(valid.status.success(), "{valid:?}");
+    let invalid = check(&src.replace(".name", ".nme"));
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("line 2 [undeclared_usage_field]"),
+        "{invalid:?}"
+    );
+    let plain = check(&format!("#!/usr/bin/env nu\n{src}"));
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("#!/usr/bin/env nus"),
+        "{plain:?}"
+    );
+    let local = check(
+        "#!/usr/bin/env nu\n#USAGE arg \"<name>\"\ndef main [usage: string] { print $usage }\n",
+    );
+    assert!(local.status.success(), "{local:?}");
+    fs::write(dir.join(".hello.nu.usage.kdl"), "arg \"<name>\"\n").unwrap();
+    let first = check("print $usage.args.nme\n");
+    assert!(
+        String::from_utf8_lossy(&first.stderr).contains("line 1 [undeclared_usage_field]"),
+        "{first:?}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn nus_check_directory_traverses_mod_nu_and_child_subcommands() {
     let dir = temp_dir("dir-tree");
     let tree = dir.join("cli");
@@ -380,7 +420,7 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
     let script = dir.join("check_shared.nu");
     fs::write(
         &script,
-        "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\nmatch (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n\"not_an_int\"\n",
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n#USAGE output (int)\"nuon\" default=#true\nprint $usage.args.nme\nmatch (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n\"not_an_int\"\n",
     )
     .unwrap();
 
@@ -393,6 +433,13 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
         .unwrap();
     assert!(!check_out.status.success());
     let check_stderr = String::from_utf8_lossy(&check_out.stderr);
+    assert_eq!(
+        check_stderr
+            .matches("line 4 [undeclared_usage_field]")
+            .count(),
+        1,
+        "{check_stderr}"
+    );
     assert!(
         check_stderr.contains("non_exhaustive_result_match") && check_stderr.contains("Blocked"),
         "{check_stderr}"
@@ -421,7 +468,9 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
         .filter_map(|d| d["code"].as_str())
         .collect();
     assert!(
-        codes.contains(&"non_exhaustive_result_match") && codes.contains(&"output_type_mismatch"),
+        codes.contains(&"non_exhaustive_result_match")
+            && codes.contains(&"output_type_mismatch")
+            && codes.contains(&"undeclared_usage_field"),
         "expected nus inspect to report the exact same error_diagnostics as nus check: {report}"
     );
 
@@ -617,6 +666,13 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
         String::from_utf8_lossy(&ran_leaf.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&ran_leaf.stdout).trim(), "true");
+
+    // A command of the tree needs no shebang when it has a sidecar, and gets the tree's flags too.
+    let side = sidecar_dir.join("side.nu");
+    fs::write(&side, "def main [usage] { $usage.flags.loud }\n").unwrap();
+    fs::write(sidecar_dir.join(".side.nu.usage.kdl"), "arg \"<name>\"\n").unwrap();
+    let checked_side = Command::new(nus).arg("check").arg(&side).output().unwrap();
+    assert!(checked_side.status.success(), "{checked_side:?}");
 
     // 4. A `mod.nu` that declares `#USAGE` without a shebang still fails with the shebang error.
     let broken = dir.join("broken-mod");

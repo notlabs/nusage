@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
+- `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.
+- `nus check` accepts an error guard that leaves the loop iteration with `break` or `continue`.
+- `nus check` reads a standalone script's header without a shebang and explains when a plain `nu` shebang leaves `$usage` or `$mise` unbound.
 - `nus check` counts a `nothing` return for a `try` without `catch` whose block only an error can end.
 - `nus check` no longer rejects a returned record or table for fields added after its `mut` declaration, also inside a loop or through another variable.
 - `nus rpc stream --jsonl` keeps notifications in order even when the server sends them faster than the reader can consume them.

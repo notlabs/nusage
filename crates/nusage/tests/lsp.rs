@@ -742,6 +742,19 @@ fn an_unsaved_callee_can_add_a_package_dependency() {
 }
 
 #[test]
+fn lsp_reports_each_undeclared_usage_field_at_its_original_line() {
+    let text =
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nprint $usage.args.nme\nprint $usage.args.nme\n";
+    let (_, diagnostics) = session(text, None, &[]);
+    let lines: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d["code"] == "undeclared_usage_field" && d["severity"] == 1)
+        .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3], "{diagnostics:?}");
+}
+
+#[test]
 fn lsp_publishes_non_exhaustive_typed_error_diagnostic() {
     let dir = std::env::temp_dir().join(format!("nusage-lsp-errors-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

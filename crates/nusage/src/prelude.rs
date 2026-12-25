@@ -225,9 +225,9 @@ pub struct Analysis {
     pub header: Option<Diagnostic>,
     /// Why the script cannot have a module its calls name ([`crate::modules`]), which the interpreter would refuse it for.
     pub modules: Option<String>,
-    /// Static Nu syntax, type, and closed `$usage` field diagnostics from the shared parse pass.
+    /// Nushell syntax and type diagnostics from the shared parse pass.
     pub syntax_errors: Vec<nusage_nu::ScriptCheckError>,
-    /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
+    /// Shared diagnostics for usage fields, typed errors and outputs.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
 }
 
@@ -337,6 +337,14 @@ pub(crate) fn analyze_with_cache_in_env(
     caller_env: Option<&std::collections::BTreeMap<String, String>>,
     cache: Option<&mut AnalysisCache>,
 ) -> Result<Analysis, Diagnostic> {
+    // Editor buffers need a shebang to replace. The CLI has already selected its interpreter.
+    if !calls::names_nusage(source) {
+        return Err(Diagnostic::new(
+            script,
+            "not a script nusage runs: its first line is no shebang naming nusage",
+        )
+        .at_line(1));
+    }
     let mut host = crate::mise_host::Resolver::default();
     analyze_with_cache_in_env_and_host(
         script,
@@ -363,13 +371,6 @@ fn analyze_with_cache_in_env_and_host(
     mut cache: Option<&mut AnalysisCache>,
     host: &mut crate::mise_host::Resolver,
 ) -> Result<Analysis, Diagnostic> {
-    if !calls::names_nusage(source) {
-        return Err(Diagnostic::new(
-            script,
-            "not a script nusage runs: its first line is no shebang naming nusage",
-        )
-        .at_line(1));
-    }
     let mut texts = texts.clone();
     texts.insert(script.to_path_buf(), source.to_string());
     let mut nu_lib_dirs = Vec::new();
@@ -487,10 +488,13 @@ fn analyze_with_cache_in_env_and_host(
             error_catalog.set_errors(&words, &tags);
         }
     }
-    let check_src = match source.split_once('\n') {
-        Some((_, rest)) => format!("{line}\n{rest}"),
-        None => line.clone(),
+    let standalone = calls::is_standalone(script, source, &texts);
+    let body = if standalone {
+        source
+    } else {
+        source.split_once('\n').map_or("", |(_, rest)| rest)
     };
+    let check_src = format!("{line}\n{body}");
     let usage_check_fields = if let Some((primary, alone, owned)) = &resolved_commands {
         let allow_external = if *alone {
             primary.usage.external_subcommand
@@ -556,11 +560,30 @@ fn analyze_with_cache_in_env_and_host(
             extra_usage: &usage_check_fields,
             output_handlers,
         });
+    let mut syntax_errors = static_analysis.syntax_errors;
     let mut error_diagnostics = static_analysis.error_diagnostics;
+    // Nu's language server supplies its own parse diagnostics, but only we know these fields.
+    for field in syntax_errors.extract_if(.., |err| err.code == "undeclared_usage_field") {
+        error_diagnostics.push(nusage_nu::plan::PlanDiagnostic {
+            level: "error".into(),
+            code: field.code.into(),
+            message: field.message,
+            line: field.line,
+        });
+    }
     for (cmd, (_, exits)) in output_targets.iter().zip(&static_analysis.handler_exits) {
         error_diagnostics.extend(crate::script_contract::check_static_outputs(
             cmd, None, exits,
         ));
+    }
+    if standalone {
+        for line in syntax_errors
+            .iter_mut()
+            .map(|e| &mut e.line)
+            .chain(error_diagnostics.iter_mut().map(|e| &mut e.line))
+        {
+            *line = line.saturating_sub(1).max(1);
+        }
     }
     Ok(Analysis {
         handlers,
@@ -572,7 +595,7 @@ fn analyze_with_cache_in_env_and_host(
         calls,
         header,
         modules,
-        syntax_errors: static_analysis.syntax_errors,
+        syntax_errors,
         error_diagnostics,
     })
 }
@@ -649,7 +672,14 @@ fn command_of(
     host: &mut crate::mise_host::Resolver,
     views: &mut Vec<nusage_model::HandlerView>,
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
-    let (root, path) = calls::place_in_tree_in(script, texts)?;
+    let (root, path) = if texts
+        .get(script)
+        .is_some_and(|source| calls::is_standalone(script, source, texts))
+    {
+        (script.to_path_buf(), nusage_model::CommandPath::root())
+    } else {
+        calls::place_in_tree_in(script, texts)?
+    };
     let tree = crate::declared_with_host(&root, &path, texts, spec_context, host, views)?;
     let commands = tree.commands;
     let command = commands

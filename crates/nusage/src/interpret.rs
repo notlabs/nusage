@@ -294,7 +294,7 @@ pub(crate) fn interpret_as_nu(
 
 /// Whether a script `nus nu` is given asks for nusage; any other is Nushell's to run as it is.
 /// It asks by a shebang that names nusage, by what it declares, or, in a Mise task, by reading the `$mise` nusage binds there.
-fn asks_for_nusage(path: &Path, source: &str) -> bool {
+pub(crate) fn asks_for_nusage(path: &Path, source: &str) -> bool {
     crate::calls::names_nusage(source)
         || nusage_spec::declares_usage(path, source, &Texts::new())
         || (source.contains("$mise")
