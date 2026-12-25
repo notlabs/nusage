@@ -402,8 +402,11 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(permissions) = permissions {
         partial.as_file().set_permissions(permissions)?;
     }
-    partial.persist(path)?;
-    Ok(())
+    // Unlike `persist`, this also replaces a file that someone is reading on Windows.
+    let partial = partial.into_temp_path().keep()?;
+    std::fs::rename(&partial, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })
 }
 
 /// Write UTF-8 text to `path`, creating parent directories as needed.
