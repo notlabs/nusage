@@ -4,8 +4,7 @@
 //! The root says where the service is.
 
 use nusage_model::{
-    Auth, Body, Command, CommandTree, ErrorMatcher, Execution, Location, ParamKind, Request,
-    Service,
+    Body, Command, CommandTree, ErrorMatcher, Execution, Location, ParamKind, Request, Service,
 };
 use nusage_nu::{CommandName, Def, Expr, Ident, Item, Module, Params, Stmt, SyntaxError, Type};
 
@@ -249,7 +248,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             arms.push((
                 "$status".to_string(),
                 defect_expr(
-                    r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.body)""#,
+                    r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.message)""#,
                 )?,
             ));
         }
@@ -319,24 +318,7 @@ fn request_record(
     request: &Request,
     carried: Ident,
 ) -> Result<Expr, SyntaxError> {
-    let auths = service
-        .auths
-        .iter()
-        .map(|auth| {
-            let (kind, name) = match auth {
-                Auth::Bearer => ("bearer", None),
-                Auth::Basic => ("basic", None),
-                Auth::Header(name) => ("header", Some(name)),
-                Auth::Query(name) => ("query", Some(name)),
-                Auth::Other(kind) => (kind.as_str(), None),
-            };
-            let mut fields = vec![("kind".to_string(), Expr::Str(kind.to_string()))];
-            if let Some(name) = name {
-                fields.push(("name".to_string(), Expr::Str(name.clone())));
-            }
-            Expr::Record(fields)
-        })
-        .collect();
+    let auths = crate::protocol::auths_expr(request.auths(service));
     let at = |location: Location| -> Result<Expr, SyntaxError> {
         request
             .params
@@ -372,7 +354,7 @@ fn request_record(
     let mut fields = vec![
         ("service".to_string(), Expr::Str(tree.bin.clone())),
         ("base".to_string(), base),
-        ("auth".to_string(), Expr::List(auths)),
+        ("auth".to_string(), auths),
         ("method".to_string(), Expr::Str(request.method.clone())),
         ("path".to_string(), Expr::Str(request.path.clone())),
         ("params".to_string(), at(Location::Path)?),

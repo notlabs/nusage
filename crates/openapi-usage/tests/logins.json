@@ -1,0 +1,18 @@
+{
+  "openapi": "3.1.0",
+  "info": {"title": "Library", "version": "1"},
+  "security": [],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {"type": "http", "scheme": "bearer"},
+      "key": {"type": "apiKey", "in": "header", "name": "X-Key"},
+      "ticket": {"type": "apiKey", "in": "query", "name": "ticket"}
+    }
+  },
+  "paths": {
+    "/catalog": {"get": {"operationId": "catalog", "responses": {}}},
+    "/search": {"get": {"operationId": "search", "security": [{}, {"bearerAuth": []}], "responses": {}}},
+    "/read": {"get": {"operationId": "read", "security": [{"key": [], "ticket": []}], "responses": {}}},
+    "/about": {"get": {"operationId": "about", "security": [], "responses": {}}}
+  }
+}

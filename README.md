@@ -504,6 +504,8 @@ Every day `.github/workflows/packages.yml` packs each for the newest release of 
 - `nus extract openapi <file|--url ...> -o <dir>` writes `.usage.kdl`, `.http.kdl`, overlays and schemas (pass `--typed-errors` for non-2xx error contracts).
   For a client of some operations only, pass `--path /pets` for those at or below a path, or `--tag pets` for those with a tag.
   Repeat either for more. Together they take what matches both.
+  Supply a fallback login with `--auth bearer`, `--auth basic`, `--auth header:X-Key` or `--auth query:api_key`.
+  Repeat `--auth` for a login with several schemes.
 - `nus extract graphql <file|--url ...> -o <dir>` writes `.usage.kdl`, `.graphql.kdl`, overlay and schemas from SDL, introspection JSON or a live endpoint.
 - `nus extract openrpc <file|--url ...> -o <dir>` writes `.usage.kdl`, `.rpc.kdl`, overlays and schemas from OpenRPC 1.x or Chrome DevTools Protocol descriptors.
 - `nus extract mcp <snapshot|--from-json ...|--command ...|--url ...|--webmcp ...> -o <dir>` writes `.usage.kdl`, `.mcp.kdl`, overlay and schemas.
@@ -526,6 +528,23 @@ Each name starts with the service in upper case, as `PETSTORE_URL` does for `pet
 
 A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
 
+An OpenAPI operation inherits the document's `security` unless it declares its own.
+An operation with its own `security: []` sends no login, even with `--auth` and the variables set.
+With `security: [{}, {bearerAuth: []}]` it sends a bearer token when available, whichever entry comes first.
+The extractor selects the first nonempty entry it supports in full and warns when it skips alternatives.
+It uses `--auth` if the document has no login, has an empty top-level `security` list or offers no fully supported login for the operation.
+Without `--auth`, it keeps the supported schemes from the first entry it can use and warns about unsupported or conflicting schemes.
+
+The client sends each available credential for the selected login.
+Bearer and API key schemes share one token per service.
+For Basic authentication, setting only the user sends an empty password.
+When several schemes use the same header, the first available credential in the mapping wins.
+
+With the HTTP mapping, `nus generate` and `nus explain` read requirements from the sibling overlay unless you supply overlays of your own.
+The mapping says how to send a login and the overlay says whether it is required.
+For example, `nus explain --http pets.http.kdl pets.usage.kdl -- list` shows the login and any required variables.
+For a script that calls the client, `nus plan --spec pets.usage.kdl script.nu` reads the mapping and requirements beside the spec.
+
 The time limit runs from connecting to the last byte of the answer.
 It is a Nushell duration such as `2min`, or a number of seconds.
 Set a longer one for a large answer, or `0sec` for no limit:
@@ -538,6 +557,7 @@ A request that gets no complete answer in that time, or loses its connection, is
 The error names the request and says why it failed.
 The URL in an error shows query parameter names and hides their values, the login and the fragment, as in `GraphQL POST https://***@api.example.com/graphql?key=*** answered 401`.
 The client leaves out request headers but includes the service's own error message, which may repeat values it received.
+An OpenAPI client hides the token and password in error messages and preserves the response body for typed errors.
 
 An OpenAPI client checks a JSON body against its schema before sending anything.
 This needs neither `nus` nor its plugin.
