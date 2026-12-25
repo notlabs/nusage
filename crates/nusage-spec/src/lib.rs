@@ -11,6 +11,8 @@ pub mod effect;
 pub mod emit;
 mod error;
 pub mod errors;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod forward;
 mod header;
 pub mod http;

@@ -12,7 +12,8 @@ use nusage_client::ClientPool;
 use nusage_client::mcp::McpTarget;
 pub use nusage_spec::emit::kebab_case;
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, one_line, parse_headers, render_nodes, unique_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, json_output, one_line, parse_headers,
+    render_nodes, set_dialect, unique_name,
 };
 use nusage_spec::schema_flag::{
     resolve_ref, schema_flag, schema_is_null_branch, schema_items, schema_primary_type,
@@ -291,13 +292,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
     if let Some(sid) = options.session_id.as_deref().filter(|s| !s.is_empty()) {
         mcp_nodes.push(Node::new("session_id").arg(sid));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            mcp_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            mcp_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    mcp_nodes.extend(auth_nodes(&options.auths));
 
     let mut overlay_nodes = auth_requirements(&bin, "MCP", &options.auths);
     let mut schemas = BTreeMap::new();
@@ -319,12 +314,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
                 .arg("list")
                 .prop("help", "List available MCP resources")
                 .prop("effect", "read");
-            res_list.push(
-                Node::new("output")
-                    .arg("json")
-                    .prop("framing", "json")
-                    .prop_bool("default", true),
-            );
+            res_list.push(json_output());
             res_group.push(res_list);
             mcp_nodes.push(
                 Node::new("cmd")
@@ -337,12 +327,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
                 .arg("templates")
                 .prop("help", "List available MCP resource URI templates")
                 .prop("effect", "read");
-            res_templates.push(
-                Node::new("output")
-                    .arg("json")
-                    .prop("framing", "json")
-                    .prop_bool("default", true),
-            );
+            res_templates.push(json_output());
             res_group.push(res_templates);
             mcp_nodes.push(
                 Node::new("cmd")
@@ -370,12 +355,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
         }
         uri_arg.push(choices);
         res_read.push(uri_arg);
-        res_read.push(
-            Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .prop_bool("default", true),
-        );
+        res_read.push(json_output());
         res_group.push(res_read);
         spec_nodes.push(res_group);
 
@@ -404,12 +384,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
             .arg("list")
             .prop("help", "List available MCP prompts")
             .prop("effect", "read");
-        plist.push(
-            Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .prop_bool("default", true),
-        );
+        plist.push(json_output());
         prompts_group.push(plist);
         mcp_nodes.push(
             Node::new("cmd")
@@ -466,12 +441,7 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
                     );
                 }
             }
-            pcmd.push(
-                Node::new("output")
-                    .arg("json")
-                    .prop("framing", "json")
-                    .prop_bool("default", true),
-            );
+            pcmd.push(json_output());
             prompts_group.push(pcmd);
             mcp_nodes.push(mcmd);
         }
@@ -657,9 +627,7 @@ fn build_tool_nodes(
         let input_schema_path = format!("schemas/{cmd_name}.input.schema.json");
         let mut full_input = root_input;
         if let Some(obj) = full_input.as_object_mut() {
-            obj.entry("$schema".to_string()).or_insert_with(|| {
-                Value::String("https://json-schema.org/draft/2020-12/schema".into())
-            });
+            set_dialect(obj);
         }
         schemas.insert(input_schema_path.clone(), full_input);
         let mut body = Node::new("body").prop("schema", &input_schema_path);
@@ -669,17 +637,12 @@ fn build_tool_nodes(
         m_cmd.push(body);
     }
 
-    let mut out = Node::new("output")
-        .arg("json")
-        .prop("framing", "json")
-        .prop_bool("default", true);
+    let mut out = json_output();
     if !mount && let Some(out_schema) = &tool.output_schema {
         let out_path = format!("schemas/{cmd_name}.schema.json");
         let mut full_out = Value::Object(out_schema.as_ref().clone());
         if let Some(obj) = full_out.as_object_mut() {
-            obj.entry("$schema".to_string()).or_insert_with(|| {
-                Value::String("https://json-schema.org/draft/2020-12/schema".into())
-            });
+            set_dialect(obj);
         }
         schemas.insert(out_path.clone(), full_out);
         out.push(Node::new("schema").prop("file", &out_path));

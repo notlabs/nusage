@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
-    unique_name as unique_flag_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, json_output, kebab_case, one_line,
+    render_nodes, set_dialect, unique_name as unique_flag_name,
 };
 use nusage_spec::schema_flag::{resolve_ref, schema_flag, schema_primary_type};
 use serde::Deserialize;
@@ -93,20 +93,16 @@ impl Run for CliArgs {
 /// Load an OpenRPC or CDP JSON document from file or live URL and transform it according to `args`.
 pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     let document: Value = if let Some(url) = &args.url {
-        let client = reqwest::blocking::Client::new();
-        let mut req = client.get(url);
-        for raw in &args.header {
-            let (k, v) = parse_header(raw)?;
-            req = req.header(k, v);
-        }
-        let resp = req.send().map_err(|err| format!("fetch {url}: {err}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("fetch {url}: HTTP {status}\n{body}"));
-        }
-        resp.json()
-            .map_err(|err| format!("fetch {url}: invalid JSON: {err}"))?
+        nusage_spec::fetch::fetch("fetch OpenRPC document", url, &args.header, |url| {
+            reqwest::blocking::Client::new().get(url)
+        })?
+        .json()
+        .map_err(|err| {
+            format!(
+                "fetch OpenRPC document: invalid JSON: {}",
+                err.without_url()
+            )
+        })?
     } else if let Some(path) = &args.document {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -289,13 +285,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     if let Some(framing) = &options.framing {
         rpc_nodes.push(Node::new("framing").arg(framing));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            rpc_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            rpc_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    rpc_nodes.extend(auth_nodes(&options.auths));
 
     let mut schemas = BTreeMap::new();
     let mut tree = CmdGroup::default();
@@ -364,10 +354,7 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
         let bundled = bundle_schema(effective_doc, &raw_schema, &ev.name)?;
         let schema_path = format!("schemas/{slug}.schema.json");
         schemas.insert(schema_path.clone(), bundled);
-        let mut out = Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true);
+        let mut out = json_output();
         out.push(Node::new("schema").prop("file", &schema_path));
         s_ev.push(out);
 
@@ -524,21 +511,13 @@ fn build_method_nodes(
         let bundled = bundle_schema(root, &cd.schema, &method.name)?;
         let schema_path = format!("schemas/{slug}.schema.json");
         schemas.insert(schema_path.clone(), bundled);
-        let mut out = Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true);
+        let mut out = json_output();
         if !method.streaming {
             out.push(Node::new("schema").prop("file", &schema_path));
         }
         s_cmd.push(out);
     } else if !method.notification {
-        s_cmd.push(
-            Node::new("output")
-                .arg("json")
-                .prop("framing", "json")
-                .prop_bool("default", true),
-        );
+        s_cmd.push(json_output());
     }
 
     let mut o_cmd = Node::new("cmd").arg(&leaf_name);
@@ -823,9 +802,7 @@ fn bundle_schema(root: &Value, schema: &Value, at: &str) -> Result<Value, Error>
     let mut visiting = BTreeSet::new();
     let mut rewritten = rewrite_refs(root, schema, schema, at, &mut defs, &mut visiting)?;
     if let Some(obj) = rewritten.as_object_mut() {
-        obj.entry("$schema".to_string()).or_insert_with(|| {
-            Value::String("https://json-schema.org/draft/2020-12/schema".into())
-        });
+        set_dialect(obj);
         if !defs.is_empty() {
             if let Some(Value::Object(existing)) = obj.remove("$defs") {
                 for (k, v) in existing {

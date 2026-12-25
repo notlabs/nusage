@@ -4,6 +4,13 @@ use crate::emit::Node;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+/// Decode a UTF-8 URI component, keeping malformed input intact.
+pub fn percent_decode(input: &str) -> String {
+    percent_encoding::percent_decode_str(input)
+        .decode_utf8()
+        .map_or_else(|_| input.to_owned(), |value| value.into_owned())
+}
+
 /// Resolve a URI fragment as a JSON Pointer in the same document.
 pub fn resolve_pointer<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     let pointer = percent_encoding::percent_decode_str(reference.strip_prefix('#')?)

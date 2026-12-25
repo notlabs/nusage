@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use graphql_parser::query as gql_query;
 use graphql_parser::schema as gql_schema;
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
-    unique_name as unique_flag_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, json_output, kebab_case, one_line,
+    render_nodes, set_dialect, unique_name as unique_flag_name,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -102,28 +102,19 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     };
 
     if let Some(url) = &args.introspect {
-        let client = reqwest::blocking::Client::new();
-        let mut req = client
-            .post(url)
-            .json(&json!({ "query": INTROSPECTION_QUERY }));
-        if let Some(token) = &args.token {
-            req = req.bearer_auth(token);
-        }
-        for raw in &args.header {
-            let (k, v) = parse_header(raw)?;
-            req = req.header(k, v);
-        }
-        let resp = req
-            .send()
-            .map_err(|err| format!("introspect {url}: {err}"))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("introspect {url}: HTTP {status}\n{body}"));
-        }
+        let resp = nusage_spec::fetch::fetch("introspect", url, &args.header, |url| {
+            let req = reqwest::blocking::Client::new()
+                .post(url)
+                .json(&json!({ "query": INTROSPECTION_QUERY }));
+            if let Some(token) = &args.token {
+                req.bearer_auth(token)
+            } else {
+                req
+            }
+        })?;
         let json_doc: Value = resp
             .json()
-            .map_err(|err| format!("introspect {url}: invalid JSON: {err}"))?;
+            .map_err(|err| format!("introspect: invalid JSON: {}", err.without_url()))?;
         transform_introspection(&json_doc, &options).map_err(|e| e.to_string())
     } else if let Some(path) = &args.schema {
         let text =
@@ -858,13 +849,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     if let Some(ep) = &options.endpoint {
         gql_nodes.push(Node::new("endpoint").arg(ep));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            gql_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            gql_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    gql_nodes.extend(auth_nodes(&options.auths));
 
     let mut overlay_nodes = auth_requirements(&bin, "GraphQL", &options.auths);
     let mut schemas = BTreeMap::new();
@@ -987,12 +972,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
             .arg("<query>")
             .prop("help", "GraphQL query or mutation document"),
     );
-    raw_spec.push(
-        Node::new("output")
-            .arg("json")
-            .prop("framing", "json")
-            .prop_bool("default", true),
-    );
+    raw_spec.push(json_output());
     spec_nodes.push(raw_spec);
     overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "observe"));
 
@@ -1174,10 +1154,7 @@ fn build_root_field_cmd(
             g_cmd.push(Node::new("document").arg(&doc));
             let mut s = scalar_or_list_schema(schema, &field.ty);
             if let Some(m) = s.as_object_mut() {
-                m.insert(
-                    "$schema".into(),
-                    Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                );
+                set_dialect(m);
             }
             s
         }
@@ -1185,10 +1162,7 @@ fn build_root_field_cmd(
 
     let out_schema_path = format!("schemas/{cmd_name}.schema.json");
     schemas.insert(out_schema_path.clone(), output_schema);
-    let mut out_node = Node::new("output")
-        .arg("json")
-        .prop("framing", "json")
-        .prop_bool("default", true);
+    let mut out_node = json_output();
     out_node.push(Node::new("schema").prop("file", &out_schema_path));
     s_cmd.push(out_node);
 
@@ -1274,19 +1248,13 @@ fn build_custom_op_cmd(
     } else {
         schema.query_type.as_deref()
     };
-    let mut out_node = Node::new("output")
-        .arg("json")
-        .prop("framing", "json")
-        .prop_bool("default", true);
+    let mut out_node = json_output();
     if let Some(root_name) = root_type_name
         && let Some(mut op_schema) =
             derive_selection_set_schema(schema, root_name, selection_set, fragments, 0)
     {
         if let Some(m) = op_schema.as_object_mut() {
-            m.insert(
-                "$schema".into(),
-                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-            );
+            set_dialect(m);
         }
         let out_schema_path = format!("schemas/{cmd_name}.schema.json");
         schemas.insert(out_schema_path.clone(), op_schema);
@@ -1510,10 +1478,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
         let (sel, obj_schema) = polymorphic_selection(schema, gql_ty, &BTreeSet::new(), true);
         let mut root_schema = wrap_schema_for_ref(ty, obj_schema);
         if let Some(m) = root_schema.as_object_mut() {
-            m.insert(
-                "$schema".into(),
-                Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-            );
+            set_dialect(m);
         }
         return Some(SelectionPlan {
             default_selection: sel,
@@ -1682,10 +1647,7 @@ fn plan_selection(schema: &Schema, ty: &TypeRef) -> Option<SelectionPlan> {
 
     let mut root_schema = wrap_schema_for_ref(ty, Value::Object(obj));
     if let Some(m) = root_schema.as_object_mut() {
-        m.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+        set_dialect(m);
     }
 
     Some(SelectionPlan {
@@ -1900,10 +1862,7 @@ fn input_type_json_schema(schema: &Schema, ty: &TypeRef, visiting: &mut BTreeSet
     };
     let mut wrapped = wrap_schema_for_ref(ty, inner);
     if let Some(m) = wrapped.as_object_mut() {
-        m.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+        set_dialect(m);
     }
     wrapped
 }
