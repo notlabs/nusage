@@ -133,9 +133,15 @@ fn answer(answers: Vec<fn(&mut TcpStream)>) -> String {
         for answer in answers {
             let mut reader = BufReader::new(listener.accept().unwrap().0);
             let mut line = String::new();
+            let mut length = 0;
             while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
                 line.clear();
             }
+            // Closing with a part of the request unread resets the connection, and Windows then drops the answer.
+            reader.read_exact(&mut vec![0; length]).unwrap();
             answer(reader.get_mut());
         }
     });
