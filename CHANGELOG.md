@@ -55,6 +55,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
   It stopped with "the `nu` on PATH leads back to `nus nu`".
+- `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.
+  When Mise can't say what a task declares, the call prints a line with the reason to stderr, runs the task as plain Mise does and returns text.
+  `nus mise-output` answers `{warning: ...}` then, instead of failing.
+- A task with only `depends` in another project of a monorepo returns the result of the dependency in that project, or of the global task if the project has none of that name.
+- A task that passes an argument on, as `depends = ["build {{ usage.target }}"]` does, returns the declared result of `build`.
+- `mise run --no-deps` returns the result of a dependency, which Mise still runs then.
+  With the setting `task.skip_depends`, a task with only `depends` returns text, because Mise doesn't run them.
+- `mise run -- a` is read as Mise does, as the default task with the argument `a`.
+- Tasks with `parallel` scripts or with options on their `tools` no longer fail in `nus plan`, `model` and `explain`.
 - `nus extract openapi` warns about malformed optional fields and leaves `$ref` in examples and other data alone.
   A client respects each operation's login, including optional and public access.
   Extract and generate the client again to get the mapping and credential requirements for each command.

@@ -52,11 +52,11 @@ def __nus_mise_pipeline [code: string]: string -> string {
     ^$nu.current-exe -n --stdin -c $code | complete | __nus_mise_printed
 }
 
-# What a decoder printed. When it fails, the error is what it said.
+# What a decoder or `nus` printed. When it fails, the error is what it said, without the name that `nus` puts first.
 def __nus_mise_printed []: record -> string {
     let ran = $in
     if $ran.exit_code != 0 {
-        error make --unspanned {msg: ($ran.stderr | ansi strip | str trim)}
+        error make --unspanned {msg: ($ran.stderr | ansi strip | str trim | str replace --regex "^nus: " "")}
     }
     $ran.stdout
 }
@@ -107,7 +107,18 @@ export def --wrapped "mise run" [...words] {
 }
 
 # How to call a task and read its result, or null when there is nothing to decode.
+# When nobody can say what the task declares, the call goes to Mise as it is, after a line about it.
 def __nus_mise_plan [words: list<any>] {
+    let plan = try { __nus_mise_lookup $words } catch {|err|
+        let why = $err.msg | ansi strip | str replace --all --regex '\s+' ' ' | str trim
+        {warning: $"nus: cannot read the declared result of the task, so this call returns text: ($why)"}
+    }
+    if $plan.warning? == null { return $plan }
+    print --stderr $plan.warning
+    null
+}
+
+def __nus_mise_lookup [words: list<any>] {
     # Let Nu apply external argument quoting and glob expansion just as it does for ^mise.
     if (plugin list --engine | any {|p| "nus mise-output" in $p.commands.name }) {
         let expanded = ($words | each {|w|
@@ -122,9 +133,9 @@ def __nus_mise_plan [words: list<any>] {
                 [($w | into string)]
             }
         } | flatten)
-        nus mise-output -- ...$expanded
+        nus mise-output --trust -- ...$expanded
     } else if (($__nus_reader | path type) == "file") or (which --all $__nus_reader | where type == external | is-not-empty) {
-        ^$__nus_reader mise-output -- ...$words | from json --strict
+        ^$__nus_reader mise-output --trust -- ...$words | complete | __nus_mise_printed | from json --strict
     } else {
         null
     }
