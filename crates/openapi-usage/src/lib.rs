@@ -777,6 +777,26 @@ impl Command {
                     });
                 }
             }
+            let default_style = match resolved["in"].as_str() {
+                Some("query" | "cookie") => "form",
+                _ => "simple",
+            };
+            if resolved.get("content").is_some()
+                || resolved["style"]
+                    .as_str()
+                    .is_some_and(|s| s != default_style)
+                || resolved["explode"]
+                    .as_bool()
+                    .is_some_and(|e| e != (default_style == "form"))
+            {
+                resolver.warnings.add(
+                    at,
+                    format!(
+                        "parameter `{}` uses unsupported serialization (style, explode or content)",
+                        resolved["name"].as_str().unwrap()
+                    ),
+                );
+            }
             let parameter: Parameter =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),

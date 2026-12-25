@@ -78,6 +78,33 @@ fn generates_with_auth(dir: &Path, extract: &[&str], name: &str, sidecar: &str) 
 }
 
 #[test]
+fn openapi_warns_about_unsupported_parameter_serialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("params.json");
+    let doc = json!({"openapi":"3.1.0", "info":{"title":"Demo"}, "paths":{"/items":{"get":{"parameters":[
+        {"in":"query","name":"ids","explode":false,"schema":{"type":"array","items":{"type":"integer"}}},
+        {"in":"query","name":"filter","style":"deepObject"},
+        {"in":"header","name":"details","content":{"application/json":{}}},
+        {"in":"query","name":"ordinary","style":"form","explode":true}
+    ]}}}});
+    std::fs::write(&source, doc.to_string()).unwrap();
+    let out = Command::new(nus())
+        .args(["extract", "openapi"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let warnings = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{warnings}");
+    for name in ["ids", "filter", "details"] {
+        assert!(
+            warnings.contains(&format!("parameter `{name}`")),
+            "{warnings}"
+        );
+    }
+    assert!(!warnings.contains("ordinary"));
+}
+
+#[test]
 fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("library.json");

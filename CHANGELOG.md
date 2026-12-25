@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus extract openapi` warns about parameters with non-default serialization or a `content` declaration.
 - Extractors rename flags that would collide with Nushell’s `--help` and keep the original parameter names on the wire.
 - GraphQL clients accept native values for unknown custom scalars in bodies and decode JSON-like argument flags such as `JSONObject` and `jsonb`.
 - OpenAPI, OpenRPC and MCP flags accept scalar unions such as integer or string and offer open enum values as suggestions.
