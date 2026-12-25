@@ -10,6 +10,34 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn check_reports_each_missing_import_once() {
+    let dir = temp_dir("missing-imports");
+    let script = dir.join("imports.nu");
+    fs::write(
+        &script,
+        "#!/usr/bin/env nus\nuse missing-a.nu\nuse missing-b.nu\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in [2, 3] {
+        assert_eq!(
+            stderr
+                .matches(&format!("line {line} [nu_parse_error]"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn nus_check_rejects_broken_nu_syntax_type_errors_and_usage_arg_typos() {
     let dir = temp_dir("syntax-and-usage");
     let nus = env!("CARGO_BIN_EXE_nus");
@@ -693,11 +721,6 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
 #[test]
 fn nus_check_resolves_mise_extends_and_task_types_when_unresolved() {
     use std::os::unix::fs::PermissionsExt;
-
-    if Command::new("mise").arg("--version").output().is_err() {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "missing mise");
-        return;
-    }
 
     let dir = temp_dir("mise-extends");
     let nus = env!("CARGO_BIN_EXE_nus");

@@ -33,6 +33,25 @@ if $env.usage_format == "yaml" {
 usage = 'arg "<message>"'
 run = 'print $env.usage_message'
 
+[tasks.measure]
+file = "measure.nu"
+
+[tasks.packet]
+usage = 'output ("record<at: datetime, body: binary>")"json" default=#true'
+run = '''print '{"at":"2024-01-01","body":[1,2]}' '''
+
+[tasks.bytes]
+usage = 'output ("record<body: binary>")"json" default=#true'
+run = '''print '{"body":[1,2]}' '''
+
+[tasks.dates]
+usage = 'output ("table<made: datetime, sold: oneof<datetime, nothing>>")"csv" default=#true'
+run = 'print "made,sold\n2024-01-01,2024-01-02\n2024-01-01,"'
+
+[tasks.sale]
+usage = 'output ("record<made: datetime, sold: oneof<datetime, nothing>>")"toml" default=#true'
+run = 'print ({made: "2024-01-01", sold: null} | to toml)'
+
 [tasks.report]
 usage = '''
 flag "--preview"
@@ -120,18 +139,22 @@ fn caller(dir: &Path, project: &str) -> Command {
 
 #[test]
 fn mise_owns_execution_and_only_declared_results_are_decoded() {
-    for tool in ["nu", "mise"] {
-        if Command::new(tool).arg("--version").output().is_err() {
-            assert!(
-                std::env::var("CI").as_deref() != Ok("true"),
-                "missing {tool}"
-            );
-            eprintln!("skipped: {tool} unavailable");
-            return;
-        }
-    }
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
+    let measure = dir.join("measure.nu");
+    fs::write(
+        &measure,
+        r#"#!/usr/bin/env nus
+#USAGE output ("record<at: datetime, size: filesize, elapsed: duration>")"json" default=#true
+{at: 2024-01-01, size: 3kb, elapsed: 5sec}
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&measure, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // The active alias has the same output declaration in inspection and execution.
     // Usage treats a presence-only switch as present even when spelled =false.
     let model = caller(&dir, PROJECT)
@@ -209,6 +232,17 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     }
 
     for (body, expected) in [
+        ("(mise run measure) == (./measure.nu)", "true"),
+        ("mise run packet | get body | to json -r", "[1,2]"),
+        ("mise run packet | get at | describe", "datetime"),
+        ("mise run bytes | get body | to json -r", "[1,2]"),
+        (
+            "mise run dates | get sold | to json -r",
+            r#"["2024-01-02",""]"#,
+        ),
+        ("mise run dates | get made.0 | describe", "datetime"),
+        ("mise run sale | get sold", "<Nothing>"),
+        ("mise run sale | get made | describe", "datetime"),
         ("mise run plain 'two words' | str trim", "two words"),
         ("mise run plain true | str trim", "true"),
         ("let n = 2; mise run plain $n | str trim", "2"),
@@ -352,15 +386,6 @@ run = '''print --stderr "no result"'''
 /// A typed call returns the result of the task it names, or an error that a script can read.
 #[test]
 fn a_typed_call_returns_its_own_result_or_says_why_not() {
-    for tool in ["nu", "mise"] {
-        if Command::new(tool).arg("--version").output().is_err() {
-            assert!(
-                std::env::var("CI").as_deref() != Ok("true"),
-                "missing {tool}"
-            );
-            return;
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(dir.join("input"), "1").unwrap();
@@ -552,15 +577,6 @@ fn no_nushell_code_searches_path_for_the_plugin() {
 #[cfg(unix)]
 #[test]
 fn mise_depends_facade_with_bare_nuon_output_decodes_once() {
-    if Command::new("mise").arg("--version").output().is_err()
-        || Command::new("nu").arg("--version").output().is_err()
-    {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "CI requires both mise and nu on PATH"
-        );
-        return;
-    }
     let root = env::temp_dir().join(format!(
         "nusage-mise-facade-{}-{}",
         std::process::id(),

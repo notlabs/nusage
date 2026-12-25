@@ -4597,99 +4597,15 @@ function extract_id(line) {{
 
 #[test]
 fn ws_pool_preserves_collected_frames_when_subsequent_transport_error_occurs() {
-    use base64::Engine as _;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-    fn sha1(data: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [
-            0x6745_2301,
-            0xEFCD_AB89,
-            0x98BA_DCFE,
-            0x1032_5476,
-            0xC3D2_E1F0,
-        ];
-        let mut msg = data.to_vec();
-        let bit_len = (data.len() as u64) * 8;
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.as_chunks::<64>().0 {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[4 * i],
-                    chunk[4 * i + 1],
-                    chunk[4 * i + 2],
-                    chunk[4 * i + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                    _ => (b ^ c ^ d, 0xCA62_C1D6),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
+    use tokio::io::AsyncWriteExt;
     let pool = ClientPool::new().unwrap();
     let addr: SocketAddr = pool.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut ws_key = String::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("sec-websocket-key")
-                {
-                    ws_key = v.trim().to_string();
-                }
-            }
-            let accept_src = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let accept =
-                base64::engine::general_purpose::STANDARD.encode(sha1(accept_src.as_bytes()));
-            let handshake = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-            );
-            let stream = reader.get_mut();
-            stream.write_all(handshake.as_bytes()).await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let stream = ws.get_mut();
             // 1. Valid server text frame: FIN=1, opcode=1 ("before-err")
             let payload = b"before-err";
             let mut frame = vec![0x81u8, payload.len() as u8];

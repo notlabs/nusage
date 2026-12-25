@@ -163,13 +163,6 @@ fn check_reports_a_module_without_an_alias() {
 /// The binary holds until the test has read its first line, so the line can only have come while it ran.
 #[test]
 fn stderr_shows_while_a_command_runs_and_becomes_its_error() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return;
-    }
     let dir = temp_dir("stderr");
     let fake = dir.join("repo");
     fs::write(
