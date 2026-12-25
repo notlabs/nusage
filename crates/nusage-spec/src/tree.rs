@@ -306,7 +306,12 @@ pub fn assemble_http(
             "an HTTP mapping goes with a spec file; scripts have nothing to map",
         ));
     }
-    assembled.http = Some(crate::http::read_http(http)?);
+    attach_http(
+        &mut assembled,
+        source,
+        overlays,
+        crate::http::read_http(http)?,
+    );
     Ok(assembled)
 }
 
@@ -324,10 +329,30 @@ pub fn assemble_protocol(
         ));
     }
     match crate::protocol::read_protocol(protocol_file)? {
-        crate::protocol::Protocol::Http(http) => assembled.http = Some(http),
+        crate::protocol::Protocol::Http(http) => {
+            attach_http(&mut assembled, source, overlays, http)
+        }
         other => assembled.protocol = Some(other),
     }
     Ok(assembled)
+}
+
+fn attach_http(
+    assembled: &mut Assembled,
+    source: &Path,
+    overlays: &[PathBuf],
+    http: crate::http::Http,
+) {
+    if overlays.is_empty() {
+        for (path, entries) in crate::http::sibling_requirements(source) {
+            assembled
+                .requirements
+                .entry(path)
+                .or_default()
+                .extend(entries);
+        }
+    }
+    assembled.http = Some(http);
 }
 
 /// [`assemble`] for a script or a tree, reading each script from the text `texts` holds for it when it holds one: as an editor has the scripts, saved or not.

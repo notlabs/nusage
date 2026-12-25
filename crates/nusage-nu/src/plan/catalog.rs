@@ -824,6 +824,12 @@ impl EffectCatalog {
             };
             match proto {
                 Protocol::Http(http) => {
+                    // OpenAPI writes requirements in the sibling overlay, relative to the spec's bin.
+                    // An optional login has a wire mapping but no requirement.
+                    for (mut path, entries) in nusage_spec::http::sibling_requirements(path) {
+                        path.0.insert(0, bin_name.clone());
+                        self.requirements.entry(path).or_default().extend(entries);
+                    }
                     for (cmd_path, req) in &http.commands {
                         insert_cmd(
                             &mut self.entries,

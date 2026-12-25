@@ -257,19 +257,28 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     }
     let token = $env | get --optional $"($prefix)_TOKEN"
     let user = $env | get --optional $"($prefix)_USER"
-    let credentials = $request.auth | reduce --fold {headers: {}, query: {}} {|auth, carried|
+    let password = $env | get --optional $"($prefix)_PASSWORD"
+    # A security requirement is one login. Never send just part of it.
+    let complete = $request.auth | all {|auth|
         match $auth.kind {
-            "bearer" if $token != null => {
+            "basic" => ($user != null and $password != null)
+            "header" | "query" | "bearer" => ($token != null)
+            _ => true
+        }
+    }
+    let login = if $complete { $request.auth } else { [] }
+    let credentials = $login | reduce --fold {headers: {}, query: {}} {|auth, carried|
+        match $auth.kind {
+            "bearer" => {
                 $carried | update headers { insert Authorization $"Bearer ($token)" }
             }
-            "header" if $token != null => {
+            "header" => {
                 $carried | update headers { insert $auth.name $token }
             }
-            "query" if $token != null => {
+            "query" => {
                 $carried | update query { insert $auth.name $token }
             }
-            "basic" if $user != null => {
-                let password = $env | get --optional $"($prefix)_PASSWORD" | default ""
+            "basic" => {
                 let encoded = $"($user):($password)" | encode base64
                 $carried | update headers { insert Authorization $"Basic ($encoded)" }
             }
@@ -386,12 +395,27 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     nus span end $span $"($request.method | str uppercase) ($request.path)" client (
         nus request-attributes $request $base $response.status
     ) $failed
+    # A service or a transport error can quote a credential from the request.
+    let body = $response.body | default ""
+    let message = if $failure != null { $failure.reason } else { $body }
+    let safe = if ($login | is-not-empty) and ($failure != null or $response.status >= 400) and ($message | describe) == "string" {
+        let hidden = $login | each {|auth|
+            if $auth.kind == "basic" {
+                [$user $password ($"($user):($password)" | encode base64)]
+            } else {
+                [$token]
+            }
+        } | flatten | uniq | where {|value| $value != "" }
+        $hidden | reduce --fold $message {|value, text| $text | str replace --all $value "***" }
+    } else {
+        $message
+    }
     if $failure != null {
-        error make --unspanned {msg: $"($request.method | str uppercase) ($shown) failed: ($failure.reason)"}
+        error make --unspanned {msg: $"($request.method | str uppercase) ($shown) failed: ($safe)"}
     }
     {
         status: $response.status
-        body: ($response.body | default "")
+        body: $safe
         url: $shown
         method: $request.method
     }

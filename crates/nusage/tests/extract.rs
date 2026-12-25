@@ -78,6 +78,56 @@ fn generates_with_auth(dir: &Path, extract: &[&str], name: &str, sidecar: &str) 
 }
 
 #[test]
+fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("library.json");
+    let mut doc = json!({
+        "openapi": "3.1.0", "info": {"title": "Library", "version": 1},
+        "servers": [{"url":"http://h:{port}", "variables":{"port":{"default":8080}}}],
+        "paths": {"/items": {"get": {"summary": {"value":"s3cret"}, "responses":null}}}
+    });
+    std::fs::write(&source, doc.to_string()).unwrap();
+    let extract = || {
+        Command::new(nus())
+            .args(["extract", "openapi"])
+            .arg(&source)
+            .env("LIBRARY_TOKEN", "s3cret")
+            .output()
+            .unwrap()
+    };
+    let out = extract();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    for field in ["warning", "version", "default", "summary", "responses"] {
+        assert!(stderr.contains(field), "{stderr}");
+    }
+    assert!(!stderr.contains("s3cret"));
+    generates_with_auth(
+        dir.path(),
+        &["openapi", source.to_str().unwrap()],
+        "library",
+        "http",
+    );
+
+    doc["components"] = json!({"securitySchemes": {
+        "bearer": {"type":"http","scheme":"bearer"},
+        "key": {"type":"apiKey","in":"query","name":"key"}
+    }});
+    doc["security"] = json!([{"key":[], "unsupported":[]}, {"bearer":[]}, {"key":[]}, {}]);
+    std::fs::write(&source, doc.to_string()).unwrap();
+    let out = extract();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.contains("unsupported") && stderr.contains("alternatives"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("s3cret"));
+    let out = openapi_usage::transform(&doc, &Default::default()).unwrap();
+    assert!(out.http.contains(r#"auth "bearer""#) && !out.http.contains(r#"auth "query""#));
+    assert!(!out.overlay.unwrap().contains("nusage-require"));
+}
+
+#[test]
 fn nus_extract_openapi_writes_bundle_and_generates_module() {
     let dir = temp_dir("openapi");
     let out_dir = dir.join("out");

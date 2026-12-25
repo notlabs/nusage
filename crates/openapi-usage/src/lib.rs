@@ -35,6 +35,9 @@ pub struct CliArgs {
     /// Extra HTTP headers (`Key: Value`, repeatable) sent when fetching `--url`
     #[usage(long)]
     pub header: Vec<String>,
+    /// Login when the document omits security: bearer, basic, header:NAME or query:NAME (repeatable)
+    #[usage(long)]
+    pub auth: Vec<String>,
     /// The directory to write the spec, the mapping, overlays, and schemas into
     #[usage(long, short = 'o', value_hint = usage_rs::ValueHint::DirPath)]
     pub out: Option<PathBuf>,
@@ -83,14 +86,14 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         let client = reqwest::blocking::Client::new();
         let mut req = client.get(url);
         for raw in &args.header {
-            let (k, v) = parse_header(raw)?;
+            let (k, v) = parse_header(raw).map_err(|_| "invalid --header (expected Key: Value)")?;
             req = req.header(k, v);
         }
-        let resp = req.send().map_err(|err| format!("fetch {url}: {err}"))?;
+        let resp = req
+            .send()
+            .map_err(|err| format!("fetch OpenAPI document: {}", err.without_url()))?;
         if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().unwrap_or_default();
-            return Err(format!("fetch {url}: HTTP {status}\n{body}"));
+            return Err(format!("fetch OpenAPI document: HTTP {}", resp.status()));
         }
         let content_type = resp
             .headers()
@@ -100,7 +103,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
             .to_ascii_lowercase();
         let text = resp
             .text()
-            .map_err(|err| format!("read {url} body: {err}"))?;
+            .map_err(|err| format!("read OpenAPI document: {}", err.without_url()))?;
         let is_yaml = content_type.contains("yaml")
             || url.ends_with(".yaml")
             || url.ends_with(".yml")
@@ -108,9 +111,9 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         let val = if is_yaml {
             serde_saphyr::from_str(&text)
                 .or_else(|_| serde_json::from_str(&text))
-                .map_err(|err| format!("{url}: {err}"))?
+                .map_err(|err| format!("OpenAPI document: {err}"))?
         } else {
-            serde_json::from_str(&text).map_err(|err| format!("{url}: {err}"))?
+            serde_json::from_str(&text).map_err(|err| format!("OpenAPI document: {err}"))?
         };
         (val, None)
     } else if let Some(path) = &args.document {
@@ -133,6 +136,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     let options = Options {
         name: args.name.clone(),
         bin: args.bin.clone(),
+        auths: args.auth.clone(),
         typed_errors: args.typed_errors,
         paths: args.path.clone(),
         tags: args.tag.clone(),
@@ -143,6 +147,8 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
 /// Options controlling the generated spec, HTTP mapping, and overlays.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Schemes to send together when the document omits `security`, as for `--auth`.
+    pub auths: Vec<String>,
     /// The spec's `name`: the document's title as a word when absent.
     pub name: Option<String>,
     /// The spec's `bin`: the name when absent.
@@ -238,8 +244,17 @@ pub fn transform_with_base(
     base_dir: Option<&Path>,
     options: &Options,
 ) -> Result<Transformed, Error> {
+    let mut source = document.clone();
+    normalize(
+        &mut source,
+        "document",
+        &["security", "servers", "components"],
+    );
+    if let Some(info) = source.get_mut("info") {
+        normalize(info, "info", &["description", "version"]);
+    }
     let doc: Document =
-        serde_json::from_value(document.clone()).map_err(|err| Error::Document(err.to_string()))?;
+        serde_json::from_value(source).map_err(|err| Error::Document(err.to_string()))?;
     let version = doc.openapi.as_str();
     if !version.starts_with("3.0") && !version.starts_with("3.1") {
         return Err(Error::Version(doc.openapi.clone()));
@@ -272,21 +287,12 @@ pub fn transform_with_base(
     if let Some(server) = doc.servers.first() {
         http.push(Node::new("base").arg(expand_server_url(server)));
     }
-    let auth_specs = extract_auths(&doc);
-    for auth in &auth_specs {
-        let mut node = Node::new("auth").arg(&auth.kind);
-        if let Some(key_name) = &auth.name {
-            node = node.prop("name", key_name);
-        }
-        http.push(node);
-    }
-
-    let mut overlay_nodes = auth_requirements(
-        &bin,
-        "API",
-        auth_specs.iter().map(|auth| auth.kind.as_str()),
-    );
     let mut resolver = Resolver::new(document.clone(), base_dir.map(Path::to_path_buf));
+    let default_login = match &doc.security {
+        Some(security) => Login::read(&doc, security, &mut resolver, "document")?,
+        None => Login::from_args(&options.auths)?,
+    };
+    let mut calls = Vec::new();
 
     let mut schemas = BTreeMap::new();
     let mut error_nodes: Vec<Node> = Vec::new();
@@ -294,7 +300,11 @@ pub fn transform_with_base(
     let mut choice = Choice::new(options);
 
     for (path, raw_item) in &doc.paths {
-        let (resolved_item, item_file) = resolver.deref_chain(None, raw_item, path)?;
+        if path.starts_with("x-") {
+            continue;
+        }
+        let (mut resolved_item, item_file) = resolver.deref_chain(None, raw_item, path)?;
+        normalize(&mut resolved_item, path, &["parameters"]);
         let item: PathItem =
             serde_json::from_value(resolved_item).map_err(|err| Error::Operation {
                 at: path.clone(),
@@ -305,8 +315,21 @@ pub fn transform_with_base(
                 continue;
             };
             let at = format!("{} {path}", method.to_uppercase());
-            let (resolved_op, op_file) =
-                resolver.deref_chain(item_file.as_deref(), operation_val, &at)?;
+            let mut resolved_op = operation_val.clone();
+            normalize(
+                &mut resolved_op,
+                &at,
+                &[
+                    "operationId",
+                    "summary",
+                    "description",
+                    "deprecated",
+                    "tags",
+                    "parameters",
+                    "responses",
+                    "security",
+                ],
+            );
             let operation: Operation =
                 serde_json::from_value(resolved_op).map_err(|err| Error::Operation {
                     at: at.clone(),
@@ -324,7 +347,6 @@ pub fn transform_with_base(
             let command = Command::read(
                 &mut resolver,
                 item_file.as_deref(),
-                op_file.as_deref(),
                 &at,
                 &cmd_name,
                 method,
@@ -334,8 +356,12 @@ pub fn transform_with_base(
                 options.typed_errors,
             )?;
             spec.push(command.spec_node());
-            http.push(command.http_node());
-            overlay_nodes.push(command.effect_overlay_node());
+            let login = operation
+                .security
+                .as_ref()
+                .map(|security| Login::read(&doc, security, &mut resolver, &at))
+                .transpose()?;
+            calls.push((command.http_node(), command.effect_overlay_node(), login));
             if let Some(err_cmd) = command.errors_overlay_node() {
                 error_nodes.push(err_cmd);
             }
@@ -349,6 +375,25 @@ pub fn transform_with_base(
     }
 
     choice.check()?;
+
+    // A requirement at the root is inherited even by a public command.
+    // Keep the compact service-wide mapping only when no operation overrides it.
+    let scoped = calls.iter().any(|(_, _, login)| login.is_some());
+    let mut overlay_nodes = Vec::new();
+    if !scoped {
+        default_login.emit(&bin, &mut http, &mut overlay_nodes);
+    }
+    for (mut request, mut effect, login) in calls {
+        if scoped {
+            login.as_ref().unwrap_or(&default_login).emit(
+                &bin,
+                &mut request.children,
+                &mut effect.children,
+            );
+        }
+        http.push(request);
+        overlay_nodes.push(effect);
+    }
 
     Ok(Transformed {
         name,
@@ -431,6 +476,67 @@ const METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 
+/// Repair optional fields on one OpenAPI object, never inside a schema or example.
+/// A diagnostic names the field, since the value may be sensitive.
+fn normalize(value: &mut Value, at: &str, optional: &[&str]) {
+    let Some(fields) = value.as_object_mut() else {
+        return;
+    };
+    fields.retain(|name, value| {
+        if !optional.contains(&name.as_str()) {
+            return true;
+        }
+        let valid = match name.as_str() {
+            "summary" | "description" | "version" | "operationId" => value.is_string(),
+            "required" | "deprecated" => {
+                if let Some(flag) = value.as_str().and_then(|s| s.parse::<bool>().ok()) {
+                    eprintln!("warning: {at}: converting `{name}` to a boolean");
+                    *value = Value::Bool(flag);
+                }
+                value.is_boolean()
+            }
+            "tags" | "parameters" | "security" | "servers" => {
+                let Some(items) = value.as_array_mut() else {
+                    eprintln!("warning: {at}: ignoring invalid `{name}`, expected an array");
+                    return false;
+                };
+                items.retain(|item| {
+                    let keep = if name == "tags" {
+                        item.is_string()
+                    } else {
+                        item.is_object()
+                    };
+                    if !keep {
+                        eprintln!("warning: {at}: ignoring invalid entry in `{name}`");
+                    }
+                    keep
+                });
+                true
+            }
+            "responses" | "content" => {
+                if let Some(map) = value.as_object_mut() {
+                    map.retain(|key, entry| {
+                        if entry.is_object() || key.starts_with("x-") {
+                            return true;
+                        }
+                        eprintln!("warning: {at}: ignoring invalid entry in `{name}`");
+                        false
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            "components" => value.is_object(),
+            _ => true,
+        };
+        if !valid {
+            eprintln!("warning: {at}: ignoring invalid `{name}`");
+        }
+        valid
+    });
+}
+
 #[derive(Deserialize)]
 struct Document {
     openapi: String,
@@ -442,7 +548,7 @@ struct Document {
     #[serde(default)]
     components: Components,
     #[serde(default)]
-    security: Vec<Map<String, Value>>,
+    security: Option<Vec<Map<String, Value>>>,
 }
 
 #[derive(Deserialize)]
@@ -463,7 +569,21 @@ struct Server {
 
 #[derive(Deserialize)]
 struct ServerVariable {
+    #[serde(deserialize_with = "server_default")]
     default: String,
+}
+
+fn server_default<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    match Value::deserialize(de)? {
+        Value::String(s) => Ok(s),
+        scalar @ (Value::Bool(_) | Value::Number(_)) => {
+            eprintln!("warning: converting server variable default to text");
+            Ok(scalar.to_string())
+        }
+        _ => Err(serde::de::Error::custom(
+            "expected a scalar server variable default",
+        )),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -482,6 +602,8 @@ struct PathItem {
 
 #[derive(Deserialize)]
 struct Operation {
+    #[serde(default)]
+    security: Option<Vec<Map<String, Value>>>,
     #[serde(default, rename = "operationId")]
     operation_id: Option<String>,
     #[serde(default)]
@@ -519,11 +641,6 @@ struct Content {
     content: Map<String, Value>,
     #[serde(default)]
     required: bool,
-}
-
-struct AuthSpec {
-    kind: String,
-    name: Option<String>,
 }
 
 enum ErrorMatcherKind {
@@ -585,7 +702,6 @@ impl Command {
     fn read(
         resolver: &mut Resolver,
         item_file: Option<&Path>,
-        op_file: Option<&Path>,
         at: &str,
         name: &str,
         method: &str,
@@ -596,13 +712,17 @@ impl Command {
     ) -> Result<Command, Error> {
         // Path item parameters apply to every operation; operation params override by name+in.
         let mut parameters: Vec<(Parameter, Option<PathBuf>)> = Vec::new();
-        for (raw, src_file) in item
-            .parameters
-            .iter()
-            .map(|v| (v, item_file))
-            .chain(operation.parameters.iter().map(|v| (v, op_file)))
-        {
-            let (resolved, param_file) = resolver.deref_chain(src_file, raw, at)?;
+        for raw in item.parameters.iter().chain(&operation.parameters) {
+            let (mut resolved, param_file) = resolver.deref_chain(item_file, raw, at)?;
+            normalize(&mut resolved, at, &["required", "description"]);
+            for key in ["name", "in"] {
+                if resolved[key].as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(Error::Operation {
+                        at: at.to_string(),
+                        what: format!("a parameter needs a non-empty string for `{key}`"),
+                    });
+                }
+            }
             let parameter: Parameter =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),
@@ -655,7 +775,8 @@ impl Command {
         let mut schemas = Vec::new();
         let body = match &operation.request_body {
             Some(raw) => {
-                let (resolved, body_file) = resolver.deref_chain(op_file, raw, at)?;
+                let (mut resolved, body_file) = resolver.deref_chain(item_file, raw, at)?;
+                normalize(&mut resolved, at, &["required", "description", "content"]);
                 let content: Content =
                     serde_json::from_value(resolved).map_err(|err| Error::Operation {
                         at: at.to_string(),
@@ -691,7 +812,8 @@ impl Command {
         let mut output = None;
         let has_explicit_2xx = operation.responses.keys().any(|code| code.starts_with('2'));
         if let Some(response) = success(&operation.responses) {
-            let (resolved, resp_file) = resolver.deref_chain(op_file, response, at)?;
+            let (mut resolved, resp_file) = resolver.deref_chain(item_file, response, at)?;
+            normalize(&mut resolved, at, &["required", "description", "content"]);
             let content: Content =
                 serde_json::from_value(resolved).map_err(|err| Error::Operation {
                     at: at.to_string(),
@@ -741,7 +863,8 @@ impl Command {
                                 base_tag: String,
                                 suffix: String|
              -> Result<(), Error> {
-                let (resolved, err_file) = resolver.deref_chain(op_file, raw_response, at)?;
+                let (mut resolved, err_file) = resolver.deref_chain(item_file, raw_response, at)?;
+                normalize(&mut resolved, at, &["required", "description", "content"]);
                 let help = resolved
                     .get("description")
                     .and_then(Value::as_str)
@@ -1208,55 +1331,40 @@ impl Resolver {
         node: &mut Value,
         at: &str,
     ) -> Result<(), Error> {
-        match node {
-            Value::Object(object) => {
-                if let Some(reference) = object
-                    .get("$ref")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                {
-                    let rewritten =
-                        self.register_ref(state, current_file, local_root, &reference, at)?;
-                    object.insert("$ref".into(), Value::String(rewritten));
-                }
-                if let Some(Value::Object(disc)) = object.get_mut("discriminator")
-                    && let Some(Value::Object(mapping)) = disc.get_mut("mapping")
-                {
-                    let entries: Vec<(String, String)> = mapping
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                        .collect();
-                    for (k, raw_ref) in entries {
-                        let ref_str = if raw_ref.starts_with('#')
-                            || raw_ref.contains('/')
-                            || raw_ref.contains('.')
-                        {
-                            raw_ref
-                        } else {
-                            format!("#/components/schemas/{raw_ref}")
-                        };
-                        let rewritten =
-                            self.register_ref(state, current_file, local_root, &ref_str, at)?;
-                        mapping.insert(k, Value::String(rewritten));
-                    }
-                }
-                let keys: Vec<String> = object
-                    .keys()
-                    .filter(|k| k.as_str() != "$ref" && k.as_str() != "discriminator")
-                    .cloned()
+        if let Value::Object(object) = node {
+            if let Some(reference) = object
+                .get("$ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            {
+                let rewritten =
+                    self.register_ref(state, current_file, local_root, &reference, at)?;
+                object.insert("$ref".into(), Value::String(rewritten));
+            }
+            if let Some(Value::Object(disc)) = object.get_mut("discriminator")
+                && let Some(Value::Object(mapping)) = disc.get_mut("mapping")
+            {
+                let entries: Vec<(String, String)> = mapping
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
                     .collect();
-                for key in keys {
-                    if let Some(member) = object.get_mut(&key) {
-                        self.rewrite_value(state, current_file, local_root, member, at)?;
-                    }
+                for (k, raw_ref) in entries {
+                    let ref_str = if raw_ref.starts_with('#')
+                        || raw_ref.contains('/')
+                        || raw_ref.contains('.')
+                    {
+                        raw_ref
+                    } else {
+                        format!("#/components/schemas/{raw_ref}")
+                    };
+                    let rewritten =
+                        self.register_ref(state, current_file, local_root, &ref_str, at)?;
+                    mapping.insert(k, Value::String(rewritten));
                 }
             }
-            Value::Array(members) => {
-                for member in members {
-                    self.rewrite_value(state, current_file, local_root, member, at)?;
-                }
+            for member in nusage_spec::http::subschemas(object) {
+                self.rewrite_value(state, current_file, local_root, member, at)?;
             }
-            _ => {}
         }
         Ok(())
     }
@@ -1558,29 +1666,95 @@ fn pick_request_media(content: &Map<String, Value>) -> Option<(&String, &Value)>
     pick_json_media(content).or_else(|| content.iter().next())
 }
 
-fn extract_auths(doc: &Document) -> Vec<AuthSpec> {
-    let Some(requirement) = doc.security.first() else {
-        return Vec::new();
-    };
-    requirement
-        .keys()
-        .filter_map(|name| {
-            let scheme = doc.components.security_schemes.get(name)?;
-            let ty = scheme.get("type").and_then(Value::as_str)?;
-            let text = |key: &str| scheme.get(key).and_then(Value::as_str).map(str::to_string);
-            let kind = match (ty, text("scheme").as_deref(), text("in").as_deref()) {
-                ("http", Some("bearer"), _) => "bearer".to_string(),
-                ("http", Some("basic"), _) => "basic".to_string(),
-                ("apiKey", _, Some(location)) => location.to_string(),
-                _ => ty.to_string(),
-            };
-            let key_name = (ty == "apiKey").then(|| text("name").unwrap_or_default());
-            Some(AuthSpec {
-                kind,
-                name: key_name,
-            })
+/// One complete Security Requirement Object, using the same scheme names as `--auth`.
+#[derive(Default)]
+struct Login {
+    schemes: Vec<String>,
+    optional: bool,
+}
+
+impl Login {
+    fn from_args(schemes: &[String]) -> Result<Self, Error> {
+        for scheme in schemes {
+            if !matches!(scheme.as_str(), "bearer" | "basic")
+                && !matches!(scheme.split_once(':'), Some(("header" | "query", name)) if !name.trim().is_empty())
+            {
+                return Err(Error::Document(
+                    "expected --auth bearer, basic, header:NAME or query:NAME".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            schemes: schemes.to_vec(),
+            optional: false,
         })
-        .collect()
+    }
+
+    fn read(
+        doc: &Document,
+        security: &[Map<String, Value>],
+        resolver: &mut Resolver,
+        at: &str,
+    ) -> Result<Self, Error> {
+        let optional = security.iter().any(Map::is_empty);
+        let mut alternatives = security.iter().filter(|entry| !entry.is_empty());
+        while let Some(entry) = alternatives.next() {
+            let mut schemes = Vec::new();
+            for name in entry.keys() {
+                let Some(raw) = doc.components.security_schemes.get(name) else {
+                    break;
+                };
+                let (scheme, _) = resolver.deref_chain(None, raw, at)?;
+                let Some(auth) = scheme_auth(&scheme) else {
+                    break;
+                };
+                schemes.push(auth);
+            }
+            if schemes.len() != entry.len() {
+                eprintln!(
+                    "warning: {at}: skipping a security alternative with an unknown or unsupported scheme"
+                );
+                continue;
+            }
+            if alternatives.next().is_some() {
+                eprintln!(
+                    "warning: {at}: multiple security alternatives, using only the first supported login"
+                );
+            }
+            return Ok(Self { schemes, optional });
+        }
+        Ok(Self::default())
+    }
+
+    fn emit(&self, bin: &str, http: &mut Vec<Node>, overlay: &mut Vec<Node>) {
+        for scheme in &self.schemes {
+            let auth = Node::new("auth");
+            http.push(match scheme.split_once(':') {
+                Some((kind, name)) => auth.arg(kind).prop("name", name),
+                None => auth.arg(scheme),
+            });
+        }
+        if !self.optional {
+            overlay.extend(auth_requirements(bin, "API", &self.schemes));
+        }
+    }
+}
+
+fn scheme_auth(scheme: &Value) -> Option<String> {
+    match scheme["type"].as_str()? {
+        "http" => match scheme["scheme"].as_str()?.to_ascii_lowercase().as_str() {
+            "bearer" => Some("bearer".into()),
+            "basic" => Some("basic".into()),
+            _ => None,
+        },
+        "apiKey" => {
+            let location = scheme["in"].as_str()?;
+            let name = scheme["name"].as_str()?;
+            (matches!(location, "header" | "query") && !name.trim().is_empty())
+                .then(|| format!("{location}:{name}"))
+        }
+        _ => None,
+    }
 }
 
 fn unique_command_name(base: String, method: &str, used: &mut BTreeSet<String>) -> String {

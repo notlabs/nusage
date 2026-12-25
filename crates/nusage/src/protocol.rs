@@ -772,7 +772,7 @@ fn opt_str(val: &Option<String>) -> Expr {
     }
 }
 
-fn auths_expr(auths: &[Auth]) -> Expr {
+pub(crate) fn auths_expr(auths: &[Auth]) -> Expr {
     Expr::List(
         auths
             .iter()

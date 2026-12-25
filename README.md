@@ -504,6 +504,8 @@ Every day `.github/workflows/packages.yml` packs each for the newest release of 
 - `nus extract openapi <file|--url ...> -o <dir>` writes `.usage.kdl`, `.http.kdl`, overlays and schemas (pass `--typed-errors` for non-2xx error contracts).
   For a client of some operations only, pass `--path /pets` for those at or below a path, or `--tag pets` for those with a tag.
   Repeat either for more. Together they take what matches both.
+  If the document omits `security`, give the client a login with `--auth bearer`, `--auth basic`, `--auth header:X-Key` or `--auth query:api_key`.
+  Repeat `--auth` for schemes the client must send together.
 - `nus extract graphql <file|--url ...> -o <dir>` writes `.usage.kdl`, `.graphql.kdl`, overlay and schemas from SDL, introspection JSON or a live endpoint.
 - `nus extract openrpc <file|--url ...> -o <dir>` writes `.usage.kdl`, `.rpc.kdl`, overlays and schemas from OpenRPC 1.x or Chrome DevTools Protocol descriptors.
 - `nus extract mcp <snapshot|--from-json ...|--command ...|--url ...|--webmcp ...> -o <dir>` writes `.usage.kdl`, `.mcp.kdl`, overlay and schemas.
@@ -525,6 +527,16 @@ Each name starts with the service in upper case, as `PETSTORE_URL` does for `pet
 | `<SERVICE>_TIMEOUT` | How long a request may take, `30sec` by default |
 
 A `-` in the name of the service becomes `_`, so `pet-store` has `PET_STORE_URL`.
+
+An OpenAPI operation inherits the document's `security` unless it declares its own.
+With `security: []` it sends no login, even when the variables are set.
+With `security: [{}, {bearerAuth: []}]` it sends a bearer token when available, whichever entry comes first.
+The extractor takes all the schemes in the first supported nonempty entry and warns when it skips alternatives.
+Bearer and API key schemes share one token per service.
+
+With the HTTP mapping, `nus generate` and `nus explain` read requirements from the sibling overlay unless you supply overlays of your own.
+For example, `nus explain --http pets.http.kdl pets.usage.kdl -- list` shows the login and any required variables.
+For a script that calls the client, `nus plan --spec pets.usage.kdl script.nu` reads the mapping and requirements beside the spec.
 
 The time limit runs from connecting to the last byte of the answer.
 It is a Nushell duration such as `2min`, or a number of seconds.

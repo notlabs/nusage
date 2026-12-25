@@ -19,6 +19,7 @@
 //! A `path`, `query` or `header` node names the parameter as the wire has it, and the positional (`arg=`) or flag (`flag=`) of the spec that carries it, by usage's name.
 //! A `body` names the media type, the schema file beside the mapping when the body has one, and whether the call must send one.
 //! An `auth` is `bearer`, `basic`, or `header` or `query` with the `name=` the key goes under.
+//! A command's own `auth` nodes replace those of the service for that request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -27,7 +28,24 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use usage::kdl::{KdlDocument, KdlNode};
 
-use crate::{CommandPath, Diagnostic};
+use crate::{CommandPath, CommandRequirements, Diagnostic};
+
+/// OpenAPI writes the required variables beside the mapping.
+/// Read only requirements here, so discovering a bundle cannot load commands or run a mount.
+pub fn sibling_requirements(source: &Path) -> CommandRequirements {
+    let Some(stem) = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".usage.kdl"))
+    else {
+        return CommandRequirements::new();
+    };
+    let overlay = source.with_file_name(format!("{stem}.overlay.kdl"));
+    fs::read_to_string(&overlay)
+        .ok()
+        .and_then(|text| crate::require::parse_catalog_kdl(&text, &overlay).ok())
+        .unwrap_or_default()
+}
 
 /// The mapping: the service, and a request per command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +65,8 @@ pub struct Request {
     pub method: String,
     /// The path after the base, with each path parameter as `{name}`.
     pub path: String,
+    /// The login for this command, or the service's when empty.
+    pub auths: Vec<Auth>,
     /// Where each parameter goes, in the mapping's order.
     pub params: Vec<Wire>,
     pub body: Option<Body>,
@@ -152,12 +172,14 @@ fn read_cmd(
     let path = parent.child(&name);
     let method = prop(node, "method").map(|m| m.to_lowercase());
     let template = prop(node, "path");
+    let mut auths = Vec::new();
     let mut params = Vec::new();
     let mut body = None;
     let mut has_children_cmds = false;
     for child in node.children().map(KdlDocument::nodes).unwrap_or_default() {
         let kind = child.name().value();
         match kind {
+            "auth" => auths.push(parse_auth(child, file, line_of)?),
             "path" | "query" | "header" | "cookie" => {
                 let wire = first_arg(child)
                     .ok_or_else(|| at(child, format!("`{path}`: `{kind}` names no parameter")))?;
@@ -225,6 +247,7 @@ fn read_cmd(
     }
     if method.is_none()
         && template.is_none()
+        && auths.is_empty()
         && params.is_empty()
         && body.is_none()
         && has_children_cmds
@@ -236,6 +259,7 @@ fn read_cmd(
     let request = Request {
         method,
         path: template,
+        auths,
         params,
         body,
     };
@@ -359,24 +383,44 @@ fn every_schema(schema: &mut Value, each: &mut dyn FnMut(&mut Map<String, Value>
         return;
     };
     each(object);
+    for member in subschemas(object) {
+        every_schema(member, each);
+    }
+}
+
+/// The immediate subschemas of a JSON Schema object, in document order.
+/// A name under `properties` or `$defs` is never itself a keyword.
+pub fn subschemas(object: &mut Map<String, Value>) -> Vec<&mut Value> {
+    let mut schemas = Vec::new();
     for (keyword, member) in object {
         match (keyword.as_str(), member) {
-            // Values, which may look like a schema.
-            ("const" | "default" | "enum" | "example" | "examples", _) => {}
             (
-                "$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties",
+                "$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties"
+                | "dependencies",
                 Value::Object(named),
-            ) => named
-                .values_mut()
-                .for_each(|schema| every_schema(schema, each)),
-            (_, Value::Array(several)) => {
-                several
-                    .iter_mut()
-                    .for_each(|schema| every_schema(schema, each));
+            ) => schemas.extend(named.values_mut()),
+            ("allOf" | "anyOf" | "oneOf" | "prefixItems" | "items", Value::Array(several)) => {
+                schemas.extend(several)
             }
-            (_, member) => every_schema(member, each),
+            (
+                "items"
+                | "additionalItems"
+                | "contains"
+                | "additionalProperties"
+                | "propertyNames"
+                | "unevaluatedItems"
+                | "unevaluatedProperties"
+                | "not"
+                | "if"
+                | "then"
+                | "else"
+                | "contentSchema",
+                schema,
+            ) => schemas.push(schema),
+            _ => {}
         }
     }
+    schemas
 }
 
 #[cfg(test)]

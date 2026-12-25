@@ -3,6 +3,87 @@
 use std::path::Path;
 
 use openapi_usage::{Options, Transformed, transform};
+use serde_json::json;
+
+#[test]
+fn openapi_194_only_schema_positions_contain_references() {
+    let data = json!({"$ref": "not-a-reference"});
+    let schema = json!({
+        "type": "object", "example": data, "examples": [data], "default": data,
+        "const": data, "enum": [data], "x-extension": {"items": data},
+        "properties": {
+            "default": {"$ref": "#/components/schemas/Name"},
+            "example": {"items": {"$ref": "#/components/schemas/Name"}},
+            "x-key": {"$ref": "#/components/schemas/Name"}
+        }
+    });
+    let doc = json!({
+        "openapi": "3.1.0", "info": {"title": "Example"},
+        "components": {"schemas": {"Name": {"type": "string"}}},
+        "paths": {"/a": {"get": {"operationId": "show", "responses": {
+            "200": {"content": {"application/json": {"schema": schema}}}
+        }}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    let bundled = &out.schemas["schemas/show.schema.json"];
+    for key in [
+        "example",
+        "examples",
+        "default",
+        "const",
+        "enum",
+        "x-extension",
+    ] {
+        assert_eq!(bundled[key], schema[key]);
+    }
+    for pointer in ["/default/$ref", "/example/items/$ref", "/x-key/$ref"] {
+        assert_eq!(
+            bundled["properties"].pointer(pointer).unwrap(),
+            "#/$defs/Name"
+        );
+    }
+    assert_eq!(bundled["$defs"]["Name"]["type"], "string");
+}
+
+#[test]
+fn openapi_194_tolerates_metadata_but_names_the_bad_parameter() {
+    let mut doc = json!({
+        "openapi": "3.0.3", "info": {"title":"Example", "version": 1, "description": 2},
+        "servers": [{"url":"http://h:{port}", "variables":{"port":{"default":8080}}}],
+        "security": null,
+        "paths": {"/a/{id}": {"parameters":null, "post":{
+            "summary": 3, "description": 4, "security":null,
+            "parameters":[{"in":"path","name":"id"}, {"in":"query","name":"q","required":"true"}],
+            "requestBody":{"content":null}, "responses": null
+        }}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(out.http.contains(r#"base "http://h:8080""#));
+    assert!(
+        out.spec.contains(r#"flag "--q" required=#true"#),
+        "{}",
+        out.spec
+    );
+    doc["paths"]["/a/{id}"]["post"]["parameters"][0]["name"] = json!(42);
+    let err = transform(&doc, &Options::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("POST /a/{id}") && err.contains("name"),
+        "{err}"
+    );
+}
+
+#[test]
+fn openapi_194_anonymous_access_is_independent_of_order() {
+    for security in [json!([{}, {"bearer": []}]), json!([{"bearer": []}, {}])] {
+        let mut doc = petstore();
+        doc["security"] = security;
+        let out = transform(&doc, &Options::default()).unwrap();
+        assert!(out.http.contains(r#"auth "bearer""#));
+        assert!(!out.overlay.unwrap().contains("nusage-require"));
+    }
+}
 
 fn petstore() -> serde_json::Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/petstore.json");
