@@ -39,6 +39,13 @@ impl Failure {
             error,
         }
     }
+
+    pub fn unanswered(error: Error) -> Self {
+        Self {
+            fate: Fate::Unanswered,
+            error,
+        }
+    }
 }
 
 impl From<Failure> for Error {
