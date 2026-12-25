@@ -579,7 +579,7 @@ impl ClientPool {
         }
     }
 
-    /// Send a JSON-RPC 2.0 request and stream server-pushed notifications plus the final result incrementally over a bounded channel.
+    /// Stream JSON-RPC notifications followed by the result, buffering unread events for each request.
     pub async fn rpc_call_streaming_channel(
         &self,
         target: &RpcTarget,

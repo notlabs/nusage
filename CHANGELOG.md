@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus rpc stream --jsonl` keeps notifications in order even when the server sends them faster than the reader can consume them.
 - `nus rpc wait-event` reports a closed connection as soon as the server exits, after checking queued events.
 - A bridge counts idle time from the end of the last active request, so long tool calls and WebSocket receives can finish.
 - `nus rpc` answers unsupported server requests with JSON-RPC error `-32601` and still reports them as events.

@@ -2,7 +2,8 @@
 //!
 //! Powers OpenRPC, ACP (`agy acp`, `copilot --acp`), flat-session CDP (`sessionId` top-level multiplexing), and the WebMCP bridge.
 //!
-//! Persistent stdio and WebSocket transports run a background reader task that routes responses by `id` (enabling concurrent multiplexed requests) while capturing every server-pushed notification in a sequence-numbered ring buffer + broadcast channel (`events`, `wait_event`, `call_streaming`, and live subscriptions).
+//! The reader routes responses by ID and queues notifications for each pending stream.
+//! A separate ring buffer and broadcast channel support event history and live subscriptions.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -145,7 +146,12 @@ pub enum RpcStreamItem {
     Result { result: Value },
 }
 
-type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>;
+struct PendingCall {
+    reply: oneshot::Sender<Result<Value, Error>>,
+    stream: Option<(Option<String>, mpsc::UnboundedSender<RpcEvent>)>,
+}
+
+type Pending = std::sync::Mutex<HashMap<u64, PendingCall>>;
 type PendingMap = Arc<Pending>;
 
 // No lock is held across an await, so cancellation can remove the sender synchronously.
@@ -534,6 +540,18 @@ impl RpcConnection {
         session_id: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Value, Error> {
+        self.send_request(method, params, session_id, timeout, None)
+            .await
+    }
+
+    async fn send_request(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        timeout: Option<Duration>,
+        events: Option<mpsc::UnboundedSender<RpcEvent>>,
+    ) -> Result<Value, Error> {
         if !self.is_alive() {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -542,7 +560,11 @@ impl RpcConnection {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        let stream = events.map(|tx| (session_id.map(str::to_owned), tx));
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, PendingCall { reply: tx, stream });
         let _pending = PendingRequest(&self.pending, id);
         let outbound = Outbound {
             message: build_request(Some(id), method, params, session_id, self.omit_jsonrpc),
@@ -583,44 +605,27 @@ impl RpcConnection {
         session_id: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<StreamedCall, Error> {
-        let mut rx = self.subscribe();
-        let start_seq = self.current_seq();
-        let req_fut = self.request_with_timeout(method, params, session_id, timeout);
-        tokio::pin!(req_fut);
-
-        let mut collected = Vec::new();
-        let result = loop {
-            tokio::select! {
-                res = &mut req_fut => break res?,
-                ev = rx.recv() => {
-                    match ev {
-                        Ok(event) if event.seq > start_seq => {
-                            if session_id.is_none_or(|sid| event.session_id.as_deref() == Some(sid)) {
-                                collected.push(event);
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => {}
-                    }
-                }
-            }
-        };
-        // Drain any notifications already queued right before the response arrived.
-        while let Ok(event) = rx.try_recv() {
-            if event.seq > start_seq
-                && session_id.is_none_or(|sid| event.session_id.as_deref() == Some(sid))
-            {
-                collected.push(event);
+        let mut rx = self.request_streaming_channel(
+            method.to_owned(),
+            params,
+            session_id.map(str::to_owned),
+            timeout,
+        );
+        let mut events = Vec::new();
+        while let Some(item) = rx.recv().await {
+            match item? {
+                RpcStreamItem::Event(event) => events.push(event),
+                RpcStreamItem::Result { result } => return Ok(StreamedCall { events, result }),
             }
         }
-        Ok(StreamedCall {
-            events: collected,
-            result,
-        })
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "JSON-RPC stream closed before the result",
+        )))
     }
 
-    /// Send a JSON-RPC request and stream server notifications followed by the final result incrementally over a bounded channel without unbounded buffering.
+    /// Stream notifications followed by the final result.
+    /// Each request queues its own events without a size limit so a slow reader cannot block other calls.
     pub fn request_streaming_channel(
         &self,
         method: String,
@@ -631,69 +636,27 @@ impl RpcConnection {
         let conn = self.clone();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut sub = conn.subscribe();
-            let start_seq = conn.current_seq();
-            let req_fut =
-                conn.request_with_timeout(&method, params, session_id.as_deref(), timeout);
-            tokio::pin!(req_fut);
-
-            let result = loop {
-                tokio::select! {
-                    res = &mut req_fut => break res,
-                    ev = sub.recv() => {
-                        match ev {
-                            Ok(event) if event.seq > start_seq => {
-                                if session_id.as_deref().is_none_or(|sid| event.session_id.as_deref() == Some(sid))
-                                    && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
-                                {
-                                    return;
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                let _ = tx
-                                    .send(Err(Error::Io(std::io::Error::other(format!(
-                                        "JSON-RPC stream lagged and skipped {skipped} notifications"
-                                    )))))
-                                    .await;
-                                return;
-                            }
-                            Ok(_) | Err(broadcast::error::RecvError::Closed) => {}
-                        }
+            let (events, mut queue) = mpsc::unbounded_channel();
+            let request = conn.send_request(
+                &method,
+                params,
+                session_id.as_deref(),
+                timeout,
+                Some(events),
+            );
+            // Removing the pending call closes its queue, including on timeout.
+            let forward = async {
+                while let Some(event) = queue.recv().await {
+                    if tx.send(Ok(RpcStreamItem::Event(event))).await.is_err() {
+                        break;
                     }
                 }
             };
-            loop {
-                match sub.try_recv() {
-                    Ok(event) => {
-                        if event.seq > start_seq
-                            && session_id
-                                .as_deref()
-                                .is_none_or(|sid| event.session_id.as_deref() == Some(sid))
-                            && tx.send(Ok(RpcStreamItem::Event(event))).await.is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
-                        let _ = tx
-                            .send(Err(Error::Io(std::io::Error::other(format!(
-                                "JSON-RPC stream lagged and skipped {skipped} notifications"
-                            )))))
-                            .await;
-                        return;
-                    }
-                    Err(
-                        broadcast::error::TryRecvError::Empty
-                        | broadcast::error::TryRecvError::Closed,
-                    ) => break,
-                }
-            }
-            match result {
-                Ok(val) => {
-                    let _ = tx.send(Ok(RpcStreamItem::Result { result: val })).await;
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err)).await;
+            tokio::select! {
+                biased;
+                () = tx.closed() => {}
+                (reply, ()) = async { tokio::join!(request, forward) } => {
+                    let _ = tx.send(reply.map(|result| RpcStreamItem::Result { result })).await;
                 }
             }
         });
@@ -910,6 +873,13 @@ async fn dispatch_incoming(
             }
             buf.push_back(event.clone());
         }
+        for call in pending.lock().unwrap().values() {
+            if let Some((session, tx)) = &call.stream
+                && (session.is_none() || *session == event.session_id)
+            {
+                let _ = tx.send(event.clone());
+            }
+        }
         let _ = event_tx.send(event);
         return;
     }
@@ -919,9 +889,9 @@ async fn dispatch_incoming(
     // through to the id-less fail-all error path.
     if msg.get("id").is_some_and(|id| !id.is_null()) {
         if let Some(id) = extract_numeric_id(&msg)
-            && let Some(tx) = pending.lock().unwrap().remove(&id)
+            && let Some(call) = pending.lock().unwrap().remove(&id)
         {
-            let _ = tx.send(extract_result(msg));
+            let _ = call.reply.send(extract_result(msg));
         }
         return;
     }
@@ -938,8 +908,8 @@ async fn dispatch_incoming(
             _ => (-32000, "unknown JSON-RPC error".to_string(), None),
         };
         let drained: Vec<_> = pending.lock().unwrap().drain().collect();
-        for (_, tx) in drained {
-            let _ = tx.send(Err(Error::Rpc {
+        for (_, call) in drained {
+            let _ = call.reply.send(Err(Error::Rpc {
                 code,
                 message: message.clone(),
                 data: data.clone(),
@@ -950,8 +920,8 @@ async fn dispatch_incoming(
 
 fn fail_all_pending(pending: &Pending, reason: &str) {
     let drained: Vec<_> = pending.lock().unwrap().drain().collect();
-    for (_, tx) in drained {
-        let _ = tx.send(Err(Error::Io(std::io::Error::new(
+    for (_, call) in drained {
+        let _ = call.reply.send(Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             reason.to_string(),
         ))));
@@ -1180,7 +1150,7 @@ impl RpcPool {
         }
     }
 
-    /// Invoke a JSON-RPC 2.0 method and stream notifications plus the final result incrementally over a bounded channel.
+    /// Stream notifications and the final result, queuing events that the reader cannot consume immediately.
     pub async fn call_streaming_channel(
         &self,
         target: &Target,
@@ -1690,7 +1660,13 @@ mod tests {
         let (event_tx, _) = broadcast::channel(16);
 
         let (tx2, mut rx2) = oneshot::channel();
-        pending.lock().unwrap().insert(2, tx2);
+        pending.lock().unwrap().insert(
+            2,
+            PendingCall {
+                reply: tx2,
+                stream: None,
+            },
+        );
 
         for foreign_id in [json!("02"), json!("2"), json!("foreign-id")] {
             dispatch_incoming(
@@ -1735,7 +1711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
+    async fn a_slow_stream_reader_gets_the_entire_burst_before_the_result() {
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let responder = Responder {
             outbound: outbound.downgrade(),
@@ -1762,16 +1738,25 @@ mod tests {
         let mut rx = conn.request_streaming_channel(
             "demo/stream".into(),
             json!({}),
-            None,
+            Some("one".into()),
             Some(Duration::from_secs(5)),
         );
         let req = out_rx.recv().await.expect("outbound request").message;
         let id = req["id"].as_u64().expect("request id");
 
-        // Overflow the 4-slot broadcast channel before the stream task drains it.
-        for i in 0..10 {
+        dispatch_incoming(
+            json!({"method":"unrelated", "sessionId":"two"}),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+            &responder,
+        )
+        .await;
+        // Hold the receiver until the burst exceeds both the live channel and event history.
+        for i in 0..5000 {
             dispatch_incoming(
-                json!({ "jsonrpc": "2.0", "method": "chunk", "params": { "n": i } }),
+                json!({ "jsonrpc": "2.0", "method": "chunk", "sessionId":"one", "params": { "n": i } }),
                 &pending,
                 &events,
                 &next_seq,
@@ -1790,18 +1775,26 @@ mod tests {
         )
         .await;
 
-        let mut saw_lag_err = false;
-        while let Some(item) = rx.recv().await {
-            if let Err(err) = item {
-                assert!(err.to_string().contains("lagged"), "unexpected err: {err}");
-                saw_lag_err = true;
-                break;
-            }
+        dispatch_incoming(
+            json!({"method":"too_late", "sessionId":"one"}),
+            &pending,
+            &events,
+            &next_seq,
+            &event_tx,
+            &responder,
+        )
+        .await;
+        for i in 0..5000 {
+            let item = rx.recv().await.unwrap().unwrap();
+            assert!(matches!(item, RpcStreamItem::Event(ev) if ev.params["n"] == i));
         }
-        assert!(
-            saw_lag_err,
-            "stream channel must propagate RecvError::Lagged instead of silently dropping chunks"
+        assert_eq!(
+            rx.recv().await.unwrap().unwrap(),
+            RpcStreamItem::Result {
+                result: json!({"done": true})
+            }
         );
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]
