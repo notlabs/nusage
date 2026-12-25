@@ -181,7 +181,20 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
             }
         } else {
             let data = $body
-            let media = $request.media
+            # `http` writes a record or list as JSON for `application/json` only, so it is told
+            # that type for the others too, and a header names the operation's own, unless the call
+            # has one.
+            let as_json = (
+                $request.media != "application/json"
+                and $request.media =~ '(?i)^\s*(application/json|[^;]*\+json)\s*(;|$)'
+                and ($data | describe) =~ '^(record|table|list)'
+            )
+            let media = if $as_json { "application/json" } else { $request.media }
+            let headers = if $as_json and "content-type" not-in ($headers | columns | str lowercase) {
+                $headers | insert Content-Type $request.media
+            } else {
+                $headers
+            }
             match $request.method {
                 "delete" => (
                     http delete --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media --data $data $url
@@ -245,9 +258,9 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
 # query after it, a null dropped and a list repeated. The credentials are the environment's:
 # `$env.<SERVICE>_TOKEN` is the bearer token, or the key the service asks for in a header or
 # the query, and `$env.<SERVICE>_USER` with `$env.<SERVICE>_PASSWORD` is basic authentication;
-# an absent password is empty. A body goes as `http post` sends a value of
-# its media type: a record as JSON for `application/json`. A response that is not a success is
-# an error naming the status, with the response's text.
+# an absent password is empty. A record or list goes as JSON for `application/json` and every
+# `+json` type, and any other body as `http post` sends a value of its media type. A response
+# that is not a success is an error naming the status, with the response's text.
 def "nus request" [request: record]: nothing -> any {
     let response = nus http-send $request
     if $response.status >= 400 {

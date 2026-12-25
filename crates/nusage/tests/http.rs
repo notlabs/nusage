@@ -1836,6 +1836,85 @@ fn a_checked_body_is_sent_as_it_was() {
     }
 }
 
+/// Nushell's `http` writes a record or list as JSON for `application/json` only, and drops the parameters of that type.
+#[test]
+fn a_record_or_list_is_sent_as_json_for_every_json_type() {
+    let bodies = [
+        "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, ratio: 1.0, tag: null, ids: [1 2], name: Zoë}",
+        "[[a b]; [1 2]]",
+        "[1 two]",
+        "[]",
+    ];
+    let types = |request: &Seen| -> Vec<String> {
+        request
+            .headers
+            .iter()
+            .filter(|(name, _)| name == "content-type")
+            .map(|(_, value)| value.trim_end_matches("; charset=utf-8").to_string())
+            .collect()
+    };
+    let mut sent = Vec::new();
+    for (method, media) in [
+        ("patch", "application/json"),
+        ("patch", "application/merge-patch+json"),
+        ("post", "application/json; version=1"),
+        ("put", "application/vnd.example+JSON; version=1"),
+        ("delete", "application/merge-patch+json"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = patch_plain(serde_json::json!({ media: {} }));
+        let operation = doc["paths"]["/plain/{id}"]["patch"].take();
+        doc["paths"]["/plain/{id}"] = serde_json::json!({ method: operation });
+        let (_, import) = example(dir.path(), &doc);
+        let (url, server) = serve(vec![(200, ""); bodies.len()]);
+        let calls = bodies.map(|body| format!("{body} | example patch-plain 1"));
+        let Some(output) = run_alone(&url, &format!("{import}; {}", calls.join("; "))) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{media}: {stderr}");
+        let seen = server.join().unwrap();
+        for request in &seen {
+            assert!(request.line.starts_with(&method.to_uppercase()));
+            assert_eq!(types(request), [media]);
+        }
+        sent.push(
+            seen.into_iter()
+                .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(sent.iter().all(|bodies| *bodies == sent[0]), "{sent:#?}");
+    assert_eq!(
+        sent[0][1..],
+        [
+            serde_json::json!([{"a": 1, "b": 2}]),
+            serde_json::json!([1, "two"]),
+            serde_json::json!([]),
+        ]
+    );
+
+    // A type that the call itself gives goes instead.
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = patch_plain(serde_json::json!({ "application/merge-patch+json": {} }));
+    doc["paths"]["/plain/{id}"]["patch"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "name": "content-type", "in": "header", "schema": { "type": "string" } }));
+    let (_, import) = example(dir.path(), &doc);
+    let (url, server) = serve(vec![(200, "")]);
+    let call = "{a: 1} | example patch-plain 1 --content-type application/vnd.own+json";
+    let Some(output) = run_alone(&url, &format!("{import}; {call}")) else {
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        types(&server.join().unwrap()[0]),
+        ["application/vnd.own+json"]
+    );
+}
+
 /// OpenAPI asks for a `readOnly` field in answers only, wherever the schema of the body says that it is one.
 /// The signature, the help and the check have to agree on that, and still ask for `name`.
 #[test]
