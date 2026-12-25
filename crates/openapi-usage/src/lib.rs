@@ -1574,7 +1574,8 @@ fn has_uri_scheme(s: &str) -> bool {
 // Parameter Typing, Media Selection, Server Variables, Auth & Overlays
 // ============================================================================
 
-/// The type of a parameter. One that takes any text or a list is a list, because a list can also hold just one.
+/// The type of a parameter.
+/// One that takes any text or a list is a list, because a list can also hold just one.
 fn param_type(schema: &Value) -> FlagType {
     let resolved = resolve_ref(schema, schema, 0);
     ["anyOf", "oneOf"]
