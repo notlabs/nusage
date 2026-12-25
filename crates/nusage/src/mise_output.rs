@@ -916,13 +916,25 @@ fn resolve_depends_facade(
 /// Schema validation restores its own types and plain formats run in the caller's Nushell.
 /// Only custom readers and annotated conversions need a separate pipeline.
 fn output_pipeline(out: &Structured) -> Result<Option<String>, String> {
-    if out.schema.is_some() || (out.fills.is_empty() && out.conversions.is_empty()) {
+    let table =
+        matches!(&out.decoder, Decoder::From { format, .. } if nusage_model::reader_infers(format));
+    // A reader gives bytes where its format has them, and `into binary` can't read the list of numbers that others print.
+    // An empty cell of a CSV or TSV column is text, which is no date or size, so a column that may be empty stays as it is.
+    let conversions: Vec<_> = out
+        .conversions
+        .iter()
+        .filter(|c| c.ty != "binary" && !(table && !c.nullable.is_empty()))
+        .cloned()
+        .collect();
+    if out.schema.is_some() || (out.fills.is_empty() && conversions.is_empty()) {
         return Ok(match &out.decoder {
             Decoder::Pipeline(pipe) => Some(pipe.clone()),
             Decoder::From { .. } => None,
         });
     }
-    let mut stages = crate::binary::decode_stages(out).map_err(|why| why.to_string())?;
+    let mut stages =
+        crate::binary::decode_pipeline(&out.decoder, out.framing, &out.fills, &conversions)
+            .map_err(|why| why.to_string())?;
     // Keep the strict JSON reader of mise-run.nu when the annotation adds stages.
     if out.decoder.is_json()
         && let Some(nusage_nu::Expr::Call { args, .. }) = stages.first_mut()

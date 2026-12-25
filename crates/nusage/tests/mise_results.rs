@@ -36,6 +36,18 @@ run = 'print $env.usage_message'
 [tasks.measure]
 file = "measure.nu"
 
+[tasks.packet]
+usage = 'output ("record<at: datetime, body: binary>")"json" default=#true'
+run = '''print '{"at":"2024-01-01","body":[1,2]}' '''
+
+[tasks.bytes]
+usage = 'output ("record<body: binary>")"json" default=#true'
+run = '''print '{"body":[1,2]}' '''
+
+[tasks.dates]
+usage = 'output ("table<made: datetime, sold: oneof<datetime, nothing>>")"csv" default=#true'
+run = 'print "made,sold\n2024-01-01,2024-01-02\n2024-01-01,"'
+
 [tasks.report]
 usage = '''
 flag "--preview"
@@ -227,6 +239,14 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
 
     for (body, expected) in [
         ("(mise run measure) == (./measure.nu)", "true"),
+        ("mise run packet | get body | to json -r", "[1,2]"),
+        ("mise run packet | get at | describe", "datetime"),
+        ("mise run bytes | get body | to json -r", "[1,2]"),
+        (
+            "mise run dates | get sold | to json -r",
+            r#"["2024-01-02",""]"#,
+        ),
+        ("mise run dates | get made.0 | describe", "datetime"),
         ("mise run plain 'two words' | str trim", "two words"),
         ("mise run plain true | str trim", "true"),
         ("let n = 2; mise run plain $n | str trim", "2"),
