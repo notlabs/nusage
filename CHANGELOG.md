@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus mcp` limits initialization and catalog requests with `NUSAGE_REQUEST_TIMEOUT` while allowing tool calls to finish in their own time.
 - `nus rpc` honors the caller’s `NUSAGE_REQUEST_TIMEOUT` even when a bridge started with a shorter limit.
 - `nus rpc` preserves JSON-RPC error codes and data for `--envelope` even when the HTTP response has an error status.
 - `nus grpc` uses TLS for `https://` endpoints and reports the cause of connection failures.

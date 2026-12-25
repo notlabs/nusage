@@ -420,6 +420,7 @@ impl ClientHandler for BridgeClientHandler {
 
 #[derive(Clone)]
 struct McpBridgeState {
+    target: Arc<McpTarget>,
     upstream: Arc<RunningService<RoleClient, BridgeClientHandler>>,
     cache: Arc<RwLock<McpCache>>,
     renderer: KdlRenderer,
@@ -438,6 +439,16 @@ impl BridgeState for McpBridgeState {
 }
 
 impl McpBridgeState {
+    async fn run_list<T>(
+        &self,
+        request: impl Future<Output = Result<T, rmcp::ServiceError>>,
+    ) -> Result<T, ErrorData> {
+        self.target
+            .discovery("list", self.run_upstream(request))
+            .await
+            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+    }
+
     async fn run_upstream<T, F>(&self, fut: F) -> Result<T, ErrorData>
     where
         F: std::future::Future<Output = Result<T, rmcp::ServiceError>>,
@@ -461,7 +472,7 @@ impl McpBridgeState {
             }
             guard.tools_gen
         };
-        let tools = self.run_upstream(self.upstream.list_all_tools()).await?;
+        let tools = self.run_list(self.upstream.list_all_tools()).await?;
         let mut guard = self.cache.write().await;
         if guard.tools_gen == generation {
             guard.tools = Some(tools.clone());
@@ -477,9 +488,7 @@ impl McpBridgeState {
             }
             guard.resources_gen
         };
-        let resources = self
-            .run_upstream(self.upstream.list_all_resources())
-            .await?;
+        let resources = self.run_list(self.upstream.list_all_resources()).await?;
         let mut guard = self.cache.write().await;
         if guard.resources_gen == generation {
             guard.resources = Some(resources.clone());
@@ -496,7 +505,7 @@ impl McpBridgeState {
             guard.resources_gen
         };
         let templates = self
-            .run_upstream(self.upstream.list_all_resource_templates())
+            .run_list(self.upstream.list_all_resource_templates())
             .await?;
         let mut guard = self.cache.write().await;
         if guard.resources_gen == generation {
@@ -513,7 +522,7 @@ impl McpBridgeState {
             }
             guard.prompts_gen
         };
-        let prompts = self.run_upstream(self.upstream.list_all_prompts()).await?;
+        let prompts = self.run_list(self.upstream.list_all_prompts()).await?;
         let mut guard = self.cache.write().await;
         if guard.prompts_gen == generation {
             guard.prompts = Some(prompts.clone());
@@ -632,7 +641,7 @@ impl ServerHandler for McpProxyHandler {
             return Ok(ListToolsResult::with_all_items(tools));
         }
         self.state
-            .run_upstream(self.state.upstream.list_tools(request))
+            .run_list(self.state.upstream.list_tools(request))
             .await
     }
 
@@ -658,7 +667,7 @@ impl ServerHandler for McpProxyHandler {
             return Ok(ListResourcesResult::with_all_items(resources));
         }
         self.state
-            .run_upstream(self.state.upstream.list_resources(request))
+            .run_list(self.state.upstream.list_resources(request))
             .await
     }
 
@@ -669,7 +678,7 @@ impl ServerHandler for McpProxyHandler {
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
         self.state.tracker.touch();
         self.state
-            .run_upstream(self.state.upstream.list_resource_templates(request))
+            .run_list(self.state.upstream.list_resource_templates(request))
             .await
     }
 
@@ -695,7 +704,7 @@ impl ServerHandler for McpProxyHandler {
             return Ok(ListPromptsResult::with_all_items(prompts));
         }
         self.state
-            .run_upstream(self.state.upstream.list_prompts(request))
+            .run_list(self.state.upstream.list_prompts(request))
             .await
     }
 
@@ -872,7 +881,11 @@ pub async fn start_mcp(
     let handler = BridgeClientHandler {
         cache: cache.clone(),
     };
-    let upstream = Arc::new(connect_mcp_upstream(&target, handler).await?);
+    let upstream = Arc::new(
+        target
+            .discovery("initialize", connect_mcp_upstream(&target, handler))
+            .await??,
+    );
 
     let (listener, addr) = bind_listener(&config.listen).await?;
     let cancel = CancellationToken::new();
@@ -917,6 +930,7 @@ pub async fn start_mcp(
     }
 
     let state = McpBridgeState {
+        target: Arc::new(target),
         upstream: upstream.clone(),
         cache,
         renderer,

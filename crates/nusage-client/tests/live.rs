@@ -433,6 +433,53 @@ fn with_short_request_timeout(test: &str, run: impl FnOnce()) {
 
 #[cfg(unix)]
 #[test]
+fn mcp_discovery_times_out_on_silent_servers() {
+    with_short_request_timeout("mcp_discovery_times_out_on_silent_servers", || {
+        let pool = ClientPool::new().unwrap();
+        let server = |script: &str| McpTarget::Stdio {
+            command: "sh".into(),
+            args: vec!["-c".into(), script.into(), "s3cret".into()],
+        };
+        let silent = server("while read -r line; do :; done");
+        let initialized = server(
+            r#"read -r line
+echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"silent","version":"1"}}}'
+while read -r line; do :; done"#,
+        );
+        pool.block_on(async {
+            let check = |error: nusage_client::Error, operation: &str| {
+                let message = error.to_string();
+                assert!(
+                    message.contains(operation) && message.contains("NUSAGE_REQUEST_TIMEOUT"),
+                    "{message}"
+                );
+                assert!(!message.contains("s3cret"));
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                check(
+                    pool.mcp
+                        .call_tool(&silent, "x", json!({}))
+                        .await
+                        .unwrap_err(),
+                    "initialize",
+                );
+                check(
+                    pool.mcp.introspect(&initialized).await.unwrap_err(),
+                    "catalog",
+                );
+                check(
+                    pool.mcp.list_resources(&initialized).await.unwrap_err(),
+                    "resources/list",
+                );
+            })
+            .await
+            .unwrap();
+        });
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn rpc_bridge_uses_the_callers_deadline() {
     with_short_request_timeout("rpc_bridge_uses_the_callers_deadline", || {
         let pool = ClientPool::new().unwrap();
