@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus generate --out` and `nus extract` no longer leave half a file behind when they are stopped. Each file gets its name only when it is complete.
 - A `nus` script ahead of a package's program on `PATH` no longer hides its typed commands from scripts or its module from `nus modules`.
 - Errors from GraphQL, JSON-RPC (including event commands), WebSocket, gRPC and MCP hide logins, query values and fragments in service URLs.
   Generated GraphQL and JSON-RPC calls over HTTP now report lost connections and incomplete answers and have a 30-second limit.
