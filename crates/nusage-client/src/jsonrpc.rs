@@ -145,8 +145,19 @@ pub enum RpcStreamItem {
     Result { result: Value },
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>>;
-/// The pipes to and from a server that this process runs.
+type Pending = std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>;
+type PendingMap = Arc<Pending>;
+
+// No lock is held across an await, so cancellation can remove the sender synchronously.
+struct PendingRequest<'a>(&'a Pending, u64);
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Signals for the end of each direction of a persistent connection.
 #[derive(Clone, Default)]
 struct Pipes {
     /// Cancelled to end the input of the server, once every message sent so far is written.
@@ -164,6 +175,28 @@ struct Outbound {
     written: Option<oneshot::Sender<()>>,
 }
 
+// The reader must not keep the writer (and the child's stdin) alive.
+struct Responder {
+    outbound: mpsc::WeakUnboundedSender<Outbound>,
+    omit_jsonrpc: bool,
+}
+
+impl Responder {
+    fn reject(&self, id: &Value) {
+        if let Some(tx) = self.outbound.upgrade() {
+            let mut message =
+                json!({"id": id, "error": {"code": -32601, "message": "Method not found"}});
+            if !self.omit_jsonrpc {
+                message["jsonrpc"] = json!("2.0");
+            }
+            let _ = tx.send(Outbound {
+                message,
+                written: None,
+            });
+        }
+    }
+}
+
 /// Shared full-duplex persistent JSON-RPC 2.0 / CDP connection (stdio or WebSocket).
 #[derive(Clone)]
 pub struct RpcConnection {
@@ -175,7 +208,7 @@ pub struct RpcConnection {
     event_tx: broadcast::Sender<RpcEvent>,
     alive: Arc<AtomicBool>,
     killer: CloseHook,
-    pipes: Option<Pipes>,
+    pipes: Pipes,
     omit_jsonrpc: bool,
     request_timeout: Option<Duration>,
 }
@@ -208,7 +241,7 @@ impl RpcConnection {
             .ok_or_else(|| Error::Invalid("failed to capture child stdout".into()))?;
 
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
         let next_seq = Arc::new(AtomicU64::new(1));
         let (event_tx, _) = broadcast::channel(512);
@@ -273,20 +306,31 @@ impl RpcConnection {
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
         let output = pipes.output.clone();
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc: false,
+        };
         tokio::spawn(async move {
             let _ended = output.drop_guard();
             let mut reader = BufReader::new(stdout);
             let close_reason = loop {
                 match read_stdio_frame(&mut reader, framing).await {
                     Ok(msg) => {
-                        dispatch_incoming(msg, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                            .await;
+                        dispatch_incoming(
+                            msg,
+                            &pending_r,
+                            &events_r,
+                            &next_seq_r,
+                            &event_tx_r,
+                            &responder,
+                        )
+                        .await;
                     }
                     Err(err) => break err.to_string(),
                 }
             };
             alive_r.store(false, Ordering::SeqCst);
-            fail_all_pending(&pending_r, &close_reason).await;
+            fail_all_pending(&pending_r, &close_reason);
             if let Some(mut c) = killer_child.lock().await.take() {
                 let _ = c.start_kill();
             }
@@ -301,7 +345,7 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
-            pipes: Some(pipes),
+            pipes,
             omit_jsonrpc: false,
             request_timeout,
         })
@@ -343,7 +387,7 @@ impl RpcConnection {
 
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Message>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::default();
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(128)));
         let next_seq = Arc::new(AtomicU64::new(1));
         let (event_tx, _) = broadcast::channel(512);
@@ -387,20 +431,42 @@ impl RpcConnection {
         let next_seq_r = next_seq.clone();
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
+        let omit_jsonrpc = omit_jsonrpc || is_cdp_ws_url(url);
+        let pipes = Pipes::default();
+        let ended = pipes.output.clone().drop_guard();
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc,
+        };
         tokio::spawn(async move {
+            let _ended = ended;
             let mut close_reason = "WebSocket stream ended".to_string();
             while let Some(frame) = source.next().await {
                 match frame {
                     Ok(Message::Text(txt)) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                                .await;
+                            dispatch_incoming(
+                                val,
+                                &pending_r,
+                                &events_r,
+                                &next_seq_r,
+                                &event_tx_r,
+                                &responder,
+                            )
+                            .await;
                         }
                     }
                     Ok(Message::Binary(bin)) => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&bin) {
-                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                                .await;
+                            dispatch_incoming(
+                                val,
+                                &pending_r,
+                                &events_r,
+                                &next_seq_r,
+                                &event_tx_r,
+                                &responder,
+                            )
+                            .await;
                         }
                     }
                     Ok(Message::Ping(p)) => {
@@ -418,7 +484,7 @@ impl RpcConnection {
                 }
             }
             alive_r.store(false, Ordering::SeqCst);
-            fail_all_pending(&pending_r, &close_reason).await;
+            fail_all_pending(&pending_r, &close_reason);
         });
 
         Ok(Self {
@@ -430,8 +496,8 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
-            pipes: None,
-            omit_jsonrpc: omit_jsonrpc || is_cdp_ws_url(url),
+            pipes,
+            omit_jsonrpc,
             request_timeout,
         })
     }
@@ -476,13 +542,13 @@ impl RpcConnection {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        self.pending.lock().unwrap().insert(id, tx);
+        let _pending = PendingRequest(&self.pending, id);
         let outbound = Outbound {
             message: build_request(Some(id), method, params, session_id, self.omit_jsonrpc),
             written: None,
         };
         if self.outbound.send(outbound).is_err() {
-            self.pending.lock().await.remove(&id);
             self.alive.store(false, Ordering::SeqCst);
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -493,7 +559,6 @@ impl RpcConnection {
             Some(dur) => match tokio::time::timeout(dur, rx).await {
                 Ok(res) => res,
                 Err(_) => {
-                    self.pending.lock().await.remove(&id);
                     return Err(Error::Io(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         format!("JSON-RPC request `{method}` timed out after {dur:?}"),
@@ -725,7 +790,12 @@ impl RpcConnection {
         }
         let fut = async {
             loop {
-                match rx.recv().await {
+                let next = tokio::select! {
+                    biased;
+                    event = rx.recv() => event,
+                    () = self.pipes.output.cancelled() => Err(broadcast::error::RecvError::Closed),
+                };
+                match next {
                     Ok(ev) => {
                         if ev.seq > min_seq
                             && event_method_matches(&ev.method, method)
@@ -825,12 +895,16 @@ async fn read_stdio_frame(
 
 async fn dispatch_incoming(
     msg: Value,
-    pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>,
+    pending: &Pending,
     events: &Mutex<VecDeque<RpcEvent>>,
     next_seq: &AtomicU64,
     event_tx: &broadcast::Sender<RpcEvent>,
+    responder: &Responder,
 ) {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        if let Some(id) = msg.get("id") {
+            responder.reject(id);
+        }
         let event = RpcEvent {
             seq: next_seq.fetch_add(1, Ordering::SeqCst),
             method: method.to_string(),
@@ -856,7 +930,7 @@ async fn dispatch_incoming(
     // through to the id-less fail-all error path.
     if msg.get("id").is_some_and(|id| !id.is_null()) {
         if let Some(id) = extract_numeric_id(&msg)
-            && let Some(tx) = pending.lock().await.remove(&id)
+            && let Some(tx) = pending.lock().unwrap().remove(&id)
         {
             let _ = tx.send(extract_result(msg));
         }
@@ -874,7 +948,7 @@ async fn dispatch_incoming(
             }) => (code, message, data),
             _ => (-32000, "unknown JSON-RPC error".to_string(), None),
         };
-        let drained: Vec<_> = pending.lock().await.drain().collect();
+        let drained: Vec<_> = pending.lock().unwrap().drain().collect();
         for (_, tx) in drained {
             let _ = tx.send(Err(Error::Rpc {
                 code,
@@ -885,11 +959,8 @@ async fn dispatch_incoming(
     }
 }
 
-async fn fail_all_pending(
-    pending: &Mutex<HashMap<u64, oneshot::Sender<Result<Value, Error>>>>,
-    reason: &str,
-) {
-    let drained: Vec<_> = pending.lock().await.drain().collect();
+fn fail_all_pending(pending: &Pending, reason: &str) {
+    let drained: Vec<_> = pending.lock().unwrap().drain().collect();
     for (_, tx) in drained {
         let _ = tx.send(Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -1266,8 +1337,9 @@ impl RpcPool {
         let pipes: Vec<Pipes> = {
             let conns = self.conns.lock().await;
             conns
-                .values()
-                .filter_map(|conn| conn.pipes.clone())
+                .iter()
+                .filter(|((target, _), _)| matches!(target, Target::Stdio { .. }))
+                .map(|(_, conn)| conn.pipes.clone())
                 .collect()
         };
         for pipes in &pipes {
@@ -1360,6 +1432,12 @@ impl HttpPeer<'_> {
         })
         .await?;
         if !reply.status.is_success() {
+            if let Ok(body) = serde_json::from_slice::<Value>(&reply.body)
+                && body.pointer("/error/code").is_some_and(Value::is_i64)
+                && let Err(error) = extract_result(body)
+            {
+                return Err(reply.failure(error));
+            }
             return Err(reply.failure(Error::Http(format!(
                 "{method} {} answered {}: {}",
                 crate::shown_url(&url),
@@ -1574,6 +1652,45 @@ fn extract_result(mut msg: Value) -> Result<Value, Error> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn http_failures_preserve_rpc_errors_and_replay_rules() {
+        use crate::exchange::Fate;
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/rpc",
+            post(|Json(req): Json<Value>| async move {
+                if req["method"] == "bad" {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "error": {"code": -32602, "message": "bad param", "data": 3}
+                        })),
+                    )
+                } else {
+                    (StatusCode::BAD_GATEWAY, Json(json!({"error": "offline"})))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let peer = HttpPeer::Bridge(BridgePeer::confirmed(&url, None));
+        let pool = RpcPool::new();
+        let failure = pool
+            .http_call(&peer, "bad", &Value::Null, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.fate, Fate::Unknown);
+        assert!(
+            matches!(failure.error, Error::Rpc {code: -32602, message, data: Some(data)} if message == "bad param" && data == 3)
+        );
+        let failure = pool
+            .http_call(&peer, "other", &Value::Null, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(failure.error, Error::Http(message) if message.contains("502")));
+    }
+
     #[test]
     fn extract_numeric_id_never_coerces_string_ids() {
         assert_eq!(extract_numeric_id(&json!({ "id": 2 })), Some(2));
@@ -1586,13 +1703,17 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_incoming_ignores_string_id_errors_without_corrupting_numeric_request() {
-        let pending = Mutex::new(HashMap::new());
+        let responder = Responder {
+            outbound: mpsc::unbounded_channel().0.downgrade(),
+            omit_jsonrpc: false,
+        };
+        let pending = Pending::default();
         let events = Mutex::new(VecDeque::new());
         let next_seq = AtomicU64::new(1);
         let (event_tx, _) = broadcast::channel(16);
 
         let (tx2, mut rx2) = oneshot::channel();
-        pending.lock().await.insert(2, tx2);
+        pending.lock().unwrap().insert(2, tx2);
 
         for foreign_id in [json!("02"), json!("2"), json!("foreign-id")] {
             dispatch_incoming(
@@ -1605,13 +1726,14 @@ mod tests {
                 &events,
                 &next_seq,
                 &event_tx,
+                &responder,
             )
             .await;
             assert!(
                 rx2.try_recv().is_err(),
                 "string ID error must neither match numeric ID 2 nor fail-all pending requests"
             );
-            assert!(pending.lock().await.contains_key(&2));
+            assert!(pending.lock().unwrap().contains_key(&2));
         }
 
         dispatch_incoming(
@@ -1624,6 +1746,7 @@ mod tests {
             &events,
             &next_seq,
             &event_tx,
+            &responder,
         )
         .await;
 
@@ -1637,7 +1760,11 @@ mod tests {
     #[tokio::test]
     async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
-        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc: false,
+        };
+        let pending: PendingMap = Arc::default();
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let next_seq = Arc::new(AtomicU64::new(1));
         let (event_tx, _) = broadcast::channel(4);
@@ -1650,7 +1777,7 @@ mod tests {
             event_tx: event_tx.clone(),
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
-            pipes: None,
+            pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };
@@ -1672,6 +1799,7 @@ mod tests {
                 &events,
                 &next_seq,
                 &event_tx,
+                &responder,
             )
             .await;
         }
@@ -1681,6 +1809,7 @@ mod tests {
             &events,
             &next_seq,
             &event_tx,
+            &responder,
         )
         .await;
 
@@ -1699,6 +1828,58 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn wait_event_checks_buffered_events_before_reporting_eof() {
+        let conn = RpcConnection::spawn_stdio(
+            "sh",
+            &["-c".into(), r#"echo '{"method":"last"}'"#.into()],
+            Framing::Ndjson,
+            None,
+            None,
+        )
+        .unwrap();
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(limit, conn.pipes.output.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.wait_event("last", Some(0), None, limit)
+                .await
+                .unwrap()
+                .method,
+            "last"
+        );
+        let error = conn
+            .wait_event("missing", None, None, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_unlimited_request_removes_its_sender() {
+        let (outbound, mut out_rx) = mpsc::unbounded_channel();
+        let conn = RpcConnection {
+            outbound,
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::default(),
+            events: Arc::default(),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            event_tx: broadcast::channel(4).0,
+            alive: Arc::new(AtomicBool::new(true)),
+            killer: Arc::new(Mutex::new(None)),
+            pipes: Pipes::default(),
+            omit_jsonrpc: false,
+            request_timeout: None,
+        };
+        tokio::select! {
+            _ = conn.request("silent", Value::Null, None) => panic!("no response"),
+            Some(_) = out_rx.recv() => {}
+        }
+        assert!(conn.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_notification_is_sent_once_it_is_written() {
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
         let (event_tx, _) = broadcast::channel(4);
@@ -1711,7 +1892,7 @@ mod tests {
             event_tx,
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
-            pipes: None,
+            pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };

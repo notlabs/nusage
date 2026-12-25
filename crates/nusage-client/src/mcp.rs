@@ -53,6 +53,26 @@ pub enum McpTarget {
 }
 
 impl McpTarget {
+    pub(crate) async fn discovery<T>(
+        &self,
+        operation: &str,
+        request: impl Future<Output = T>,
+    ) -> Result<T, Error> {
+        let Some(limit) = crate::default_request_timeout() else {
+            return Ok(request.await);
+        };
+        tokio::time::timeout(limit, request).await.map_err(|_| {
+            let server = match self {
+                Self::Stdio { command, .. } => command.clone(),
+                Self::Http { url, .. } => crate::shown_url(url),
+                Self::WebMcp { cdp_url, .. } => crate::shown_url(cdp_url),
+            };
+            Error::Mcp(format!(
+                "{operation} on `{server}` timed out after {limit:?} (NUSAGE_REQUEST_TIMEOUT)"
+            ))
+        })
+    }
+
     pub fn describe(&self) -> String {
         match self {
             McpTarget::Stdio { command, args } => {
@@ -666,7 +686,7 @@ impl McpPool {
             _ = op.cancel.cancelled() => {
                 return Err(Error::Mcp("MCP session was closed".into()));
             }
-            res = self.serve_with_oauth_retry(&key, target, handler.clone()) => res?,
+            res = target.discovery("initialize", self.serve_with_oauth_retry(&key, target, handler.clone())) => res??,
         };
 
         let entry = PooledMcpSession::new(service, handler);
@@ -738,7 +758,14 @@ impl McpPool {
     {
         let key = self.session_key(target);
         let entry = self.connect_live_before_dispatch(target, op).await?;
-        match f(entry.service.clone()).await {
+        let run = |request: Fut| async move {
+            if op_name.ends_with("/list") {
+                target.discovery(op_name, request).await
+            } else {
+                Ok(request.await)
+            }
+        };
+        match run(f(entry.service.clone())).await? {
             Ok(val) => Ok((val, entry)),
             Err(err) if is_dead_transport_error(&entry.service, &err) => {
                 self.evict_if_same(&key, &entry);
@@ -746,7 +773,7 @@ impl McpPool {
                     return Err(map_mcp_service_error(op_name, err));
                 }
                 let fresh = self.connect_with_op(target, op).await?;
-                match f(fresh.service.clone()).await {
+                match run(f(fresh.service.clone())).await? {
                     Ok(val) => Ok((val, fresh)),
                     Err(retry_err) => {
                         if is_dead_transport_error(&fresh.service, &retry_err) {
@@ -922,7 +949,10 @@ impl McpPool {
         let mut retried = false;
 
         loop {
-            match Self::introspect_on_session(&entry, &op).await {
+            match target
+                .discovery("catalog", Self::introspect_on_session(&entry, &op))
+                .await?
+            {
                 Ok(catalog) => {
                     entry.handler.store_catalog(catalog.clone()).await;
                     return Ok(catalog);

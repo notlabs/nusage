@@ -280,6 +280,8 @@ impl ClientPool {
         supervisor: PitchforkSupervisor,
         supervisor_mode: SupervisorMode,
     ) -> Self {
+        // Both ring and aws-lc can be enabled. Keep any provider already installed by the host.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let proto = proto::ProtoCache::new();
         Self {
             runtime: Arc::new(runtime),
@@ -882,7 +884,11 @@ impl ClientPool {
                     Err(failure) if failure.fate != Fate::Received && peer.kind.is_some() => {
                         Err(failure)
                     }
-                    Err(_) => mcp_bridge::introspect(peer).await.map(&make),
+                    Err(_) => {
+                        let lists = target.discovery("catalog", mcp_bridge::introspect(peer));
+                        let catalog = lists.await.map_err(Failure::unanswered)??;
+                        Ok(make(catalog))
+                    }
                     fetched => fetched,
                 }
             })
@@ -925,7 +931,9 @@ impl ClientPool {
         field: &str,
     ) -> Result<Option<Value>, Error> {
         self.on_bridge(self.mcp_bridge(target), Replay::Safe, async |peer| {
-            mcp_bridge::list_all(peer, method, field).await
+            let list = mcp_bridge::list_all(peer, method, field);
+            let answer = target.discovery(method, list).await;
+            answer.map_err(Failure::unanswered)?
         })
         .await
     }

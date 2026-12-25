@@ -22,7 +22,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::client::Grpc;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::metadata::{Ascii, BinaryMetadataKey, BinaryMetadataValue, MetadataKey, MetadataValue};
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tonic::{Request, Status};
 
 use crate::Error;
@@ -338,6 +338,16 @@ pub struct GrpcPool {
     request_timeout: Option<Duration>,
 }
 
+fn transport_error(mut error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    while let Some(cause) = error.source() {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        error = cause;
+    }
+    message
+}
+
 impl GrpcPool {
     pub fn new(proto: ProtoCache) -> Self {
         Self {
@@ -393,13 +403,21 @@ impl GrpcPool {
                 ))
             })?
             .connect_timeout(self.connect_timeout);
+        if ep.uri().scheme() == Some(&http::uri::Scheme::HTTPS) {
+            ep = ep
+                .tls_config(ClientTlsConfig::new().with_enabled_roots())
+                .map_err(|e| Error::Grpc(format!("TLS configuration: {}", transport_error(&e))))?;
+        }
         if let Some(req_timeout) = self.request_timeout {
             ep = ep.timeout(req_timeout);
         }
-        let ch = ep
-            .connect()
-            .await
-            .map_err(|e| Error::Grpc(format!("connect `{}`: {e}", crate::shown_url(endpoint))))?;
+        let ch = ep.connect().await.map_err(|e| {
+            Error::Grpc(format!(
+                "connect `{}`: {}",
+                crate::shown_url(endpoint),
+                transport_error(&e)
+            ))
+        })?;
         map.insert(key, ch.clone());
         Ok(ch)
     }
@@ -509,10 +527,9 @@ impl GrpcPool {
                     req.set_timeout(t);
                 }
                 with_grpc_timeout(self.request_timeout, async {
-                    client
-                        .ready()
-                        .await
-                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    client.ready().await.map_err(|e| {
+                        Error::Grpc(format!("channel not ready: {}", transport_error(&e)))
+                    })?;
                     let resp = client
                         .unary(req, path, codec)
                         .await
@@ -529,10 +546,9 @@ impl GrpcPool {
                     req.set_timeout(t);
                 }
                 with_grpc_timeout(self.request_timeout, async {
-                    client
-                        .ready()
-                        .await
-                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    client.ready().await.map_err(|e| {
+                        Error::Grpc(format!("channel not ready: {}", transport_error(&e)))
+                    })?;
                     let mut stream = client
                         .server_streaming(req, path, codec)
                         .await
@@ -551,10 +567,9 @@ impl GrpcPool {
                     req.set_timeout(t);
                 }
                 with_grpc_timeout(self.request_timeout, async {
-                    client
-                        .ready()
-                        .await
-                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    client.ready().await.map_err(|e| {
+                        Error::Grpc(format!("channel not ready: {}", transport_error(&e)))
+                    })?;
                     let resp = client
                         .client_streaming(req, path, codec)
                         .await
@@ -571,10 +586,9 @@ impl GrpcPool {
                     req.set_timeout(t);
                 }
                 with_grpc_timeout(self.request_timeout, async {
-                    client
-                        .ready()
-                        .await
-                        .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+                    client.ready().await.map_err(|e| {
+                        Error::Grpc(format!("channel not ready: {}", transport_error(&e)))
+                    })?;
                     let mut stream = client
                         .streaming(req, path, codec)
                         .await
@@ -611,7 +625,7 @@ impl GrpcPool {
         client
             .ready()
             .await
-            .map_err(|e| Error::Grpc(format!("channel not ready: {e}")))?;
+            .map_err(|e| Error::Grpc(format!("channel not ready: {}", transport_error(&e))))?;
 
         let codec = DynamicCodec::new(method.output());
 
@@ -1066,10 +1080,12 @@ async fn reflect_with_path(
         http::uri::PathAndQuery::from_str(path_str).map_err(|e| Error::Grpc(e.to_string()))?;
 
     let mut client = Grpc::new(channel);
-    client
-        .ready()
-        .await
-        .map_err(|e| Error::Grpc(format!("reflection channel not ready: {e}")))?;
+    client.ready().await.map_err(|e| {
+        Error::Grpc(format!(
+            "reflection channel not ready: {}",
+            transport_error(&e)
+        ))
+    })?;
 
     // Open a single bidirectional ServerReflectionInfo stream and send `list_services`
     // immediately so the server receives the initial request before flushing response headers.

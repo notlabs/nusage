@@ -55,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus rpc wait-event` reports a closed connection as soon as the server exits, after checking queued events.
+- A bridge counts idle time from the end of the last active request, so long tool calls and WebSocket receives can finish.
+- `nus rpc` answers unsupported server requests with JSON-RPC error `-32601` and still reports them as events.
+- `nus mcp` limits initialization and catalog requests with `NUSAGE_REQUEST_TIMEOUT` while allowing tool calls to finish in their own time.
+- `nus rpc` honors the caller’s `NUSAGE_REQUEST_TIMEOUT` even when a bridge started with a shorter limit.
+- `nus rpc` preserves JSON-RPC error codes and data for `--envelope` even when the HTTP response has an error status.
+- `nus grpc` uses TLS for `https://` endpoints and reports the cause of connection failures.
+- `nus ws` and `nus rpc` can connect to `wss://` servers without panicking when two rustls providers are enabled.
 - `nus check` reports each missing module once per import.
 - `mise run` restores the dates, file sizes and durations that a script declares in its output type.
 - Editors starting `nus nu --lsp` together can no longer read a partially written kakehashi configuration or query.
