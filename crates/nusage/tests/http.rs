@@ -1258,6 +1258,23 @@ fn fetched_openapi_servers_are_relative_to_the_document_without_its_credentials(
 }
 
 #[test]
+fn refused_graphql_introspection_hides_credentials_that_the_server_repeats() {
+    let (url, server) = serve(vec![(
+        200,
+        r#"{"data":null,"errors":[{"message":"no introspection for s3cret"}]}"#,
+    )]);
+    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .args(["extract", "graphql", "--url", &url])
+        .args(["--header", "Authorization: Bearer s3cret"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{message}");
+    assert!(message.contains("no introspection for ***"), "{message}");
+}
+
+#[test]
 fn extract_fetch_errors_hide_query_and_header_credentials() {
     for protocol in ["openapi", "openrpc", "graphql"] {
         let (url, server) = serve(vec![(
