@@ -3350,6 +3350,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nu-cmd-plugin"
+version = "0.118.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2624876cd4e2c15f62d98467e5348328592be0ec6b4629eacb84ecca32e8afd0"
+dependencies = [
+ "itertools 0.15.0",
+ "nu-engine",
+ "nu-path",
+ "nu-plugin-engine",
+ "nu-protocol",
+]
+
+[[package]]
 name = "nu-color-config"
 version = "0.118.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4018,9 +4031,11 @@ dependencies = [
  "genco",
  "nu-cmd-extra",
  "nu-cmd-lang",
+ "nu-cmd-plugin",
  "nu-command",
  "nu-json",
  "nu-parser",
+ "nu-plugin-engine",
  "nu-protocol",
  "nu-std",
  "nu-utils",

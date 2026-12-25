@@ -227,7 +227,7 @@ impl TaskUsage {
         // without replacing the task's effective defaults, choices or output selectors.
         let mut deferred = Vec::new();
         if let Some((script, prefix)) = backing {
-            merge_backing_subtree(&mut assembled, script, &prefix, &mut deferred);
+            merge_backing_subtree(&mut assembled, script, &prefix, &mut deferred)?;
             crate::route::prepare_choices(&mut assembled, false);
         }
         assembled.apply_supplied(facts, None)?;
@@ -314,7 +314,7 @@ fn merge_backing_subtree(
     script: nusage_spec::Assembled,
     prefix: &CommandPath,
     deferred: &mut Vec<nusage_spec::Dependency>,
-) {
+) -> Result<(), Diagnostic> {
     let mut ancestor_nodes = Vec::new();
     for depth in 0..prefix.words().len() {
         let anc = CommandPath(prefix.words()[..depth].to_vec());
@@ -334,6 +334,13 @@ fn merge_backing_subtree(
         target
             .requirements
             .insert(CommandPath::root(), inherited_reqs);
+    }
+    if let Some(input) = script.input(prefix) {
+        target.inputs.insert(CommandPath::root(), input);
+    }
+    let inherited_errors = script.errors(prefix)?;
+    if !inherited_errors.is_empty() {
+        target.errors.insert(CommandPath::root(), inherited_errors);
     }
     for (path, header) in script.headers {
         if let Some(rebased) = rebase_path(&path, prefix) {
@@ -369,23 +376,17 @@ fn merge_backing_subtree(
         }
     }
     for (path, input) in script.inputs {
-        if let Some(rebased) = rebase_path(&path, prefix) {
+        if let Some(rebased) = rebase_path(&path, prefix)
+            && !rebased.is_root()
+        {
             target.inputs.insert(rebased, input);
         }
     }
-    for (path, mut errors) in script.errors {
-        if let Some(rebased) = rebase_path(&path, prefix) {
-            // `Assembled::from_resolved_spec` lowers with `Execution::External`, where
-            // script-level `nusage-error` variants travel across the process boundary on
-            // stderr with `TYPED_ERROR_EXIT_CODE` (3).
-            for err in &mut errors {
-                if err.matcher.is_none() {
-                    err.matcher = Some(nusage_spec::ErrorMatcher::ExitCode {
-                        code: crate::script_contract::TYPED_ERROR_EXIT_CODE as u8,
-                        channel: nusage_spec::ErrorChannel::Stderr,
-                    });
-                }
-            }
+    for (path, errors) in script.errors {
+        // Without a wire matcher, as in the script: the envelope it prints names the error.
+        if let Some(rebased) = rebase_path(&path, prefix)
+            && !rebased.is_root()
+        {
             target.errors.insert(rebased, errors);
         }
     }
@@ -414,4 +415,5 @@ fn merge_backing_subtree(
             deferred.push(need);
         }
     }
+    Ok(())
 }

@@ -633,6 +633,9 @@ nus plugin register
 Pass `--dry-run` (or `--print`) to inspect the command without modifying a registry, `--plugin-config <file>` to target a specific Nushell plugin registry file, or `--path <file>` to point at an explicit plugin binary.
 Activate the registered plugin in a Nushell session with `plugin use nus`.
 
+A script can load a plugin with `plugin use --plugin-config <file> <name>` inside a command.
+`nus check` reads the signatures from that file.
+
 ## Merging Usage specs
 
 `nus merge-kdl previous.kdl regenerated.kdl edited.kdl --out merged.kdl` merges two edits of the same spec.

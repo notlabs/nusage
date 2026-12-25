@@ -577,6 +577,207 @@ exit (if ($env.DECLARED? | is-empty) { 9 } else { print --stderr '{"_tag":"Err",
     }
 }
 
+/// One declared error is enough to make a call return a result with `_tag`, and any number of them have to fit in it.
+/// The errors of a task are only in its script, as Mise doesn't know `#NUSAGE`.
+#[cfg(unix)]
+#[test]
+fn a_typed_call_returns_each_error_that_a_command_declares() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for (name, script) in [
+        (
+            "item.nu",
+            r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#USAGE output ("record<title: string>")"json" default=#true
+#NUSAGE nusage-error ("record<id: string>")"NotFound"
+#NUSAGE nusage-error ("record<owner: string>")"Forbidden"
+match $usage.args.id {
+  "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
+  "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: {owner: "ann"}}} }
+  "broken" => { print --stderr "disk is full"; exit 9 }
+  $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
+}
+"#,
+        ),
+        (
+            "items.nu",
+            r#"#!/usr/bin/env nus
+#USAGE subcommand_required #true
+#USAGE cmd "show" {
+#USAGE   arg "<id>"
+#USAGE   output ("record<title: string>")"json" default=#true
+#USAGE }
+#USAGE cmd "count" { output ("record<all: int>")"json" default=#true }
+#NUSAGE cmd "show" {
+#NUSAGE   nusage-error ("record<id: string>")"NotFound"
+#NUSAGE   nusage-error ("record<owner: string>")"Forbidden"
+#NUSAGE }
+export def show [usage] {
+  match $usage.args.id {
+    "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
+    "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: {owner: "ann"}}} }
+    "broken" => { print --stderr "disk is full"; exit 9 }
+    $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
+  }
+}
+export def count [usage] { {all: 2} }
+"#,
+        ),
+        (
+            "mistyped.nu",
+            "#!/usr/bin/env nus\n#NUSAGE nusage-error (\"nonsense\")\"Broken\"\n{_tag: \"Ok\", value: 1}\n",
+        ),
+        (
+            "duplicate.nu",
+            "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n#NUSAGE nusage-error \"Missing\"\n#NUSAGE nusage-error \"Missing\"\n{_tag: \"Ok\", value: $usage.args.id}\n",
+        ),
+    ] {
+        let script_path = dir.join(name);
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let project = ["item", "items", "mistyped", "duplicate"]
+        .map(|name| format!("[tasks.{name}]\nfile = \"{name}.nu\"\n"))
+        .concat();
+
+    for (task, path) in [("item", vec![]), ("items", vec!["show"])] {
+        let model = caller(dir, &project)
+            .args(["model", "--mise", "--json", task])
+            .output()
+            .unwrap();
+        assert!(model.status.success(), "{model:?}");
+        let model: serde_json::Value = serde_json::from_slice(&model.stdout).unwrap();
+        let command = model["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["path"] == serde_json::json!(path))
+            .unwrap_or_else(|| panic!("{model}"));
+        let errors = command["errors"].as_array().unwrap();
+        let tags: Vec<_> = errors.iter().map(|error| &error["tag"]).collect();
+        assert_eq!(tags, ["NotFound", "Forbidden"]);
+        assert!(errors.iter().all(|error| error.get("matcher").is_none()));
+    }
+
+    let mut command = caller(dir, &project);
+    command.arg("caller.nu");
+    let mut run = |calls: &[&str]| -> (Vec<serde_json::Value>, String) {
+        let calls: Vec<String> = calls
+            .iter()
+            .map(|call| format!("(try {{ {call} }} catch {{|e| $e.details?.code? }})"))
+            .collect();
+        fs::write(
+            dir.join("caller.nu"),
+            format!(
+                "#!/usr/bin/env nus\n[{}] | to json --raw\n",
+                calls.join("\n")
+            ),
+        )
+        .unwrap();
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{calls:?}: {out:?}");
+        (
+            serde_json::from_slice(&out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    for task in ["item", "items show"] {
+        let calls = ["a1", "secret", "nope", "broken"].map(|id| format!("mise run {task} {id}"));
+        let (results, stderr) = run(&calls.each_ref().map(String::as_str));
+        assert_eq!(
+            results,
+            [
+                serde_json::json!({"_tag": "Ok", "value": {"title": "Lamp"}}),
+                serde_json::json!({"_tag": "Err", "error": {"_tag": "Forbidden", "data": {"owner": "ann"}}}),
+                serde_json::json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": {"id": "nope"}}}),
+                // No one declared this failure, so it is not a value.
+                serde_json::json!("nus::exit::9"),
+            ],
+            "{task}: {stderr}"
+        );
+        assert_eq!(stderr.matches("disk is full").count(), 1, "{stderr}");
+        assert!(!stderr.contains("cannot read"), "{stderr}");
+    }
+    // The errors of one command don't change what another returns.
+    let (results, _) = run(&["mise run items count"]);
+    assert_eq!(results, [serde_json::json!({"all": 2})]);
+
+    // A declaration that can't be read is reported, as the call can't return its errors then.
+    let (_, stderr) = run(&["mise run mistyped"]);
+    assert!(
+        stderr.contains(
+            "nus: cannot read the declared result of `mistyped`, so this call returns text: "
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`nonsense` is not a Nushell type"),
+        "{stderr}"
+    );
+
+    let (_, stderr) = run(&["mise run duplicate a1"]);
+    assert!(
+        stderr.contains(
+            "nus: cannot read the declared result of `duplicate`, so this call returns text: "
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("error variant `Missing` declared more than once on the same command"),
+        "{stderr}"
+    );
+}
+
+/// Typed and untyped declared errors keep the same types and JSON schemas in a Mise task's model as in its script's model.
+#[cfg(unix)]
+#[test]
+fn mise_model_errors_match_script_model() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let script = dir.join("lookup.nu");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error ("record<id: string>")"NotFound"
+#NUSAGE nusage-error "Forbidden"
+match $usage.args.id {
+  "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: null}} }
+  $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
+}
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let project = "[tasks.lookup]\nfile = \"lookup.nu\"\n";
+
+    let script_out = caller(dir, project)
+        .args(["model", "--json", script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(script_out.status.success(), "{script_out:?}");
+    let script_model: serde_json::Value = serde_json::from_slice(&script_out.stdout).unwrap();
+
+    let task_out = caller(dir, project)
+        .args(["model", "--mise", "--json", "lookup"])
+        .output()
+        .unwrap();
+    assert!(task_out.status.success(), "{task_out:?}");
+    let task_model: serde_json::Value = serde_json::from_slice(&task_out.stdout).unwrap();
+
+    let script_errors = &script_model["commands"][0]["errors"];
+    let task_errors = &task_model["commands"][0]["errors"];
+    assert_eq!(task_errors, script_errors);
+    assert_eq!(task_errors[1]["tag"], "Forbidden");
+    assert_eq!(task_errors[1]["payload_type"], "any");
+    assert_eq!(task_errors[1]["json_schema"], serde_json::json!({}));
+}
+
 /// `which` searches every directory of PATH for a command that is not loaded, which takes long where some are slow, as those of Windows are under WSL.
 #[test]
 fn no_nushell_code_searches_path_for_the_plugin() {
