@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus extract openapi` warns about malformed optional fields and leaves `$ref` in examples and other data alone.
   A client respects each operation's login, including optional and public access.
   Extract and generate the client again to get the mapping and credential requirements for each command.
+- A generated HTTP client sends a record or list as JSON for every JSON type, such as `application/merge-patch+json`.
+  It failed with "Type mismatch" for all but `application/json`.
+  Generate the client again to get this.
 - `nus generate --out` and `nus extract` no longer leave half a file behind when they are stopped. Each file gets its name only when it is complete.
 - `nus model`, `explain` and `plan` read the task details that Mise 2026.12.17 writes, in `--context` and for the Effect client.
   `active_profiles` in a plan has the environments that a task chooses with `mise_env`.

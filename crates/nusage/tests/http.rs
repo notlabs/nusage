@@ -1836,6 +1836,53 @@ fn a_checked_body_is_sent_as_it_was() {
     }
 }
 
+/// Nushell's `http` writes a record or list as JSON for `application/json` only, so the client does it for the `+json` types.
+#[test]
+fn a_record_or_list_is_sent_as_json_for_every_json_type() {
+    let bodies = [
+        "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, ratio: 1.0, tag: null, ids: [1 2], name: Zoë}",
+        "[[a b]; [1 2]]",
+        "[1 two]",
+        r#"'{"already": "text"}'"#,
+    ];
+    let mut sent = Vec::new();
+    for media in [
+        "application/json",
+        "application/merge-patch+json",
+        "application/vnd.example+JSON; version=1",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, import) = example(dir.path(), &patch_plain(serde_json::json!({ media: {} })));
+        let (url, server) = serve(vec![(200, ""); bodies.len()]);
+        let calls = bodies.map(|body| format!("{body} | example patch-plain 1"));
+        let Some(output) = run_alone(&url, &format!("{import}; {}", calls.join("; "))) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{media}: {stderr}");
+        let seen = server.join().unwrap();
+        for request in &seen {
+            // Nushell adds a charset to `application/json`.
+            let sent = request.header("content-type").unwrap();
+            assert!(sent.starts_with(media), "{sent}");
+        }
+        sent.push(
+            seen.into_iter()
+                .map(|request| serde_json::from_str::<serde_json::Value>(&request.body).unwrap())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(sent.iter().all(|bodies| *bodies == sent[0]), "{sent:#?}");
+    assert_eq!(
+        sent[0][1..],
+        [
+            serde_json::json!([{"a": 1, "b": 2}]),
+            serde_json::json!([1, "two"]),
+            serde_json::json!({"already": "text"}),
+        ]
+    );
+}
+
 /// OpenAPI asks for a `readOnly` field in answers only, wherever the schema of the body says that it is one.
 /// The signature, the help and the check have to agree on that, and still ask for `name`.
 #[test]
