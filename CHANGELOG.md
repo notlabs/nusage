@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Regenerated GraphQL, JSON-RPC, MCP and gRPC clients omit absent optional booleans, so bare `--active` stops working and callers write `--active true` or `--active false` instead (mounted MCP commands keep the switch).
+- A list of `date-time` strings in a generated OpenRPC client takes Nushell dates, as a single one does. Write `[2026-12-25]` or `[('2026-12-25' | into datetime)]` instead of strings.
 - A generated CLI with subcommands passes what it doesn't define to the real tool, such as `jj --version` or an alias from the user's config. `nus check` still reports a misspelled command in a script.
 - When a generated CLI command with decoded output fails, the caught error's message is what the tool printed to stderr, and `$err.details.code` has the exit code, as in `nus::exit::23`. A `nus` script that doesn't catch it still exits with the tool's exit code. In plain `nu`, it now exits with 1.
 - The same goes for `mise run` of a task with a declared output, other than text. Its stderr still shows while it runs.
@@ -53,6 +55,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus extract mcp` reads resource templates from snapshots using the protocol spelling `resourceTemplates`.
+- `nus extract graphql` reports the server’s introspection errors when no schema was returned.
+- `nus plan` treats the raw GraphQL `query` command as a mutation because it accepts arbitrary documents, including mutations.
+- GraphQL schemas allow null for nullable enum fields.
+- OpenAPI extraction resolves relative servers against the final document URL and warns when a local file supplies no origin for a relative server.
+- `nus extract openapi` warns about parameters with non-default serialization or a `content` declaration.
+- Extractors rename flags that would collide with Nushell’s `--help` and keep the original parameter names on the wire.
+- GraphQL clients accept native values for unknown custom scalars in bodies and decode JSON-like argument flags such as `JSONObject` and `jsonb`.
+- OpenAPI, OpenRPC and MCP flags accept scalar unions such as integer or string and offer open enum values as suggestions.
+  An OpenRPC parameter with `oneOf` of such types is now a flag instead of a part of the body.
+- GraphQL and Protobuf extraction reuse schema definitions for repeated and recursive input types and messages.
+- GraphQL and OpenRPC extraction errors hide URL and header credentials, including values repeated in an HTTP error response.
+- MCP and OpenRPC flag types and choices follow local JSON Schema references with Unicode and percent-encoded names.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
   It stopped with "the `nu` on PATH leads back to `nus nu`".
 - `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.
