@@ -241,16 +241,28 @@ pub fn calls_that_only_mise_understands(root: &Path, start: Start) {
 
     // A Mise that prints JSON of a shape nobody knows yet.
     let newer = Project::new(&root.join("newer"), CONFIG);
-    newer.script(
-        "bin/mise",
-        "#!/bin/sh\nif [ \"$1\" = tasks ]; then echo '{\"name\":\"text\",\"run\":5}'; exit; fi\nPATH=${PATH#*:} exec mise \"$@\"\n",
-    );
-    let (result, line, _) = unread(&mut start(&newer, &code(&["mise run text"])));
-    assert_eq!(result, json!({"value": "text"}));
-    assert!(
-        line.contains("invalid `mise tasks info --json` output"),
-        "{line}"
-    );
+    for (info, why) in [
+        (
+            json!({"name": "text", "run": 5}),
+            "invalid `mise tasks info --json` output",
+        ),
+        (
+            json!({"name": "text", "usage_spec": {"outputs": [{"name": "json", "framing": "cbor"}]}}),
+            "cbor",
+        ),
+        (
+            json!({"name": "text", "usage_spec": {"outputs": "json"}}),
+            "outputs",
+        ),
+    ] {
+        newer.script(
+            "bin/mise",
+            &format!("#!/bin/sh\nif [ \"$1\" = tasks ]; then echo '{info}'; exit; fi\nPATH=${{PATH#*:}} exec mise \"$@\"\n"),
+        );
+        let (result, line, _) = unread(&mut start(&newer, &code(&["mise run text"])));
+        assert_eq!(result, json!({"value": "text"}), "{info}");
+        assert!(line.contains(why), "{line}");
+    }
 }
 
 /// `mise run` runs these, and none is a single task that declares something.
@@ -356,6 +368,11 @@ depends = [{ task = "arg {{ usage.val }}", optional = true }]
     .map(|value| json!({ "value": value }));
     assert_eq!(results, expected, "{stderr}");
     quiet(&stderr);
+
+    // Mise reports arguments that the task doesn't take.
+    let (results, stderr) = calls(&mut start(&project, &code(&["mise run forward"])));
+    assert_eq!(results, [json!({"exit": 1})], "{stderr}");
+    assert!(!stderr.contains("cannot read"), "{stderr}");
 }
 
 /// Mise runs only the named task when a setting, its variable or `--skip-deps` says so, but not for `--no-deps`.

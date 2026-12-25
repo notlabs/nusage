@@ -151,9 +151,10 @@ impl ResolvedTask {
             }));
         }
 
-        let Ok(mut call) = TaskUsage::new(task, args) else {
+        if task.usage_spec.is_none() {
             return Ok(None);
-        };
+        }
+        let mut call = TaskUsage::new(task, args).map_err(|why| why.message)?;
         if let Some(backing) = &script_backing {
             crate::task_surface::normalize_sibling_choices(&mut call.spec, backing);
         }
