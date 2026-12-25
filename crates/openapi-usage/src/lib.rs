@@ -790,7 +790,7 @@ impl Command {
 
         let mut positionals = Vec::new();
         let mut flags = Vec::new();
-        let mut used_flags = BTreeSet::new();
+        let mut used_flags = nusage_spec::emit::reserved_flags();
         let mut used_positionals = BTreeSet::new();
 
         for (parameter, param_file) in parameters {

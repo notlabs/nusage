@@ -1,6 +1,6 @@
 //! Shared target parsing, header loading, envelope shaping, JSON formatting, and dynamic MCP dispatch helpers shared between the CLI (`cli_clients.rs`) and `nu_plugin_nus` (`commands/clients.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -378,8 +378,10 @@ pub(crate) fn mcp_exec_dispatch(
         normalized_argv[1] = mcp_usage::kebab_case(&prompt.name);
         let parsed = parse_mounted_argv(&kdl, &normalized_argv)?;
         let mut args_obj = base_body;
+        let mut used_flags = nusage_spec::emit::reserved_flags();
         for arg in prompt.arguments.as_deref().unwrap_or_default() {
-            let flag_name = mcp_usage::kebab_case(&arg.name);
+            let flag_name =
+                nusage_spec::emit::unique_name(mcp_usage::kebab_case(&arg.name), &mut used_flags);
             if let Some(val) = find_parsed_flag(&parsed, &flag_name) {
                 args_obj.insert(arg.name.clone(), parse_value_to_string_json(val));
             }
@@ -484,7 +486,7 @@ fn bind_mounted_tool_args(
     let mut args_obj = base_body;
     let root_schema = Value::Object(tool.input_schema.as_ref().clone());
     let (ordered, _) = mcp_usage::collect_tool_properties(&root_schema, &root_schema);
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     for (prop_name, prop_schema) in ordered {
         let flag_name =
             nusage_spec::emit::unique_name(mcp_usage::kebab_case(prop_name), &mut used_flags);
@@ -796,6 +798,7 @@ mod tests {
                         "PageOpts": {
                             "type": "object",
                             "properties": {
+                                "help": { "type": "string" },
                                 "maxResults": { "type": "integer" }
                             }
                         }
@@ -815,10 +818,13 @@ mod tests {
             "search-docs".to_string(),
             "--query".to_string(),
             "rust".to_string(),
+            "--help-2".to_string(),
+            "details".to_string(),
             "--max-results".to_string(),
             "25".to_string(),
         ];
         let bound = bind_mounted_tool_args(tool, &argv, Map::new()).unwrap();
+        assert_eq!(bound.get("help"), Some(&json!("details")));
         assert_eq!(bound.get("query"), Some(&json!("rust")));
         assert_eq!(bound.get("maxResults"), Some(&json!(25)));
     }

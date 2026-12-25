@@ -337,6 +337,11 @@ pub fn first_paragraph_line(s: &str) -> String {
         .join(" ")
 }
 
+/// Start each command with the flag Nushell reserves for its own help.
+pub fn reserved_flags() -> BTreeSet<String> {
+    BTreeSet::from(["help".into()])
+}
+
 /// Pick a unique name from `base`, appending `-2`, `-3`, ... when already present in `used`.
 pub fn unique_name(base: String, used: &mut BTreeSet<String>) -> String {
     if used.insert(base.clone()) {

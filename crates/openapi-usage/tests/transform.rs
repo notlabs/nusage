@@ -6,6 +6,22 @@ use openapi_usage::{Options, Transformed, transform};
 use serde_json::json;
 
 #[test]
+fn help_is_reserved_only_for_flags() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/{help}":{"get":{"operationId":"help","parameters":[
+            {"name":"help","in":"query","schema":{"type":"string"}},
+            {"name":"help","in":"path","required":true,"schema":{"type":"string"}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(out.spec.contains(r#"cmd "help""#));
+    assert!(out.spec.contains(r#"arg "<help>""#));
+    assert!(out.spec.contains(r#"flag "--help-query""#));
+    assert!(out.http.contains(r#"query "help" flag="help-query""#));
+}
+
+#[test]
 fn scalar_unions_keep_all_types_and_open_choices() {
     let doc = json!({
         "openapi":"3.1.0", "info":{"title":"Demo"},

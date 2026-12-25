@@ -1061,7 +1061,7 @@ fn build_root_field_cmd(
     let mut var_decls = Vec::new();
     let mut field_args = Vec::new();
     let mut body_assigned = false;
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
 
     for arg in &field.args {
         var_decls.push(format!("${}: {}", arg.name, arg.ty.to_gql_syntax()));
@@ -1198,7 +1198,7 @@ fn build_custom_op_cmd(
     }
     g_cmd.push(Node::new("document").arg(doc_text));
 
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     let mut body_assigned = false;
     for vd in var_defs {
         let ty = query_type_to_ref(&vd.var_type);

@@ -273,7 +273,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                 .prop("streaming", streaming);
 
             let input_desc = method.input();
-            let mut used_flags = BTreeSet::new();
+            let mut used_flags = nusage_spec::emit::reserved_flags();
             let mut field_flags: BTreeMap<String, String> = BTreeMap::new();
             let mut has_complex = method.is_client_streaming();
 

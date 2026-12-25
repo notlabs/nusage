@@ -465,7 +465,7 @@ fn build_method_nodes(
         r_cmd = r_cmd.prop_bool("streaming", true);
     }
 
-    let mut used_flags = BTreeSet::new();
+    let mut used_flags = nusage_spec::emit::reserved_flags();
     let mut body_assigned = false;
 
     for (param_idx, raw_param) in method.params.iter().enumerate() {
