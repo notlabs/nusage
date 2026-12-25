@@ -27,6 +27,8 @@ use crate::Error;
 use crate::exchange::{BridgePeer, Failure, Reply, exchange};
 
 const MAX_BUFFERED_EVENTS: usize = 2048;
+/// How many events of one stream wait for a slow reader before the call fails, so that they can't fill the memory.
+const MAX_STREAM_QUEUE: usize = 65_536;
 
 /// Framing for stdio JSON-RPC 2.0 streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -148,7 +150,7 @@ pub enum RpcStreamItem {
 
 struct PendingCall {
     reply: oneshot::Sender<Result<Value, Error>>,
-    stream: Option<(Option<String>, mpsc::UnboundedSender<RpcEvent>)>,
+    stream: Option<(Option<String>, mpsc::Sender<RpcEvent>)>,
 }
 
 type Pending = std::sync::Mutex<HashMap<u64, PendingCall>>;
@@ -550,7 +552,7 @@ impl RpcConnection {
         params: Value,
         session_id: Option<&str>,
         timeout: Option<Duration>,
-        events: Option<mpsc::UnboundedSender<RpcEvent>>,
+        events: Option<mpsc::Sender<RpcEvent>>,
     ) -> Result<Value, Error> {
         if !self.is_alive() {
             return Err(Error::Io(std::io::Error::new(
@@ -625,7 +627,8 @@ impl RpcConnection {
     }
 
     /// Stream notifications followed by the final result.
-    /// Each request queues its own events without a size limit so a slow reader cannot block other calls.
+    /// Each request queues its own events, so a slow reader cannot block other calls.
+    /// A reader that falls [`MAX_STREAM_QUEUE`] events behind gets those events and then an error.
     pub fn request_streaming_channel(
         &self,
         method: String,
@@ -636,7 +639,7 @@ impl RpcConnection {
         let conn = self.clone();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let (events, mut queue) = mpsc::unbounded_channel();
+            let (events, mut queue) = mpsc::channel(MAX_STREAM_QUEUE);
             let request = conn.send_request(
                 &method,
                 params,
@@ -873,11 +876,26 @@ async fn dispatch_incoming(
             }
             buf.push_back(event.clone());
         }
-        for call in pending.lock().unwrap().values() {
-            if let Some((session, tx)) = &call.stream
-                && (session.is_none() || *session == event.session_id)
-            {
-                let _ = tx.send(event.clone());
+        {
+            let mut pending = pending.lock().unwrap();
+            let mut behind = Vec::new();
+            for (id, call) in pending.iter() {
+                if let Some((session, tx)) = &call.stream
+                    && (session.is_none() || *session == event.session_id)
+                    && matches!(
+                        tx.try_send(event.clone()),
+                        Err(mpsc::error::TrySendError::Full(_))
+                    )
+                {
+                    behind.push(*id);
+                }
+            }
+            for id in behind {
+                if let Some(call) = pending.remove(&id) {
+                    let _ = call.reply.send(Err(Error::Io(std::io::Error::other(format!(
+                        "JSON-RPC stream reader fell {MAX_STREAM_QUEUE} notifications behind"
+                    )))));
+                }
             }
         }
         let _ = event_tx.send(event);
@@ -1710,30 +1728,69 @@ mod tests {
         assert_eq!(result, json!({ "ok": "legitimate-numeric-2" }));
     }
 
-    #[tokio::test]
-    async fn a_slow_stream_reader_gets_the_entire_burst_before_the_result() {
-        let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
-        let responder = Responder {
-            outbound: outbound.downgrade(),
-            omit_jsonrpc: false,
-        };
-        let pending: PendingMap = Arc::default();
-        let events = Arc::new(Mutex::new(VecDeque::new()));
-        let next_seq = Arc::new(AtomicU64::new(1));
-        let (event_tx, _) = broadcast::channel(4);
+    /// A connection whose server is the test: it reads the requests and passes messages to [`dispatch`].
+    fn connection() -> (RpcConnection, mpsc::UnboundedReceiver<Outbound>) {
+        let (outbound, requests) = mpsc::unbounded_channel();
         let conn = RpcConnection {
             outbound,
             next_id: Arc::new(AtomicU64::new(1)),
-            pending: pending.clone(),
-            events: events.clone(),
-            next_seq: next_seq.clone(),
-            event_tx: event_tx.clone(),
+            pending: Arc::default(),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            event_tx: broadcast::channel(4).0,
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
             pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };
+        (conn, requests)
+    }
+
+    async fn dispatch(conn: &RpcConnection, message: Value) {
+        let responder = Responder {
+            outbound: conn.outbound.downgrade(),
+            omit_jsonrpc: false,
+        };
+        dispatch_incoming(
+            message,
+            &conn.pending,
+            &conn.events,
+            &conn.next_seq,
+            &conn.event_tx,
+            &responder,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_reader_that_falls_too_far_behind_gets_an_error() {
+        let (conn, mut requests) = connection();
+        let mut rx = conn.request_streaming_channel("demo/stream".into(), json!({}), None, None);
+        requests.recv().await.expect("outbound request");
+        // The channel to the reader takes a few events more.
+        for _ in 0..MAX_STREAM_QUEUE + 100 {
+            dispatch(&conn, json!({"method": "chunk"})).await;
+        }
+        assert!(conn.pending.lock().unwrap().is_empty());
+        for _ in 0..MAX_STREAM_QUEUE {
+            assert!(matches!(rx.recv().await, Some(Ok(RpcStreamItem::Event(_)))));
+        }
+        let error = loop {
+            if let Err(error) = rx.recv().await.unwrap() {
+                break error;
+            }
+        };
+        assert!(
+            error.to_string().contains("notifications behind"),
+            "{error}"
+        );
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_slow_stream_reader_gets_the_entire_burst_before_the_result() {
+        let (conn, mut out_rx) = connection();
 
         let mut rx = conn.request_streaming_channel(
             "demo/stream".into(),
@@ -1744,46 +1801,21 @@ mod tests {
         let req = out_rx.recv().await.expect("outbound request").message;
         let id = req["id"].as_u64().expect("request id");
 
-        dispatch_incoming(
-            json!({"method":"unrelated", "sessionId":"two"}),
-            &pending,
-            &events,
-            &next_seq,
-            &event_tx,
-            &responder,
-        )
-        .await;
+        dispatch(&conn, json!({"method":"unrelated", "sessionId":"two"})).await;
         // Hold the receiver until the burst exceeds both the live channel and event history.
         for i in 0..5000 {
-            dispatch_incoming(
+            dispatch(
+                &conn,
                 json!({ "jsonrpc": "2.0", "method": "chunk", "sessionId":"one", "params": { "n": i } }),
-                &pending,
-                &events,
-                &next_seq,
-                &event_tx,
-                &responder,
             )
             .await;
         }
-        dispatch_incoming(
+        dispatch(
+            &conn,
             json!({ "jsonrpc": "2.0", "id": id, "result": { "done": true } }),
-            &pending,
-            &events,
-            &next_seq,
-            &event_tx,
-            &responder,
         )
         .await;
-
-        dispatch_incoming(
-            json!({"method":"too_late", "sessionId":"one"}),
-            &pending,
-            &events,
-            &next_seq,
-            &event_tx,
-            &responder,
-        )
-        .await;
+        dispatch(&conn, json!({"method":"too_late", "sessionId":"one"})).await;
         for i in 0..5000 {
             let item = rx.recv().await.unwrap().unwrap();
             assert!(matches!(item, RpcStreamItem::Event(ev) if ev.params["n"] == i));
