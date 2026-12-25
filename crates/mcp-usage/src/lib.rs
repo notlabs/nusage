@@ -195,7 +195,7 @@ pub struct Catalog {
     #[serde(default)]
     pub resources: Vec<Resource>,
     /// Declared MCP resource templates (`resources/templates/list`).
-    #[serde(default)]
+    #[serde(default, alias = "resourceTemplates")]
     pub resource_templates: Vec<ResourceTemplate>,
     /// Declared MCP prompts (`prompts/list`).
     #[serde(default)]
@@ -824,6 +824,19 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn accepts_resource_templates_in_protocol_and_snapshot_spelling() {
+        for key in ["resourceTemplates", "resource_templates"] {
+            let cat: Catalog = serde_json::from_value(
+                json!({(key): [{"uriTemplate":"file:///{p}","name":"f"}], "nextCursor":"more"}),
+            )
+            .unwrap();
+            let out = transform(&cat, &Options::default()).unwrap();
+            assert!(out.spec.contains(r#"cmd "templates""#));
+            assert!(out.spec.contains(r#"cmd "read""#));
+        }
+    }
 
     #[test]
     fn projects_mcp_tools_with_output_schema_and_annotations() {

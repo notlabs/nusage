@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus extract mcp` reads resource templates from snapshots using the protocol spelling `resourceTemplates`.
 - `nus extract graphql` reports the server’s introspection errors when no schema was returned.
 - `nus plan` treats the raw GraphQL `query` command as a mutation because it accepts arbitrary documents, including mutations.
 - GraphQL schemas allow null for nullable enum fields.
