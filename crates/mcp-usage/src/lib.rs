@@ -639,7 +639,13 @@ fn build_tool_nodes(
             continue;
         }
         let flag_name = unique_name(kebab_case(prop_name), &mut used_flags);
-        s_cmd.push(schema_flag(prop_schema, &root_input, &flag_name, is_req));
+        s_cmd.push(schema_flag(
+            prop_schema,
+            &root_input,
+            &flag_name,
+            is_req,
+            mount,
+        ));
         m_cmd.push(Node::new("arg").arg(*prop_name).prop("flag", &flag_name));
     }
 
@@ -1061,13 +1067,14 @@ fn complex_schema_flag(schema: &Value, root: &Value, flag_name: &str, required: 
     f
 }
 
-fn schema_flag(schema: &Value, root: &Value, flag_name: &str, required: bool) -> Node {
+fn schema_flag(schema: &Value, root: &Value, flag_name: &str, required: bool, mount: bool) -> Node {
     let ty_str = schema_primary_type(schema, root, 0);
     let is_array = ty_str == Some("array");
     let is_bool = ty_str == Some("boolean");
     let desc = schema_description(schema, root, 0);
 
-    if is_bool && !required {
+    // Mounted argv preserves absence, while a Nu switch defaults to false.
+    if mount && is_bool && !required {
         let mut f = Node::new("flag").arg(format!("--{flag_name}"));
         if let Some(h) = desc {
             f = f.prop("help", h);
@@ -1132,6 +1139,7 @@ mod tests {
             "required": ["query"],
             "properties": {
                 "query": { "type": "string", "description": "Search text" },
+                "active": { "type": "boolean" },
                 "limit": { "type": "integer" },
                 "mode": { "type": "string", "enum": ["exact", "fuzzy"] }
             }
@@ -1178,6 +1186,7 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("search-pages"));
+        assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         assert!(out.mcp.contains("transport \"stdio\""));
         assert!(
             out.mcp
@@ -1194,6 +1203,7 @@ mod tests {
         )
         .unwrap();
         assert!(mounted.schemas.is_empty());
+        assert!(mounted.spec.contains(r#"flag "--active""#));
         assert!(!mounted.spec.contains("schemas/"));
         let mounted_parsed: usage::Spec = mounted.spec.parse().expect("self-contained mount KDL");
         assert!(mounted_parsed.cmd.subcommands.contains_key("search-pages"));

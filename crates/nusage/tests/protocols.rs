@@ -1450,6 +1450,14 @@ let pos = (nus rpc-prepare {{
     body: {{a: null, b: [1 null 3]}}
     body_index: 1
 }} | get params)
+let pos_left_out = (nus rpc-prepare {{
+    service: "rpc"
+    transport: "http"
+    endpoint: "http://127.0.0.1:1/rpc"
+    method: "pos/call"
+    param_structure: "by-position"
+    param_list: [null "x" false null null]
+}} | get params)
 let named = (nus rpc-prepare {{
     service: "rpc"
     transport: "http"
@@ -1479,6 +1487,7 @@ let grpc_stream_list = (nus grpc-prepare {{
 }} | get payload_json | from json)
 {{
     pos: $pos
+    pos_left_out: $pos_left_out
     named: $named
     grpc_stream_table: $grpc_stream_table
     grpc_stream_list: $grpc_stream_list
@@ -1503,6 +1512,10 @@ let grpc_stream_list = (nus grpc-prepare {{
     assert_eq!(
         parsed["pos"],
         serde_json::json!([null, { "a": null, "b": [1, null, 3] }, "tail"])
+    );
+    assert_eq!(
+        parsed["pos_left_out"],
+        serde_json::json!([null, "x", false])
     );
     assert_eq!(
         parsed["named"],

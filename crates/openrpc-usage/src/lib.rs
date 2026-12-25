@@ -635,21 +635,6 @@ fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) ->
     let effective = resolve_local_def(schema, schema);
     let ty_str = schema_primary_type(effective, schema);
     let is_array = ty_str == Some("array");
-    let is_bool = ty_str == Some("boolean");
-
-    if is_bool && !cd.required {
-        let mut f = Node::new("flag").arg(format!("--{flag_name}"));
-        if let Some(h) = cd
-            .summary
-            .as_deref()
-            .or(cd.description.as_deref())
-            .map(one_line)
-            .filter(|s| !s.is_empty())
-        {
-            f = f.prop("help", h);
-        }
-        return f;
-    }
 
     let placeholder = flag_name.replace('-', "_");
     let item_ty = if is_array {
@@ -1131,6 +1116,7 @@ mod tests {
                     "summary": "Send a prompt turn to an active ACP session",
                     "paramStructure": "by-name",
                     "params": [
+                        { "name": "active", "schema": { "type": "boolean" } },
                         {
                             "name": "sessionId",
                             "required": true,
@@ -1179,6 +1165,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("openrpc-usage-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("schemas")).unwrap();
         let spec_path = dir.join("acp.usage.kdl");
+        assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         std::fs::write(&spec_path, &out.spec).unwrap();
         for (rel, schema) in &out.schemas {
             std::fs::write(dir.join(rel), serde_json::to_string_pretty(schema).unwrap()).unwrap();

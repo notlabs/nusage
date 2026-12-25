@@ -440,11 +440,6 @@ fn proto_field_flag(field: &FieldDescriptor, flag_name: &str) -> Node {
     let help = source_comment_line(&field.parent_file(), field.path())
         .unwrap_or_else(|| format!("Protobuf field {}", field.name()));
     let is_list = field.is_list();
-    if !is_list && matches!(field.kind(), Kind::Bool) {
-        return Node::new("flag")
-            .arg(format!("--{flag_name}"))
-            .prop("help", help);
-    }
     let placeholder = flag_name.replace('-', "_");
     let ty_annot = match field.kind() {
         Kind::Int32
@@ -826,12 +821,12 @@ mod tests {
                     ..Default::default()
                 },
                 FieldDescriptorProto {
-                    name: Some("by_slug".into()),
+                    name: Some("all".into()),
                     number: Some(2),
                     label: Some(Label::Optional as i32),
-                    r#type: Some(Type::String as i32),
+                    r#type: Some(Type::Bool as i32),
                     oneof_index: Some(0),
-                    json_name: Some("bySlug".into()),
+                    json_name: Some("all".into()),
                     ..Default::default()
                 },
                 FieldDescriptorProto {
@@ -1039,8 +1034,12 @@ mod tests {
 
         // Oneof emits Usage mutually-exclusive flag group, skipping synthetic proto3 optional.
         assert!(
+            out.spec.contains("group \"target\" \"--by-id\" \"--all\""),
+            "{}",
             out.spec
-                .contains("group \"target\" \"--by-id\" \"--by-slug\""),
+        );
+        assert!(
+            out.spec.contains(r#"flag (bool)"--all <all>""#),
             "{}",
             out.spec
         );
