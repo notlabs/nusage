@@ -18,7 +18,6 @@ use nusage_spec::EffectKind;
 
 use crate::check::{ENGINE, STD_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
-pub use errors::{check_script_errors, check_script_errors_with_header};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
 
 /// Explicit pipeline input association: distinguishes an absent pipeline input from a supplied finite `null` value (`nusage.tonto`: *"A finite input can itself be null.
@@ -1057,7 +1056,6 @@ pub struct StaticScriptCheck<'a> {
     pub check_closed_usage: bool,
     pub extra_usage: &'a crate::UsageCheckFields,
     pub output_handlers: Vec<Option<String>>,
-    pub collect_calls: bool,
 }
 
 /// Combined results from a single-pass static analysis over one shared `ParsedProgram`.
@@ -1066,10 +1064,9 @@ pub struct StaticScriptAnalysis {
     pub syntax_errors: Vec<crate::ScriptCheckError>,
     pub error_diagnostics: Vec<PlanDiagnostic>,
     pub handler_exits: Vec<(Option<String>, Vec<ExitReturn>)>,
-    pub script_calls: Vec<crate::ScriptCall>,
 }
 
-/// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks, per-handler exit-return collection, and optional script-call extraction.
+/// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks and per-handler exit-return collection.
 pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysis {
     let engine = build_engine(req.file, req.nu_lib_dirs);
     let prog = parse_program_inner(
@@ -1095,31 +1092,11 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
             handler_exits.push((handler.clone(), exits));
         }
     }
-    let script_calls = if req.collect_calls {
-        crate::calls::script_calls_in_block(
-            &prog.working_set,
-            &prog.root_block,
-            &prog.orig_source,
-            prog.base_offset + prog.preamble_len,
-        )
-    } else {
-        Vec::new()
-    };
     StaticScriptAnalysis {
         syntax_errors,
         error_diagnostics,
         handler_exits,
-        script_calls,
     }
-}
-
-/// Extract script calls using explicit `NU_LIB_DIRS` instead of ambient process environment variables.
-pub fn script_calls_with_lib_dirs(
-    source: &str,
-    file: &Path,
-    nu_lib_dirs: &[PathBuf],
-) -> Vec<crate::ScriptCall> {
-    crate::calls::script_calls_with_lib_dirs(source, file, nu_lib_dirs)
 }
 
 fn check_program_syntax(
@@ -1129,7 +1106,7 @@ fn check_program_syntax(
     extra_usage: &crate::UsageCheckFields,
 ) -> Vec<crate::ScriptCheckError> {
     use nu_protocol::Type;
-    use nu_protocol::ast::{CellPath, Expr, Expression, PathMember, Traverse};
+    use nu_protocol::ast::{Expr, PathMember};
 
     let working_set = &prog.working_set;
     let content_start = prog.base_offset + prog.preamble_len;
@@ -1143,6 +1120,12 @@ fn check_program_syntax(
         {
             continue;
         }
+        let message = match err {
+            nu_protocol::ParseError::ModuleNotFound(_, name) => {
+                format!("Module `{name}` not found.")
+            }
+            _ => err.to_string(),
+        };
         if let Some(origin) = working_set.find_file_by_span(span)
             && origin.covered_span.start != prog.base_offset
         {
@@ -1158,13 +1141,13 @@ fn check_program_syntax(
             errors.push(crate::ScriptCheckError {
                 line: 1,
                 code: "nu_parse_error",
-                message: format!("{}:{imp_line}: {err}", origin.name),
+                message: format!("{}:{imp_line}: {message}", origin.name),
             });
         } else {
             errors.push(crate::ScriptCheckError {
                 line: prog.line_of(span),
                 code: "nu_parse_error",
-                message: err.to_string(),
+                message,
             });
         }
     }
@@ -1210,93 +1193,10 @@ fn check_program_syntax(
         }
     }
 
-    fn alias_path(
-        ws: &StateWorkingSet<'_>,
-        expr: &Expression,
-        aliases: &BTreeMap<VarId, CellPath>,
-    ) -> Option<CellPath> {
-        match &expr.expr {
-            Expr::Block(id) | Expr::Subexpression(id) => {
-                let [pipe] = ws.get_block(*id).pipelines.as_slice() else {
-                    return None;
-                };
-                let [element] = pipe.elements.as_slice() else {
-                    return None;
-                };
-                alias_path(ws, &element.expr, aliases)
-            }
-            Expr::Collect(_, expr) => alias_path(ws, expr, aliases),
-            Expr::Var(id) => aliases.get(id).cloned(),
-            Expr::FullCellPath(path) => {
-                let mut base = alias_path(ws, &path.head, aliases)?;
-                base.members.extend_from_slice(&path.tail);
-                Some(base)
-            }
-            _ => None,
-        }
-    }
-
-    fn declaration_path(path: &mut CellPath) {
-        let names = match path.members.first() {
-            Some(PathMember::String { val, .. }) if val == "clauses" => 4,
-            Some(PathMember::String { val, .. }) if matches!(val.as_str(), "args" | "flags") => 2,
-            _ => 1,
-        };
-        if let Some((index, _)) = path
-            .members
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| matches!(part, PathMember::String { .. }))
-            .nth(names - 1)
-        {
-            path.members.truncate(index + 1);
-        }
-    }
-
-    fn collect_reads(
-        ws: &StateWorkingSet<'_>,
-        body: &Block,
-        usage: VarId,
-    ) -> Vec<(CellPath, Span)> {
-        let mut aliases = BTreeMap::from([(usage, CellPath::empty())]);
-        let mut nodes = Vec::new();
-        body.flat_map(
-            ws,
-            &|expr| match &expr.expr {
-                Expr::Call(call) if ws.get_decl(call.decl_id).name() == "let" => vec![&expr.expr],
-                Expr::FullCellPath(_) => vec![&expr.expr],
-                _ => Vec::new(),
-            },
-            &mut nodes,
-        );
-        let mut reads = Vec::new();
-        for expr in nodes {
-            if let Expr::Call(call) = expr {
-                let mut args = call.positional_iter();
-                if let Some(id) = args.next().and_then(Expression::as_var)
-                    && let Some(path) = args.next().and_then(|expr| alias_path(ws, expr, &aliases))
-                {
-                    aliases.insert(id, path);
-                }
-            } else if let Expr::FullCellPath(path) = expr
-                && let Some(mut parts) = alias_path(ws, &path.head, &aliases)
-            {
-                let base_len = parts.members.len();
-                parts.members.extend_from_slice(&path.tail);
-                declaration_path(&mut parts);
-                if parts.members.len() > base_len {
-                    let span = parts.members.last().unwrap().span();
-                    reads.push((parts, span));
-                }
-            }
-        }
-        reads
-    }
-
     if let Some((usage_vid, usage_ty)) = usage_binding {
         let mut user_block = Block::new();
         user_block.pipelines = user_pipelines;
-        let mut reads = collect_reads(working_set, &user_block, usage_vid);
+        let mut reads = crate::check::handler_reads(working_set, &user_block, usage_vid);
 
         if let Some(main_id) = working_set.find_decl(b"main") {
             let decl = working_set.get_decl(main_id);
@@ -1314,7 +1214,11 @@ fn check_program_syntax(
                     .span
                     .is_some_and(|s| s.start >= content_start && prog.line_of(s) > 1)
                 {
-                    reads.extend(collect_reads(working_set, main_block, param_vid));
+                    reads.extend(crate::check::handler_reads(
+                        working_set,
+                        main_block,
+                        param_vid,
+                    ));
                 }
             }
         }
@@ -2077,7 +1981,7 @@ mod input_type_tests {
         let mut catalog = EffectCatalog::with_defaults();
         catalog.insert_errors(&["gate", "check"], &["Missing"]);
         let prelude = "let usage: record<cmd: list<string>, args: record<id: int>, flags: record<>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
-        let header = "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\nlet _ = $usage.args.typo\nmatch (gate check) {\n  { _tag: \"Ok\", value: $v } => $v\n}\n./helper.nu\n42\n";
+        let header = "#!/usr/bin/env nus\n#USAGE arg (int)\"<id>\"\nlet _ = $usage.args.typo\nmatch (gate check) {\n  { _tag: \"Ok\", value: $v } => $v\n}\n42\n";
         let parse_src = format!("{prelude}\n{}", header.split_once('\n').unwrap().1);
         let result = analyze_script_static(&StaticScriptCheck {
             parse_source: &parse_src,
@@ -2089,7 +1993,6 @@ mod input_type_tests {
             check_closed_usage: true,
             extra_usage: &crate::UsageCheckFields::default(),
             output_handlers: vec![None],
-            collect_calls: true,
         });
         assert!(
             result
@@ -2116,14 +2019,6 @@ mod input_type_tests {
                 .any(|e| e.ty == nu_protocol::Type::Int),
             "expected int exit return: {:?}",
             result.handler_exits
-        );
-        assert!(
-            result
-                .script_calls
-                .iter()
-                .any(|c| matches!(c, crate::ScriptCall::External { head, .. } if head.text == "./helper.nu")),
-            "expected ./helper.nu call: {:?}",
-            result.script_calls
         );
     }
 }

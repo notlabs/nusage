@@ -127,22 +127,17 @@ struct Document {
 struct PendingRequest {
     method: String,
     uri: Option<String>,
-    previous_result_id: Option<String>,
 }
 
 #[derive(Default)]
 struct State {
     documents: HashMap<String, Document>,
-    /// The editor's requests Nushell has yet to answer, by id: their method, document, and optional delta baseline id.
+    /// The editor's requests Nushell has yet to answer, by id: their method and document.
     pending: HashMap<String, PendingRequest>,
     /// Precomputed `nus` code actions waiting to be merged if `nu --lsp` also supports `textDocument/codeAction`.
     pending_code_actions: HashMap<String, Vec<Json>>,
     /// What Nushell last said of each document, as the editor is to see it.
     diagnostics: HashMap<String, Vec<Json>>,
-    /// Normalized Nu pull-diagnostic baselines keyed by `(uri, result_id)` so `unchanged` replies never lose cached Nu diagnostics.
-    diagnostic_baselines: HashMap<(String, String), Vec<Json>>,
-    /// Unfiltered semantic tokens data last returned by `nu --lsp` keyed by `(uri, result_id)` (for `full/delta`).
-    raw_semantic_tokens: HashMap<(String, String), Vec<u64>>,
     /// How a position counts characters on a line, as Nushell agreed with the editor.
     encoding: Encoding,
     /// Error-catalog spec paths passed via `nus lsp --spec`.
@@ -153,8 +148,6 @@ struct State {
     workspace_roots: Vec<PathBuf>,
     /// Whether `nu --lsp` advertised `codeActionProvider`.
     nu_supports_code_action: bool,
-    /// Whether `nu --lsp` advertised `diagnosticProvider`.
-    nu_supports_pull_diagnostics: bool,
     /// Memoized sibling script specs, bindings, and loaded spec catalogs.
     cache: Arc<Mutex<AnalysisCache>>,
     /// Single-entry cache for trailing-`.` handler completion at `(uri, text_hash, offset)`.
@@ -375,7 +368,7 @@ impl State {
         out
     }
 
-    fn prepare_editor_message(&mut self, mut message: Json) -> EditorStep {
+    fn prepare_editor_message(&mut self, message: Json) -> EditorStep {
         let method = message
             .get("method")
             .and_then(Json::as_str)
@@ -395,14 +388,8 @@ impl State {
         if let Some(id) = message.get("id").cloned() {
             if method == "initialize" {
                 self.capture_initialize_params(&message);
-                self.pending.insert(
-                    id.to_string(),
-                    PendingRequest {
-                        method,
-                        uri,
-                        previous_result_id: None,
-                    },
-                );
+                self.pending
+                    .insert(id.to_string(), PendingRequest { method, uri });
                 return EditorStep::Immediate(Routed {
                     to_nu: vec![message],
                     to_editor: Vec::new(),
@@ -421,107 +408,11 @@ impl State {
                 if !actions.is_empty() {
                     self.pending_code_actions.insert(id.to_string(), actions);
                 }
-                self.pending.insert(
-                    id.to_string(),
-                    PendingRequest {
-                        method,
-                        uri,
-                        previous_result_id: None,
-                    },
-                );
+                self.pending
+                    .insert(id.to_string(), PendingRequest { method, uri });
                 return EditorStep::Immediate(Routed {
                     to_nu: vec![message],
                     to_editor: Vec::new(),
-                });
-            }
-            if method == "textDocument/diagnostic"
-                && let Some(uri_str) = uri.as_deref()
-            {
-                if !self.nu_supports_pull_diagnostics {
-                    let items = self.current_diagnostics(uri_str);
-                    return EditorStep::Immediate(Routed {
-                        to_nu: Vec::new(),
-                        to_editor: vec![json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {"kind": "full", "items": items},
-                        })],
-                    });
-                }
-                let mut previous_result_id = message
-                    .pointer("/params/previousResultId")
-                    .and_then(Json::as_str)
-                    .map(str::to_string);
-                if let Some(ref rid) = previous_result_id
-                    && !self
-                        .diagnostic_baselines
-                        .contains_key(&(uri_str.to_string(), rid.clone()))
-                {
-                    // Fall back to a full upstream report whenever we lack the baseline for `previousResultId`.
-                    if let Some(params) = message.get_mut("params").and_then(Json::as_object_mut) {
-                        params.remove("previousResultId");
-                    }
-                    previous_result_id = None;
-                }
-                self.pending.insert(
-                    id.to_string(),
-                    PendingRequest {
-                        method,
-                        uri,
-                        previous_result_id,
-                    },
-                );
-                return EditorStep::Immediate(Routed {
-                    to_nu: vec![message],
-                    to_editor: Vec::new(),
-                });
-            }
-            if method == "textDocument/semanticTokens/full/delta"
-                && let Some(uri_str) = uri.as_deref()
-            {
-                let mut previous_result_id = message
-                    .pointer("/params/previousResultId")
-                    .and_then(Json::as_str)
-                    .map(str::to_string);
-                let mut forwarded_method = method;
-                if self.analysed(uri_str).is_some()
-                    && previous_result_id.as_ref().is_none_or(|rid| {
-                        !self
-                            .raw_semantic_tokens
-                            .contains_key(&(uri_str.to_string(), rid.clone()))
-                    })
-                {
-                    if let Some(params) = message.get_mut("params").and_then(Json::as_object_mut) {
-                        params.remove("previousResultId");
-                    }
-                    message["method"] = Json::String("textDocument/semanticTokens/full".into());
-                    forwarded_method = "textDocument/semanticTokens/full".into();
-                    previous_result_id = None;
-                }
-                self.pending.insert(
-                    id.to_string(),
-                    PendingRequest {
-                        method: forwarded_method,
-                        uri,
-                        previous_result_id,
-                    },
-                );
-                return EditorStep::Immediate(Routed {
-                    to_nu: vec![message],
-                    to_editor: Vec::new(),
-                });
-            }
-            if method == "textDocument/semanticTokens/range"
-                && let Some(uri_str) = uri.as_deref()
-                && self.analysed(uri_str).is_some()
-                && message
-                    .pointer("/params/range/end/line")
-                    .and_then(Json::as_u64)
-                    == Some(0)
-            {
-                return EditorStep::Immediate(Routed {
-                    to_nu: Vec::new(),
-                    to_editor: vec![json!({"jsonrpc": "2.0", "id": id, "result": {"data": []}})],
                 });
             }
             let on_line_0 = message
@@ -571,14 +462,8 @@ impl State {
                     });
                 }
             }
-            self.pending.insert(
-                id.to_string(),
-                PendingRequest {
-                    method,
-                    uri,
-                    previous_result_id: None,
-                },
-            );
+            self.pending
+                .insert(id.to_string(), PendingRequest { method, uri });
             return EditorStep::Immediate(Routed {
                 to_nu: vec![message],
                 to_editor: Vec::new(),
@@ -697,8 +582,6 @@ impl State {
                     && let Some(document) = self.documents.remove(uri_str)
                 {
                     self.diagnostics.remove(uri_str);
-                    self.diagnostic_baselines.retain(|(u, _), _| u != uri_str);
-                    self.raw_semantic_tokens.retain(|(u, _), _| u != uri_str);
                     self.dot_completion_cache = None;
                     let mut early_to_editor = Vec::new();
                     if document.analysis.is_some() || self.has_handler(&document.path) {
@@ -835,7 +718,6 @@ impl State {
                         PendingRequest {
                             method: "textDocument/completion".into(),
                             uri: Some(uri),
-                            previous_result_id: None,
                         },
                     );
                     Routed {
@@ -1083,12 +965,7 @@ impl State {
             // Nushell asking the editor.
             return Some(message);
         }
-        let Some(PendingRequest {
-            method,
-            uri,
-            previous_result_id,
-        }) = self.pending.remove(&id.to_string())
-        else {
+        let Some(PendingRequest { method, uri }) = self.pending.remove(&id.to_string()) else {
             return Some(message);
         };
         let extra_code_actions = self.pending_code_actions.remove(&id.to_string());
@@ -1120,19 +997,22 @@ impl State {
                 if !has_hover {
                     caps.insert("hoverProvider".into(), Json::Bool(true));
                 }
-                self.nu_supports_pull_diagnostics = caps
-                    .get("diagnosticProvider")
-                    .is_some_and(|v| !v.is_null() && *v != Json::Bool(false));
+                // Only advertise responses for which we can hide the synthetic prelude.
+                caps.remove("diagnosticProvider");
+                if let Some(tokens) = caps
+                    .get_mut("semanticTokensProvider")
+                    .and_then(Json::as_object_mut)
+                {
+                    tokens.remove("range");
+                    if tokens.get("full").is_some_and(Json::is_object) {
+                        tokens.insert("full".into(), Json::Bool(true));
+                    }
+                }
             }
             return Some(message);
         }
         if let Some(result) = message.get_mut("result") {
-            self.revise(
-                &method,
-                uri.as_deref(),
-                previous_result_id.as_deref(),
-                result,
-            );
+            self.revise(&method, uri.as_deref(), result);
             if method == "textDocument/codeAction"
                 && let Some(extra) = extra_code_actions
             {
@@ -1147,13 +1027,7 @@ impl State {
     }
 
     /// Nushell's answer to a request, with what it says of the prelude dropped or led to what the prelude stands for.
-    fn revise(
-        &mut self,
-        method: &str,
-        uri: Option<&str>,
-        previous_result_id: Option<&str>,
-        result: &mut Json,
-    ) {
+    fn revise(&mut self, method: &str, uri: Option<&str>, result: &mut Json) {
         let analysed = uri.is_some_and(|uri| self.analysed(uri).is_some());
         match method {
             "textDocument/definition"
@@ -1193,78 +1067,8 @@ impl State {
                 }
             }
             "textDocument/semanticTokens/full" => {
-                if analysed
-                    && let Some(uri) = uri
-                    && result.get("data").is_some()
-                {
-                    let rid = result
-                        .get("resultId")
-                        .and_then(Json::as_str)
-                        .map(str::to_string);
-                    let data = result.get_mut("data").expect("checked");
-                    let raw = parse_u64_array(data);
-                    let filtered = tokens_after_line_0_slice(&raw);
-                    *data = Json::from(filtered);
-                    if let Some(rid) = rid {
-                        self.store_semantic_token_baseline(uri, &rid, raw);
-                    }
-                }
-            }
-            "textDocument/semanticTokens/range" => {
                 if analysed && let Some(data) = result.get_mut("data") {
                     *data = Json::from(tokens_after_line_0(data));
-                }
-            }
-            "textDocument/semanticTokens/full/delta" => {
-                if analysed && let Some(uri) = uri {
-                    if result.get("data").is_some() {
-                        let rid = result
-                            .get("resultId")
-                            .and_then(Json::as_str)
-                            .map(str::to_string);
-                        let data = result.get_mut("data").expect("checked");
-                        let raw = parse_u64_array(data);
-                        let filtered = tokens_after_line_0_slice(&raw);
-                        *data = Json::from(filtered);
-                        if let Some(rid) = rid {
-                            self.store_semantic_token_baseline(uri, &rid, raw);
-                        }
-                    } else if let Some(edits) = result.get("edits").and_then(Json::as_array) {
-                        let mut raw = previous_result_id
-                            .and_then(|rid| {
-                                self.raw_semantic_tokens
-                                    .get(&(uri.to_string(), rid.to_string()))
-                                    .cloned()
-                            })
-                            .unwrap_or_default();
-                        apply_semantic_token_edits(&mut raw, edits);
-                        let filtered = tokens_after_line_0_slice(&raw);
-                        let mut obj = serde_json::Map::new();
-                        if let Some(result_id) = result.get("resultId").cloned() {
-                            if let Some(rid) = result_id.as_str() {
-                                self.store_semantic_token_baseline(uri, rid, raw);
-                            }
-                            obj.insert("resultId".into(), result_id);
-                        }
-                        obj.insert("data".into(), Json::from(filtered));
-                        *result = Json::Object(obj);
-                    }
-                }
-            }
-            "textDocument/diagnostic" => {
-                if let Some(uri) = uri {
-                    self.revise_diagnostic_report(uri, result, previous_result_id);
-                }
-                if let Some(related) = result
-                    .get_mut("relatedDocuments")
-                    .and_then(Json::as_object_mut)
-                {
-                    let rel_uris: Vec<String> = related.keys().cloned().collect();
-                    for rel_uri in rel_uris {
-                        if let Some(report) = related.get_mut(&rel_uri) {
-                            self.revise_diagnostic_report(&rel_uri, report, None);
-                        }
-                    }
                 }
             }
             "textDocument/rename" => {
@@ -1298,89 +1102,6 @@ impl State {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn store_diagnostic_baseline(&mut self, uri: &str, result_id: &str, items: Vec<Json>) {
-        // Keep only the latest baselines per URI so the map stays bounded.
-        if self
-            .diagnostic_baselines
-            .keys()
-            .filter(|(u, _)| u == uri)
-            .count()
-            >= 8
-        {
-            self.diagnostic_baselines.retain(|(u, _), _| u != uri);
-        }
-        self.diagnostic_baselines
-            .insert((uri.to_string(), result_id.to_string()), items);
-    }
-
-    fn store_semantic_token_baseline(&mut self, uri: &str, result_id: &str, data: Vec<u64>) {
-        if self
-            .raw_semantic_tokens
-            .keys()
-            .filter(|(u, _)| u == uri)
-            .count()
-            >= 8
-        {
-            self.raw_semantic_tokens.retain(|(u, _), _| u != uri);
-        }
-        self.raw_semantic_tokens
-            .insert((uri.to_string(), result_id.to_string()), data);
-    }
-
-    fn revise_diagnostic_report(
-        &mut self,
-        uri: &str,
-        report: &mut Json,
-        req_previous_result_id: Option<&str>,
-    ) {
-        let Some(document) = self.documents.get(uri) else {
-            return;
-        };
-        if document.analysis.is_none() && !self.has_handler(&document.path) {
-            return;
-        }
-        let kind = report.get("kind").and_then(Json::as_str);
-        let result_id = report
-            .get("resultId")
-            .and_then(Json::as_str)
-            .map(str::to_string);
-        if kind == Some("full")
-            && let Some(items) = report.get("items").and_then(Json::as_array).cloned()
-        {
-            let normalized = normalize_nu_diagnostics(document, items, self.encoding);
-            self.diagnostics.insert(uri.to_string(), normalized.clone());
-            if let Some(ref rid) = result_id {
-                self.store_diagnostic_baseline(uri, rid, normalized);
-            }
-        } else if kind == Some("unchanged") {
-            let baseline = result_id
-                .as_deref()
-                .and_then(|rid| {
-                    self.diagnostic_baselines
-                        .get(&(uri.to_string(), rid.to_string()))
-                        .cloned()
-                })
-                .or_else(|| {
-                    req_previous_result_id.and_then(|rid| {
-                        self.diagnostic_baselines
-                            .get(&(uri.to_string(), rid.to_string()))
-                            .cloned()
-                    })
-                });
-            if let Some(baseline) = baseline {
-                self.diagnostics.insert(uri.to_string(), baseline.clone());
-                if let Some(ref rid) = result_id {
-                    self.store_diagnostic_baseline(uri, rid, baseline);
-                }
-            }
-        }
-        let merged = self.current_diagnostics(uri);
-        if let Some(obj) = report.as_object_mut() {
-            obj.insert("kind".into(), Json::String("full".into()));
-            obj.insert("items".into(), Json::Array(merged));
         }
     }
 
@@ -1808,25 +1529,6 @@ fn parse_u64_array(data: &Json) -> Vec<u64> {
         .unwrap_or_default()
 }
 
-fn apply_semantic_token_edits(raw: &mut Vec<u64>, edits: &[Json]) {
-    let mut parsed: Vec<(usize, usize, Vec<u64>)> = edits
-        .iter()
-        .filter_map(|edit| {
-            let start = edit.get("start")?.as_u64()? as usize;
-            let delete_count = edit.get("deleteCount")?.as_u64()? as usize;
-            let data = edit.get("data").map(parse_u64_array).unwrap_or_default();
-            Some((start, delete_count, data))
-        })
-        .collect();
-    // Apply from highest `start` to lowest so earlier indices stay valid across multiple edits.
-    parsed.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (start, delete_count, data) in parsed {
-        let clamped_start = start.min(raw.len());
-        let clamped_end = clamped_start.saturating_add(delete_count).min(raw.len());
-        raw.splice(clamped_start..clamped_end, data);
-    }
-}
-
 /// Semantic tokens without those on line 0.
 /// Each token is five numbers, its line and start counted from the token before it, so the first one kept counts its line afresh.
 fn tokens_after_line_0(data: &Json) -> Vec<u64> {
@@ -2222,7 +1924,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_tokens_range_delta_and_pull_diagnostics_filter_line_0() {
+    fn advertise_only_full_semantic_tokens_and_filter_line_0() {
         let mut state = State::default();
         let path = std::env::temp_dir().join("nusage-lsp-tokens.nu");
         let uri = file_uri(&path);
@@ -2234,7 +1936,8 @@ mod tests {
             .nu_says(json!({
                 "jsonrpc": "2.0",
                 "id": 0,
-                "result": {"capabilities": {"hoverProvider": true}}
+                "result": {"capabilities": {"hoverProvider": true, "diagnosticProvider": {},
+                    "semanticTokensProvider": {"legend": {}, "range": true, "full": {"delta": true}}}}
             }))
             .unwrap();
         assert_eq!(
@@ -2242,41 +1945,16 @@ mod tests {
             json!({"codeActionKinds": ["quickfix"]})
         );
 
+        let caps = &init_resp["result"]["capabilities"];
+        assert!(caps.get("diagnosticProvider").is_none());
+        assert_eq!(
+            caps["semanticTokensProvider"],
+            json!({"legend": {}, "full": true})
+        );
         state.editor_says(json!({"method": "textDocument/didOpen", "params": {
             "textDocument": {"uri": uri, "languageId": "nushell", "version": 1, "text": src}
         }}));
 
-        // Range solely on line 0 is answered directly with empty tokens.
-        let r0 = state.editor_says(json!({
-            "id": 10,
-            "method": "textDocument/semanticTokens/range",
-            "params": {
-                "textDocument": {"uri": uri},
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}
-            }
-        }));
-        assert!(r0.to_nu.is_empty());
-        assert_eq!(r0.to_editor[0]["result"], json!({"data": []}));
-
-        // Range spanning lines 0..2 strips line-0 tokens from `nu --lsp`'s response.
-        state.editor_says(json!({
-            "id": 11,
-            "method": "textDocument/semanticTokens/range",
-            "params": {
-                "textDocument": {"uri": uri},
-                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 5}}
-            }
-        }));
-        let range_resp = state
-            .nu_says(json!({
-                "jsonrpc": "2.0",
-                "id": 11,
-                "result": {"data": [0, 2, 3, 0, 0, 2, 4, 2, 0, 0]}
-            }))
-            .unwrap();
-        assert_eq!(range_resp["result"]["data"], json!([2, 4, 2, 0, 0]));
-
-        // Full + full/delta: delta edits apply against raw tokens and return line-0-stripped data.
         state.editor_says(json!({
             "id": 12,
             "method": "textDocument/semanticTokens/full",
@@ -2290,57 +1968,6 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(full_resp["result"]["data"], json!([2, 4, 2, 0, 0]));
-
-        state.editor_says(json!({
-            "id": 13,
-            "method": "textDocument/semanticTokens/full/delta",
-            "params": {"textDocument": {"uri": uri}, "previousResultId": "1"}
-        }));
-        let delta_resp = state
-            .nu_says(json!({
-                "jsonrpc": "2.0",
-                "id": 13,
-                "result": {
-                    "resultId": "2",
-                    "edits": [{"start": 5, "deleteCount": 5, "data": [2, 6, 5, 0, 0]}]
-                }
-            }))
-            .unwrap();
-        assert_eq!(delta_resp["result"]["resultId"], json!("2"));
-        assert_eq!(delta_resp["result"]["data"], json!([2, 6, 5, 0, 0]));
-
-        // Pull diagnostics when `nu --lsp` does not advertise `diagnosticProvider`.
-        let pull = state.editor_says(json!({
-            "id": 14,
-            "method": "textDocument/diagnostic",
-            "params": {"textDocument": {"uri": uri}}
-        }));
-        assert!(pull.to_nu.is_empty());
-        assert_eq!(pull.to_editor[0]["result"]["kind"], json!("full"));
-
-        // Pull diagnostics response from `nu --lsp`: drops line-0 non-error hints and merges `nus` diagnostics.
-        state.nu_supports_pull_diagnostics = true;
-        state.editor_says(json!({
-            "id": 15,
-            "method": "textDocument/diagnostic",
-            "params": {"textDocument": {"uri": uri}}
-        }));
-        let pull_nu = state
-            .nu_says(json!({
-                "jsonrpc": "2.0",
-                "id": 15,
-                "result": {
-                    "kind": "full",
-                    "items": [
-                        {"range": {"start": {"line": 0, "character": 50}, "end": {"line": 0, "character": 60}}, "severity": 4, "message": "unused __nus_mise"},
-                        {"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 5}}, "severity": 1, "message": "real error"}
-                    ]
-                }
-            }))
-            .unwrap();
-        let items = pull_nu["result"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0]["message"], json!("real error"));
     }
 
     #[test]
@@ -2409,82 +2036,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn pull_diagnostic_baselines_preserve_cached_nu_diags_on_unchanged_and_fallback_when_missing() {
-        let mut state = State {
-            nu_supports_pull_diagnostics: true,
-            ..State::default()
-        };
-        let path = std::env::temp_dir().join("nusage-lsp-diag-baseline.nu");
-        let uri = file_uri(&path);
-        let src = "#!/usr/bin/env nus\n#USAGE arg \"<x>\"\n$usage.args.x\n";
-
-        state.editor_says(json!({"method": "textDocument/didOpen", "params": {
-            "textDocument": {"uri": uri, "languageId": "nushell", "version": 1, "text": src}
-        }}));
-
-        // 1. Upstream returns full report with `resultId = "diag-1"`.
-        state.editor_says(json!({
-            "id": 20,
-            "method": "textDocument/diagnostic",
-            "params": {"textDocument": {"uri": uri}}
-        }));
-        let full = state
-            .nu_says(json!({
-                "jsonrpc": "2.0",
-                "id": 20,
-                "result": {
-                    "kind": "full",
-                    "resultId": "diag-1",
-                    "items": [{"range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 5}}, "severity": 1, "message": "nu diag"}]
-                }
-            }))
-            .unwrap();
-        assert_eq!(full["result"]["items"].as_array().unwrap().len(), 1);
-
-        // 2. A didChange clears push-cache `self.diagnostics`, but `diagnostic_baselines` retains `"diag-1"`.
-        state.editor_says(json!({"method": "textDocument/didChange", "params": {
-            "textDocument": {"uri": uri, "version": 2},
-            "contentChanges": [{"text": src}]
-        }}));
-        let req_known = state.editor_says(json!({
-            "id": 21,
-            "method": "textDocument/diagnostic",
-            "params": {"textDocument": {"uri": uri}, "previousResultId": "diag-1"}
-        }));
-        assert_eq!(
-            req_known.to_nu[0]["params"]["previousResultId"],
-            json!("diag-1")
-        );
-        let unchanged = state
-            .nu_says(json!({
-                "jsonrpc": "2.0",
-                "id": 21,
-                "result": {"kind": "unchanged", "resultId": "diag-1"}
-            }))
-            .unwrap();
-        let items = unchanged["result"]["items"].as_array().unwrap();
-        assert_eq!(
-            items.len(),
-            1,
-            "cached nu diag must not be dropped: {items:?}"
-        );
-        assert_eq!(items[0]["message"], json!("nu diag"));
-
-        // 3. Unknown `previousResultId` strips `previousResultId` so upstream returns full results.
-        let req_missing = state.editor_says(json!({
-            "id": 22,
-            "method": "textDocument/diagnostic",
-            "params": {"textDocument": {"uri": uri}, "previousResultId": "missing-id"}
-        }));
-        assert!(
-            req_missing.to_nu[0]["params"]
-                .get("previousResultId")
-                .is_none(),
-            "missing baseline must fall back to full request: {:?}",
-            req_missing.to_nu[0]
-        );
     }
 }

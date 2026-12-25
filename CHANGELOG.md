@@ -55,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus check` names the missing module when a `use` fails.
+- `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
+- `nus check` counts a `nothing` return for a `try` without `catch` whose block only an error can end.
+- `nus check` no longer rejects a returned record or table for fields added after its `mut` declaration, also inside a loop or through another variable.
 - `nus rpc stream --jsonl` keeps notifications in order even when the server sends them faster than the reader can consume them.
 - `nus rpc wait-event` reports a closed connection as soon as the server exits, after checking queued events.
 - A bridge counts idle time from the end of the last active request, so long tool calls and WebSocket receives can finish.

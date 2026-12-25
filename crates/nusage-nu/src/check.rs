@@ -154,7 +154,8 @@ impl Handler {
 
 /// Read a handler module without evaluating it.
 /// Public names belong to Usage and private definitions remain ordinary Nu helpers.
-pub fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
+#[cfg(test)]
+fn handlers(file: &Path, source: &str) -> Result<BTreeMap<String, Handler>, SyntaxError> {
     handlers_with_texts(file, source, &Texts::new())
 }
 
@@ -323,7 +324,11 @@ fn declaration_path(path: &mut CellPath) {
     }
 }
 
-fn handler_reads(ws: &StateWorkingSet<'_>, body: &Block, usage: VarId) -> Vec<(CellPath, Span)> {
+pub(crate) fn handler_reads(
+    ws: &StateWorkingSet<'_>,
+    body: &Block,
+    usage: VarId,
+) -> Vec<(CellPath, Span)> {
     let mut aliases = BTreeMap::from([(usage, CellPath::empty())]);
     let mut nodes = Vec::new();
     body.flat_map(
@@ -621,7 +626,8 @@ pub struct ScriptBindings {
     pub captures_mise: bool,
 }
 
-pub fn script_bindings(source: &str) -> ScriptBindings {
+#[cfg(test)]
+fn script_bindings(source: &str) -> ScriptBindings {
     let mut working_set = StateWorkingSet::new(&ENGINE);
     let (block, mise) = parse_script(&mut working_set, None, source);
     bindings(&working_set, &block, mise)
@@ -737,191 +743,6 @@ pub struct UsageCheckFields {
     pub allow_external: bool,
     pub extra_args: Vec<String>,
     pub extra_flags: Vec<String>,
-}
-
-/// Parse a script with `nu_parser` (configuring `PWD`, `NU_LIB_DIRS`, `path self`, and attribute aliases) and report every Nu parse/type error, plus undeclared literal `$usage` field accesses when `check_closed_usage` is true.
-pub fn check_script_syntax(
-    source: &str,
-    file: Option<&Path>,
-    nu_lib_dirs: &[PathBuf],
-    has_synthetic_prelude: bool,
-    check_closed_usage: bool,
-    extra_usage: &UsageCheckFields,
-) -> Vec<ScriptCheckError> {
-    let mut engine_state = STD_ENGINE.clone();
-    let dir = file
-        .and_then(|f| f.parent())
-        .and_then(|d| std::path::absolute(d).ok())
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_default();
-    engine_state.add_env_var(
-        "PWD".into(),
-        Value::string(dir.to_string_lossy(), Span::unknown()),
-    );
-    let dirs: Vec<Value> = nu_lib_dirs
-        .iter()
-        .filter(|d| d.is_dir())
-        .map(|d| Value::string(d.to_string_lossy(), Span::unknown()))
-        .collect();
-    if !dirs.is_empty() {
-        engine_state.add_env_var("NU_LIB_DIRS".into(), Value::list(dirs, Span::unknown()));
-    }
-    let mut working_set = StateWorkingSet::new(&engine_state);
-    if let Some(path) = file {
-        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let _ = working_set.files.push(abs, Span::unknown());
-    }
-    let full_source = format!("{ATTR_PREAMBLE}{source}");
-    let base_offset = working_set.next_span_start();
-    let content_start = base_offset + ATTR_PREAMBLE.len();
-    let fname = file.map(|f| f.to_string_lossy().into_owned());
-    let root_block = nu_parser::parse(
-        &mut working_set,
-        fname.as_deref(),
-        full_source.as_bytes(),
-        false,
-    );
-
-    let line_of = |span: Span| -> usize {
-        if span.start >= content_start {
-            let rel = (span.start - content_start).min(source.len());
-            source[..rel].matches('\n').count() + 1
-        } else {
-            1
-        }
-    };
-
-    let mut errors = Vec::new();
-    for err in &working_set.parse_errors {
-        let span = err.span();
-        if let Some(origin) = working_set.find_file_by_span(span)
-            && origin.covered_span.start != base_offset
-        {
-            let rel = span
-                .start
-                .saturating_sub(origin.covered_span.start)
-                .min(origin.content.len());
-            let imp_line = origin.content[..rel]
-                .iter()
-                .filter(|b| **b == b'\n')
-                .count()
-                + 1;
-            errors.push(ScriptCheckError {
-                line: 1,
-                code: "nu_parse_error",
-                message: format!("{}:{imp_line}: {err}", origin.name),
-            });
-        } else {
-            errors.push(ScriptCheckError {
-                line: line_of(span),
-                code: "nu_parse_error",
-                message: err.to_string(),
-            });
-        }
-    }
-
-    if has_synthetic_prelude && check_closed_usage {
-        // Scripts referencing top-level `$in` are wrapped by `nu_parser` in `Expr::Collect(_, Expr::Block(inner))`.
-        let effective_block: &Block = if let [pipe] = root_block.pipelines.as_slice()
-            && let [elem] = pipe.elements.as_slice()
-            && let Expr::Collect(_, inner) = &elem.expr.expr
-            && let Expr::Block(bid) = inner.expr
-        {
-            working_set.get_block(bid)
-        } else {
-            &root_block
-        };
-
-        // Locate `let usage: <ty> = ...` on line 1 (the synthetic prelude).
-        let mut usage_binding: Option<(VarId, Type)> = None;
-        let mut user_pipelines = Vec::new();
-        for pipe in &effective_block.pipelines {
-            let first_span = pipe.elements.first().map(|e| e.expr.span);
-            let is_preamble = first_span.is_some_and(|s| s.end <= content_start);
-            if is_preamble {
-                continue;
-            }
-            if first_span.is_some_and(|s| line_of(s) == 1) {
-                for elem in &pipe.elements {
-                    if let Expr::Call(call) = &elem.expr.expr
-                        && working_set.get_decl(call.decl_id).name() == "let"
-                        && let Some(lhs) = call.positional_iter().next()
-                        && let Some(vid) = lhs.as_var()
-                        && working_set.get_span_contents(lhs.span) == b"usage"
-                    {
-                        let ty = working_set.get_variable(vid).ty.clone();
-                        if matches!(ty, Type::Record(_)) {
-                            usage_binding = Some((vid, ty));
-                        }
-                    }
-                }
-            } else {
-                user_pipelines.push(pipe.clone());
-            }
-        }
-
-        if let Some((usage_vid, usage_ty)) = usage_binding {
-            let mut user_block = Block::new();
-            user_block.pipelines = user_pipelines;
-            let mut reads = handler_reads(&working_set, &user_block, usage_vid);
-
-            // Also check `def main [usage]` (plain script entrypoint receiving `$usage`).
-            if let Some(main_id) = working_set.find_decl(b"main") {
-                let decl = working_set.get_decl(main_id);
-                let sig = decl.signature();
-                if let [param] = sig.required_positional.as_slice()
-                    && sig.optional_positional.is_empty()
-                    && sig.rest_positional.is_none()
-                    && sig.named.iter().all(|f| f.long == "help")
-                    && matches!(param.shape.to_type(), Type::Any | Type::Record(_))
-                    && let Some(param_vid) = param.var_id
-                    && let Some(bid) = decl.block_id()
-                {
-                    let main_block = working_set.get_block(bid);
-                    if main_block
-                        .span
-                        .is_some_and(|s| s.start >= content_start && line_of(s) > 1)
-                    {
-                        reads.extend(handler_reads(&working_set, main_block, param_vid));
-                    }
-                }
-            }
-
-            let mut seen = BTreeSet::new();
-            for (field, span) in reads {
-                let valid = usage_ty.follow_cell_path(&field.members).is_some()
-                    || (extra_usage.allow_external
-                        && matches!(field.members.as_slice(), [PathMember::String { val, .. }] if val == "external"))
-                    || matches!(
-                        field.members.as_slice(),
-                        [
-                            PathMember::String { val: section, .. },
-                            PathMember::String { val: key, .. }
-                        ] if (section == "args" && extra_usage.extra_args.iter().any(|k| k == key))
-                            || (section == "flags"
-                                && extra_usage.extra_flags.iter().any(|k| k == key))
-                    );
-                if !valid {
-                    let line = line_of(span);
-                    let col = field.to_column_name();
-                    if seen.insert((line, col.clone())) {
-                        errors.push(ScriptCheckError {
-                            line,
-                            code: "undeclared_usage_field",
-                            message: format!("undeclared field `$usage.{col}`"),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    errors
-}
-
-/// Whether `run <script>` should pass the usage record to `def main [usage]`.
-pub fn main_takes_arg(source: &str) -> bool {
-    script_bindings(source).main_takes_arg
 }
 
 /// The commands available from a task-backed type's Nu module.
@@ -1172,31 +993,48 @@ export def "repo list" [request] {
     }
 
     #[test]
-    fn check_script_syntax_catches_parse_type_and_usage_typo_errors() {
+    fn static_analysis_catches_parse_type_and_usage_typo_errors() {
+        let check = |source: &str, prelude, extra_usage: &UsageCheckFields| {
+            crate::plan::analyze_script_static(&crate::plan::StaticScriptCheck {
+                parse_source: source,
+                header_source: source,
+                file: None,
+                nu_lib_dirs: &[],
+                catalog: &crate::plan::EffectCatalog::default(),
+                has_synthetic_prelude: prelude,
+                check_closed_usage: prelude,
+                extra_usage,
+                output_handlers: vec![],
+            })
+            .syntax_errors
+        };
         let none = UsageCheckFields::default();
 
+        let missing = check("use nowhere.nu; use absent.nu\n", false, &none);
+        for name in ["nowhere.nu", "absent.nu"] {
+            assert!(
+                missing
+                    .iter()
+                    .any(|e| e.line == 1 && e.code == "nu_parse_error" && e.message.contains(name)),
+                "{missing:?}"
+            );
+        }
+
         // Broken Nu syntax
-        let syntax_errs = check_script_syntax("let x = (\n", None, &[], false, false, &none);
+        let syntax_errs = check("let x = (\n", false, &none);
         assert!(
             !syntax_errs.is_empty(),
             "expected parse error on broken Nu syntax"
         );
 
         // Nu type error
-        let type_errs = check_script_syntax(
-            "let x: int = \"not_an_int\"\n$x\n",
-            None,
-            &[],
-            false,
-            false,
-            &none,
-        );
+        let type_errs = check("let x: int = \"not_an_int\"\n$x\n", false, &none);
         assert!(!type_errs.is_empty(), "expected Nu type mismatch error");
 
         // Closed `$usage` field typo (both direct and via immutable alias)
         let prelude = "let usage: record<cmd: list<string>, args: record<name: string>, flags: record<verbose: bool>> = ($env.NUS_USAGE? | default \"{}\" | from nuon); let mise: record = {}; let __nus_mise = $mise";
         let bad_direct = format!("{prelude}\n$usage.args.typo\n");
-        let errs = check_script_syntax(&bad_direct, None, &[], true, true, &none);
+        let errs = check(&bad_direct, true, &none);
         assert!(
             errs.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.typo")
@@ -1205,7 +1043,7 @@ export def "repo list" [request] {
         );
 
         let bad_alias = format!("{prelude}\nlet a = $usage.args\n$a.missing\n");
-        let errs_alias = check_script_syntax(&bad_alias, None, &[], true, true, &none);
+        let errs_alias = check(&bad_alias, true, &none);
         assert!(
             errs_alias.iter().any(|e| e.code == "undeclared_usage_field"
                 && e.message.contains("$usage.args.missing")
@@ -1215,7 +1053,7 @@ export def "repo list" [request] {
 
         // Valid `$usage` field access passes cleanly.
         let good = format!("{prelude}\n[$usage.args.name $usage.flags.verbose]\n");
-        let ok_errs = check_script_syntax(&good, None, &[], true, true, &none);
+        let ok_errs = check(&good, true, &none);
         assert!(ok_errs.is_empty(), "expected no errors, got: {ok_errs:?}");
 
         // Hidden flags, ancestor bindings, and `external` pass when declared in `UsageCheckFields`.
@@ -1226,7 +1064,7 @@ export def "repo list" [request] {
         };
         let with_extra =
             format!("{prelude}\n[$usage.args.parent_arg $usage.flags.secret $usage.external]\n");
-        let extra_errs = check_script_syntax(&with_extra, None, &[], true, true, &extra);
+        let extra_errs = check(&with_extra, true, &extra);
         assert!(
             extra_errs.is_empty(),
             "expected extra usage fields to pass, got: {extra_errs:?}"

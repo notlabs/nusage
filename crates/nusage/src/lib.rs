@@ -366,7 +366,6 @@ fn check_script_file(
                 check_closed_usage: false,
                 extra_usage: &no_extra,
                 output_handlers: Vec::new(),
-                collect_calls: false,
             });
         for syntax_err in static_analysis.syntax_errors {
             findings.push(format!(

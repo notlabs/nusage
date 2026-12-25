@@ -3,9 +3,13 @@
 //! Walks a script's entrypoint (`handler`, `main`, or top-level block) to collect every statically reachable return expression (tail expressions, `if`/`match`/`try` branches, and explicit `return` statements), along with `nu_parser`'s inferred [`Type`], constant literal [`Value`] when pure, and parsed `Ok`/`Err` `Result` record literal structure when present.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchArm, RecordItem};
+use nu_protocol::ast::{
+    Block, Expr, Expression, ListItem, MatchArm, Operator, RecordItem, Traverse,
+};
+use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
 
 use super::analyze::static_literal_string;
@@ -95,13 +99,17 @@ pub(crate) fn collect_from_program(
     let mut collector = Collector {
         prog,
         consts: HashMap::new(),
+        loosened: HashMap::new(),
+        loop_break: false,
         exits: Vec::new(),
     };
 
     if let Some(block) = target_block {
+        collector.loosen_assigned(&block);
         collector.walk_block(&block, false, false, true);
     } else {
         let root = (*prog.root_block).clone();
+        collector.loosen_assigned(&root);
         collector.walk_block(&root, true, has_prelude, true);
     }
 
@@ -111,10 +119,69 @@ pub(crate) fn collect_from_program(
 struct Collector<'a> {
     prog: &'a ParsedProgram<'a>,
     consts: HashMap<VarId, Value>,
+    /// Variables whose columns can differ from the ones in their parsed type.
+    /// The flag is set when the variable may not even hold a record or table any more.
+    loosened: HashMap<VarId, bool>,
+    loop_break: bool,
     exits: Vec<ExitReturn>,
 }
 
 impl Collector<'_> {
+    /// Find every variable whose columns an assignment in `block` can change, directly or through another variable.
+    /// This runs before any exit is typed, because a loop can reach a `return` after an assignment that stands below it.
+    fn loosen_assigned(&mut self, block: &Block) {
+        let working_set = &self.prog.working_set;
+        let mut writes = Vec::new();
+        block.flat_map(
+            working_set,
+            &|expr| write_of(working_set, expr).into_iter().collect(),
+            &mut writes,
+        );
+        // A write can depend on a variable that a later write loosens.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for write in &writes {
+                let Some(anything) = self.loosened_by(write) else {
+                    continue;
+                };
+                let known = self.loosened.get(&write.var).copied();
+                if known.is_none_or(|known| anything && !known) {
+                    self.loosened.insert(write.var, anything);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn loosened_by(&self, write: &Write<'_>) -> Option<bool> {
+        let Some(before) = write.before else {
+            return Some(false);
+        };
+        if !has_columns(before) || (write.declares && self.loosened_in(write.value).is_none()) {
+            return None;
+        }
+        let after = self.expr_type(write.value);
+        (after != *before).then_some(write.whole && after == Type::Any)
+    }
+
+    /// Whether `expr` reads a loosened variable, and if so, whether one of them may hold anything.
+    fn loosened_in(&self, expr: &Expression) -> Option<bool> {
+        if self.loosened.is_empty() {
+            return None;
+        }
+        let mut found = Vec::new();
+        expr.flat_map(
+            &self.prog.working_set,
+            &|e| match &e.expr {
+                Expr::Var(vid) => self.loosened.get(vid).copied().into_iter().collect(),
+                _ => Vec::new(),
+            },
+            &mut found,
+        );
+        found.into_iter().reduce(|a, b| a || b)
+    }
+
     fn walk_block(
         &mut self,
         block: &Block,
@@ -333,9 +400,24 @@ impl Collector<'_> {
                     "try" => {
                         let pos: Vec<&Expression> = call.positional_iter().collect();
                         let saved = self.consts.clone();
+                        let exits_before = self.exits.len();
                         let try_term = pos
                             .first()
                             .is_some_and(|try_expr| self.walk_branch_expr(try_expr, is_tail));
+                        // Without a `catch`, a body that only an error can end yields `nothing`.
+                        if is_tail
+                            && try_term
+                            && pos.len() == 1
+                            && self.exits.len() == exits_before
+                            && !self.calls_exit(pos[0])
+                        {
+                            self.exits.push(ExitReturn {
+                                line: self.prog.line_of(expr.span),
+                                ty: Type::Nothing,
+                                literal: Some(Value::nothing(Span::unknown())),
+                                result_literal: None,
+                            });
+                        }
                         self.consts = saved.clone();
                         let catch_term = if let Some(catch_expr) = pos.get(1) {
                             self.walk_branch_expr(catch_expr, is_tail)
@@ -371,11 +453,27 @@ impl Collector<'_> {
                             return false;
                         }
                     }
+                    "break" => {
+                        self.loop_break = true;
+                        return true;
+                    }
                     "for" | "while" | "loop" => {
+                        // Only a break in this loop can reach the statement after it.
+                        let outer_break = std::mem::take(&mut self.loop_break);
                         for arg in &call.arguments {
                             if let Some(e) = arg.expr() {
                                 self.scan_returns_in_expr(e);
                             }
+                        }
+                        let can_break = std::mem::replace(&mut self.loop_break, outer_break);
+                        let unconditional = name == "loop"
+                            || (name == "while"
+                                && call
+                                    .positional_iter()
+                                    .next()
+                                    .is_some_and(|e| matches!(e.expr, Expr::Bool(true))));
+                        if unconditional && !can_break {
+                            return true;
                         }
                         if is_tail {
                             self.exits.push(ExitReturn {
@@ -411,8 +509,8 @@ impl Collector<'_> {
             }
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.walk_expr(&fcp.head, is_tail),
             Expr::BinaryOp(lhs, op, rhs) => {
-                if let Expr::Operator(nu_protocol::ast::Operator::Assignment(_)) = &op.expr {
-                    if let Some(vid) = extract_var_id(lhs) {
+                if let Expr::Operator(Operator::Assignment(_)) = &op.expr {
+                    if let Some(vid) = lhs.as_bare_var() {
                         self.consts.remove(&vid);
                     }
                     self.scan_returns_in_expr(rhs);
@@ -474,7 +572,10 @@ impl Collector<'_> {
                     self.walk_expr(expr, true);
                     return;
                 }
-                if name == "if" || name == "match" || name == "try" {
+                if matches!(
+                    name,
+                    "if" | "match" | "try" | "break" | "loop" | "for" | "while"
+                ) {
                     self.walk_expr(expr, false);
                     return;
                 }
@@ -541,6 +642,17 @@ impl Collector<'_> {
         }
     }
 
+    fn calls_exit(&self, expr: &Expression) -> bool {
+        let working_set = &self.prog.working_set;
+        expr.find_map(working_set, &|e| match &e.expr {
+            Expr::Call(call) if working_set.get_decl(call.decl_id).name() == "exit" => {
+                ControlFlow::Break(Some(()))
+            }
+            _ => ControlFlow::Continue(()),
+        })
+        .is_some()
+    }
+
     fn is_diverging(&self, expr: &Expression) -> bool {
         if let Expr::Call(call) = &expr.expr {
             let name = self.prog.working_set.get_decl(call.decl_id).name();
@@ -563,6 +675,22 @@ impl Collector<'_> {
     }
 
     fn expr_type(&self, expr: &Expression) -> Type {
+        // Nu keeps the initial columns on a variable even when an assignment adds fields.
+        let ty = match self.loosened_in(expr) {
+            None => expr.ty.clone(),
+            Some(anything) => {
+                let inner = peel(&self.prog.working_set, expr);
+                if !std::ptr::eq(inner, expr) {
+                    return self.expr_type(inner);
+                }
+                // A record literal stays a record, whatever it spreads.
+                if anything && has_columns(&expr.ty) && !matches!(expr.expr, Expr::Record(_)) {
+                    Type::Any
+                } else {
+                    without_columns(&expr.ty)
+                }
+            }
+        };
         match &expr.expr {
             Expr::Record(items) => {
                 let mut cols = Vec::new();
@@ -572,17 +700,17 @@ impl Collector<'_> {
                             if let Some(key) = static_literal_string(k) {
                                 cols.push((key, self.expr_type(v)));
                             } else {
-                                return expr.ty.clone();
+                                return ty;
                             }
                         }
-                        RecordItem::Spread(_, _) => return expr.ty.clone(),
+                        RecordItem::Spread(_, _) => return ty,
                     }
                 }
                 Type::Record(cols.into())
             }
             Expr::List(items) if !items.is_empty() => {
-                if expr.ty != Type::Any {
-                    expr.ty.clone()
+                if ty != Type::Any {
+                    ty
                 } else {
                     Type::List(Box::new(Type::Any))
                 }
@@ -594,7 +722,7 @@ impl Collector<'_> {
             Expr::String(_) | Expr::RawString(_) | Expr::StringInterpolation(_) => Type::String,
             Expr::DateTime(_) => Type::Date,
             Expr::Binary(_) => Type::Binary,
-            _ => expr.ty.clone(),
+            _ => ty,
         }
     }
 
@@ -780,6 +908,91 @@ impl Collector<'_> {
     }
 }
 
+/// A value given to a variable by a declaration, a `for` loop or an assignment.
+struct Write<'a> {
+    var: VarId,
+    /// The parsed type of the written place, or `None` for a field that this write adds.
+    before: Option<&'a Type>,
+    value: &'a Expression,
+    whole: bool,
+    declares: bool,
+}
+
+fn write_of<'a>(working_set: &'a StateWorkingSet, expr: &'a Expression) -> Option<Write<'a>> {
+    match &expr.expr {
+        Expr::Call(call) => {
+            let mut args = call.positional_iter();
+            let var = args.next().and_then(extract_var_decl)?;
+            let value = peel(working_set, args.next()?);
+            Some(Write {
+                var,
+                before: Some(&value.ty),
+                value,
+                whole: true,
+                declares: true,
+            })
+        }
+        Expr::BinaryOp(lhs, op, value)
+            if matches!(op.expr, Expr::Operator(Operator::Assignment(_))) =>
+        {
+            let (var, whole, exists) = match (lhs.as_bare_var(), &lhs.expr) {
+                (Some(var), _) => (var, true, true),
+                (None, Expr::FullCellPath(path)) => (
+                    path.head.as_bare_var()?,
+                    false,
+                    path.head.ty.follow_cell_path(&path.tail).is_some(),
+                ),
+                _ => return None,
+            };
+            Some(Write {
+                var,
+                before: exists.then_some(&lhs.ty),
+                value,
+                whole,
+                declares: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The expression inside keywords, parentheses and blocks that hold nothing else.
+fn peel<'a>(working_set: &'a StateWorkingSet, expr: &'a Expression) -> &'a Expression {
+    match &expr.expr {
+        Expr::Keyword(kw) => peel(working_set, &kw.expr),
+        Expr::FullCellPath(path) if path.tail.is_empty() => peel(working_set, &path.head),
+        Expr::Subexpression(bid) | Expr::Block(bid) => {
+            match working_set.get_block(*bid).pipelines.as_slice() {
+                [pipeline] if pipeline.elements.len() == 1 => {
+                    peel(working_set, &pipeline.elements[0].expr)
+                }
+                _ => expr,
+            }
+        }
+        _ => expr,
+    }
+}
+
+fn has_columns(ty: &Type) -> bool {
+    match ty {
+        Type::Record(_) | Type::Table(_) => true,
+        Type::List(item) => has_columns(item),
+        Type::OneOf(members) => members.iter().any(has_columns),
+        _ => false,
+    }
+}
+
+/// The type with its columns unknown, which Nu writes as a `record` or `table` that names none.
+fn without_columns(ty: &Type) -> Type {
+    match ty {
+        Type::Record(_) => Type::record(),
+        Type::Table(_) => Type::table(),
+        Type::List(item) => Type::list(without_columns(item)),
+        Type::OneOf(members) => Type::one_of(members.iter().map(without_columns)),
+        _ => ty.clone(),
+    }
+}
+
 fn extract_var_decl(expr: &Expression) -> Option<VarId> {
     match &expr.expr {
         Expr::VarDecl(vid) => Some(*vid),
@@ -788,17 +1001,103 @@ fn extract_var_decl(expr: &Expression) -> Option<VarId> {
     }
 }
 
-fn extract_var_id(expr: &Expression) -> Option<VarId> {
-    match &expr.expr {
-        Expr::Var(vid) => Some(*vid),
-        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_var_id(&fcp.head),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutable_columns_are_unknown_only_after_a_possible_shape_change() {
+        // Still a record or table, so that a declared `int` is reported.
+        for (src, ty) in [
+            ("mut r = {a: 1}; $r.b = 2; $r", Type::record()),
+            ("mut r = {a: {b: 1}}; $r.a.c = 2; $r", Type::record()),
+            ("mut r = {a: 1}; $r = ($r | insert b 2); $r", Type::record()),
+            (
+                "mut t = [{name: a}]; $t = ($t | insert n 1); $t",
+                Type::list(Type::record()),
+            ),
+            (
+                "mut r = {u: {x: 1}}; $r.u = ($r.u | insert y 2); $r",
+                Type::record(),
+            ),
+            ("mut r = {u: {x: 1}}; $r.u.y = 2; $r.u", Type::record()),
+            ("mut r = {a: 1}; $r.b = 2; let o = $r; $o", Type::record()),
+            ("mut r = {a: 1}; $r.b = 2; {...$r, c: 3}", Type::record()),
+            ("mut r = {a: 1}; $r.b = 2; $r.a", Type::Int),
+            // The new value can be anything.
+            ("mut r = {a: 1}; $r = (\"5\" | from json); $r", Type::Any),
+        ] {
+            let exits = collect_exit_returns(src, src, None, None, &[]);
+            assert_eq!(exits.len(), 1, "{src}: {exits:?}");
+            assert_eq!(exits[0].ty, ty, "{src}");
+        }
+        for src in [
+            "mut r = {a: 1}; $r.a = 5; $r",
+            "mut r = {a: 1}; $r = {a: 5}; $r",
+            "mut r = {b: 1}; $r.c = 2; let o = {a: ($r | columns | length)}; $o",
+        ] {
+            let exits = collect_exit_returns(src, src, None, None, &[]);
+            let ty = Type::Record(vec![("a".to_string(), Type::Int)].into());
+            assert_eq!(exits[0].ty, ty, "{src}");
+        }
+        let src = "mut n = 1; $n = 2; $n";
+        assert_eq!(
+            collect_exit_returns(src, src, None, None, &[])[0].ty,
+            Type::Int
+        );
+    }
+
+    #[test]
+    fn a_return_above_the_assignment_in_a_loop_has_unknown_columns() {
+        for src in [
+            "mut r = {a: 1}; loop { if ($r | columns | length) > 1 { return $r }; $r = ($r | insert b 2) }",
+            "mut r = {a: 1}; for x in [{n: 1} {n: 2}] { if $x.n > 1 { return $r }; $r.b = $x.n }; {}",
+            "mut r = {a: 1}; mut o = {a: 1}; loop { if ($o | columns | length) > 1 { return $o }; $o = $r; $r.b = 2 }",
+        ] {
+            let exits = collect_exit_returns(src, src, None, None, &[]);
+            assert_eq!(exits[0].ty, Type::record(), "{src}: {exits:?}");
+        }
+    }
+
+    #[test]
+    fn a_try_without_catch_that_only_an_error_ends_yields_nothing() {
+        let src = "try { loop { error make {msg: x} } }";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert_eq!(exits.len(), 1, "{exits:?}");
+        assert_eq!(exits[0].ty, Type::Nothing);
+        for src in [
+            "try { loop { return 3 } }",
+            "try { loop { error make {msg: x} } } catch { 3 }",
+        ] {
+            let exits = collect_exit_returns(src, src, None, None, &[]);
+            assert_eq!(exits.len(), 1, "{src}: {exits:?}");
+            assert_eq!(exits[0].ty, Type::Int, "{src}");
+        }
+        let src = "try { loop { exit 1 } }";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert!(exits.is_empty(), "{exits:?}");
+    }
+
+    #[test]
+    fn only_a_break_in_the_unconditional_loop_allows_fallthrough() {
+        for head in ["loop", "while true"] {
+            for suffix in ["", "\n'unreachable'"] {
+                let src = format!("{head} {{ loop {{ break }}; if true {{ return 3 }} }}{suffix}");
+                let exits = collect_exit_returns(&src, &src, None, None, &[]);
+                assert_eq!(exits.len(), 1, "{src}: {exits:?}");
+                assert_eq!(exits[0].ty, Type::Int);
+            }
+            let src = format!("{head} {{ if true {{ break }}; return 3 }}");
+            let exits = collect_exit_returns(&src, &src, None, None, &[]);
+            assert!(
+                exits.iter().any(|e| e.ty == Type::Nothing),
+                "{src}: {exits:?}"
+            );
+        }
+        let src = "while false { return 3 }";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert!(exits.iter().any(|e| e.ty == Type::Nothing), "{exits:?}");
+    }
 
     #[test]
     fn stops_after_unconditional_return_and_ignores_non_tail_do_returns() {
