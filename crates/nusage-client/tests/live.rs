@@ -417,6 +417,54 @@ fn dynamic_grpc_unary_and_server_streaming_work_live() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Run with a private environment so concurrent tests keep their normal timeouts.
+#[cfg(unix)]
+fn with_short_request_timeout(test: &str, run: impl FnOnce()) {
+    if std::env::var("NUSAGE_REQUEST_TIMEOUT").as_deref() == Ok("250ms") {
+        return run();
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env("NUSAGE_REQUEST_TIMEOUT", "250ms")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_bridge_uses_the_callers_deadline() {
+    with_short_request_timeout("rpc_bridge_uses_the_callers_deadline", || {
+        let pool = ClientPool::new().unwrap();
+        let target = RpcTarget::Stdio {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"read -r line; sleep 1; echo '{"id":1,"result":42}'; read -r line"#.into(),
+            ],
+            framing: Framing::Ndjson,
+        };
+        pool.block_on(async {
+            let bridge = start_rpc(
+                target,
+                BridgeConfig {
+                    handle_signals: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let peer = RpcTarget::Http {
+                url: format!("{}/rpc", bridge.endpoint.url),
+                headers: bearer_headers(bridge.endpoint.token.as_deref()),
+            };
+            let caller = pool.rpc.with_request_timeout(Some(Duration::from_secs(5)));
+            assert_eq!(caller.call(&peer, "slow", json!({})).await.unwrap(), 42);
+            bridge.shutdown().await.unwrap();
+        });
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn rpc_bridge_preserves_state_over_http_and_expires_on_idle() {

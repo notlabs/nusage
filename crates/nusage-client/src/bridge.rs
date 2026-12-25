@@ -1933,7 +1933,8 @@ async fn rpc_wait_event(
 
 /// Start a JSON-RPC 2.0 HTTP bridge forwarding `POST /rpc`, `/rpc/stream`, `/rpc/events`, and `/rpc/wait-event` to a persistent stdio/WS target.
 pub async fn start_rpc(target: RpcTarget, config: BridgeConfig) -> Result<RunningBridge, Error> {
-    let pool = RpcPool::new();
+    // Each caller sets its own HTTP deadline, even when reusing an older bridge.
+    let pool = RpcPool::new().with_request_timeout(None);
     // Connect eagerly for persistent transports so readiness guarantees a live upstream and
     // server-pushed events begin buffering immediately.
     if !matches!(target, RpcTarget::Http { .. }) {
