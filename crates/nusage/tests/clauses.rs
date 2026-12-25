@@ -110,17 +110,12 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
         json!([])
     );
     assert!(!dir.join("effects").exists());
-    if Command::new("nu").arg("--version").output().is_ok() {
-        assert_eq!(json(run(&["pack.nu"])), expected);
-        assert_eq!(fs::read_to_string(dir.join("effects")).unwrap(), "x");
-    }
+    assert_eq!(json(run(&["pack.nu"])), expected);
+    assert_eq!(fs::read_to_string(dir.join("effects")).unwrap(), "x");
 }
 
 #[test]
 fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        return;
-    }
     let temp = project(SPEC);
     let dir = temp.path();
     let generated = nus(dir, &["generate", "pack.nu", "--out", "example.nu"]);

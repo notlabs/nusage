@@ -66,13 +66,9 @@ $usage.args.name | save --raw --append '{}'
     }
     assert!(!dir.join("effect").exists());
     std::fs::write(file, branch["draft"].to_string()).unwrap();
-    if Command::new("nu").arg("--version").output().is_ok() {
-        let live = run(&["observe", "--draft", file, source]);
-        assert!(live.status.success(), "{live:?}");
-        assert_eq!(std::fs::read_to_string(dir.join("effect")).unwrap(), "Jane");
-    } else {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-    }
+    let live = run(&["observe", "--draft", file, source]);
+    assert!(live.status.success(), "{live:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("effect")).unwrap(), "Jane");
     std::fs::write(&script, body.replace("default=\"1\"", "default=\"3\"")).unwrap();
     let stale = read(&["explain", "--draft", file, source]);
     assert_eq!(stale["diagnostics"][0]["code"], "stale_contract");

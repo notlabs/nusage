@@ -5,19 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
 
-fn require_tool(tool: &str) -> bool {
-    if Command::new(tool).arg("--version").output().is_ok() {
-        return true;
-    }
-    assert_ne!(
-        std::env::var("CI").as_deref(),
-        Ok("true"),
-        "CI requires {tool} on PATH"
-    );
-    eprintln!("skipped: {tool} is not on PATH");
-    false
-}
-
 /// Resolve the real `nu` binary directory once before entering isolated Mise test fixtures (where a Mise shim on PATH would have no configured global `nu` version).
 fn real_nu_dir() -> &'static Path {
     static NU_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
@@ -101,9 +88,6 @@ fn run_nus(dir: &Path, args: &[&str], input: Option<&str>, vars: &[(&str, &str)]
 
 #[test]
 fn inline_plain_nu_and_usage_args_via_c_and_commands() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
@@ -177,9 +161,6 @@ fn inline_plain_nu_and_usage_args_via_c_and_commands() {
 
 #[test]
 fn inline_enforces_typed_input_output_decode_and_errors() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
@@ -271,9 +252,6 @@ if $usage.args.mode == "ok" {
 
 #[test]
 fn inline_edge_cases_help_version_missing_script_and_non_leading_c() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
@@ -375,9 +353,6 @@ export def greet [usage] { $"hi ($usage.args.name)" }
 
 #[test]
 fn nushells_own_flags_reach_the_nushell_that_runs_the_script() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let write = |name: &str, text: &str| {
@@ -492,9 +467,6 @@ fn nushells_own_flags_reach_the_nushell_that_runs_the_script() {
 /// `nu` may be `nus nu` by a command wrapper, so a command that asks nothing of nusage has to run as Nushell runs it.
 #[test]
 fn a_command_that_asks_nothing_of_nusage_is_nushells() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::write(
@@ -557,9 +529,6 @@ fn a_command_that_asks_nothing_of_nusage_is_nushells() {
 
 #[test]
 fn a_script_file_runs_with_or_without_a_shebang_or_a_header() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
@@ -642,9 +611,6 @@ fn a_script_file_runs_with_or_without_a_shebang_or_a_header() {
 
 #[test]
 fn native_mise_binding_works_without_nus_mise_and_preserves_isolation() {
-    if !require_tool("nu") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
 
@@ -750,9 +716,6 @@ fn native_mise_binding_works_without_nus_mise_and_preserves_isolation() {
 #[cfg(unix)]
 #[test]
 fn live_mise_run_with_nus_inline_shell_and_native_mise_binding() {
-    if !require_tool("nu") || !require_tool("mise") {
-        return;
-    }
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let project = root.join("project");

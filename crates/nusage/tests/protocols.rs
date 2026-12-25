@@ -1017,15 +1017,6 @@ fn protocol_wrappers_cover_graphql_opname_fields_rpc_position_either_events_mcp_
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = std::env::temp_dir().join(format!("nusage-protocol-parity-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("schemas")).unwrap();
@@ -1370,15 +1361,6 @@ let grpc_out = (gsvc ping --msg hi)
 #[test]
 fn protocol_helpers_preserve_positional_and_explicit_nulls_and_grpc_streaming_lists() {
     use std::process::Command;
-
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
 
     let dir = temp_dir("nulls-and-grpc-list");
     let rpc_spec = dir.join("rpc.usage.kdl");
