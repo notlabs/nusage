@@ -1096,7 +1096,7 @@ match (./query.nu --mode $usage.flags.mode) {
     assert_eq!(json_err_bad.status.code(), Some(1), "{json_err_bad:?}");
 
     // 5. Real Mise `depends` facade propagates exit 3, empty stdout, and decodable Err on stderr.
-    if Command::new("mise").arg("--version").output().is_ok() {
+    {
         let mise_root = dir.join("mise-proj");
         std::fs::create_dir_all(&mise_root).unwrap();
         std::fs::write(
