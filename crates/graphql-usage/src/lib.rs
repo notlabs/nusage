@@ -1084,7 +1084,18 @@ fn build_root_field_cmd(
     let mut used_flags = BTreeSet::new();
 
     for arg in &field.args {
-        var_decls.push(format!("${}: {}", arg.name, arg.ty.to_gql_syntax()));
+        // Without its default, a server refuses a non-null variable that the caller left out.
+        let default = arg
+            .default_value
+            .as_ref()
+            .filter(|_| arg.ty.is_non_null())
+            .map(|value| format!(" = {value}"))
+            .unwrap_or_default();
+        var_decls.push(format!(
+            "${}: {}{default}",
+            arg.name,
+            arg.ty.to_gql_syntax()
+        ));
         field_args.push(format!("{}: ${}", arg.name, arg.name));
 
         let named_ty = arg.ty.named();
@@ -1956,7 +1967,7 @@ mod tests {
         }
 
         type Query {
-            traces(limit: Int, from: Time, severity: Severity, active: Boolean = true): TraceConnection!
+            traces(limit: Int, from: Time, severity: Severity, active: Boolean = true, archived: Boolean! = true): TraceConnection!
             trace(traceId: ID!): Trace
         }
 
@@ -1988,6 +1999,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("traces"));
         assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
+        assert!(
+            out.graphql
+                .contains("$active: Boolean, $archived: Boolean! = true"),
+            "{}",
+            out.graphql
+        );
         assert!(parsed.cmd.subcommands.contains_key("trace"));
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
