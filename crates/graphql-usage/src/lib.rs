@@ -1089,7 +1089,7 @@ fn build_root_field_cmd(
         }
 
         let flag_name = unique_flag_name(kebab_case(&arg.name), &mut used_flags);
-        if is_input_obj {
+        if is_input_obj || is_json_scalar(named_ty) {
             s_cmd.push(json_input_arg_flag(arg, &flag_name));
             g_cmd.push(
                 Node::new("var")
@@ -1226,7 +1226,7 @@ fn build_custom_op_cmd(
             continue;
         }
         let flag_name = unique_flag_name(kebab_case(&vd.name), &mut used_flags);
-        if is_input_obj {
+        if is_input_obj || is_json_scalar(ty.named()) {
             s_cmd.push(json_input_arg_flag(&iv, &flag_name));
             g_cmd.push(
                 Node::new("var")
@@ -1391,10 +1391,19 @@ fn query_type_to_ref(ty: &gql_query::Type<'_, String>) -> TypeRef {
     }
 }
 
+fn is_json_scalar(name: &str) -> bool {
+    matches!(
+        name,
+        "JSON" | "JSONObject" | "JSONB" | "jsonb" | "json" | "Map" | "Any"
+    )
+}
+
 fn json_input_arg_flag(arg: &GqlInputValue, flag_name: &str) -> Node {
     let required = arg.ty.is_non_null() && arg.default_value.is_none();
     let kind = if arg.ty.is_list() {
         "JSON array"
+    } else if is_json_scalar(arg.ty.named()) {
+        "JSON value"
     } else {
         "JSON object"
     };
@@ -1821,8 +1830,8 @@ fn leaf_json_schema(schema: &Schema, name: &str) -> Value {
         "Float" => json!({ "type": "number" }),
         "Boolean" => json!({ "type": "boolean" }),
         "Time" | "DateTime" | "Timestamp" => json!({ "type": "string", "format": "date-time" }),
-        "JSON" | "Map" | "Any" => json!({}),
-        _ => json!({ "type": "string" }),
+        "String" | "ID" | "UUID" | "URI" | "URL" | "Date" => json!({ "type": "string" }),
+        _ => json!({}),
     }
 }
 
@@ -1901,6 +1910,22 @@ mod tests {
         assert_eq!(back["items"]["$ref"], "#/$defs/A");
         assert_eq!(back["type"], json!(["array", "null"]));
         assert!(a.get("$schema").is_none());
+    }
+
+    #[test]
+    fn custom_scalars_accept_native_values_and_json_arguments_are_decoded() {
+        let out = transform_sdl("scalar JSONObject scalar BigInt scalar jsonb input Patch { size: BigInt meta: JSONObject! } type Query { item(input: Patch!, data: jsonb, count: BigInt): JSONObject! }", &Options::default()).unwrap();
+        let body =
+            nushell_schema::validate::Schema::new(&out.schemas["schemas/item.input.schema.json"])
+                .unwrap();
+        assert!(body.is_valid(&json!({"size":5,"meta":{"a":1}})));
+        assert!(out.graphql.contains(r#"var "data" flag="data" json=#true"#));
+        assert!(out.spec.contains(r#"flag "--count <count>""#));
+        assert!(
+            out.schemas["schemas/item.schema.json"]
+                .get("type")
+                .is_none()
+        );
     }
 
     const SAMPLE_SDL: &str = r#"

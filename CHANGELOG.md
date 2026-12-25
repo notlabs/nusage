@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GraphQL clients accept native values for unknown custom scalars in bodies and decode JSON-like argument flags such as `JSONObject` and `jsonb`.
 - OpenAPI, OpenRPC and MCP flags accept scalar unions such as integer or string and offer open enum values as suggestions.
 - GraphQL and Protobuf extraction reuse schema definitions for repeated and recursive input types and messages.
 - GraphQL and OpenRPC extraction errors hide URL and header credentials, including values repeated in an HTTP error response.
