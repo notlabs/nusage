@@ -502,11 +502,13 @@ fn mcp_lists_through_a_bridge_use_the_callers_deadline() {
                 args: vec![
                     "-c".into(),
                     r#"answer() { echo "{\"jsonrpc\":\"2.0\",\"id\":$1,\"result\":$2}"; }
+read -r line
+answer 0 '{"protocolVersion":"2025-06-18","capabilities":{"resources":{}},"serverInfo":{"name":"slow","version":"1"}}'
 while read -r line; do
   id=$(expr "$line" : '.*"id":\([0-9]*\)')
   case "$line" in
-    *'"initialize"'*) answer "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}' ;;
-    *'"tools/list"'*) sleep 1; answer "$id" '{"tools":[{"name":"slow","inputSchema":{"type":"object"}}]}' ;;
+    *'"resources/list"'*) sleep 1; answer "$id" '{"resources":[{"uri":"demo://slow","name":"slow"}]}' ;;
+    *'"resources/templates/list"'*) answer "$id" '{"resourceTemplates":[]}' ;;
   esac
 done"#
                         .into(),
@@ -536,13 +538,21 @@ done"#
                 )
                 .await
                 .unwrap();
-                let error = pool.mcp_catalog(&target).await.unwrap_err().to_string();
+                let error = pool.mcp_list_resources(&target).await.unwrap_err();
+                let error = error.to_string();
                 assert!(error.contains("NUSAGE_REQUEST_TIMEOUT"), "{error}");
-                let catalog =
-                    fetch_mcp_catalog(&bridge.endpoint.url, bridge.endpoint.token.as_deref())
-                        .await
-                        .unwrap();
-                assert_eq!(catalog.tools[0].name, "slow");
+                // A caller that waits longer than the bridge's own limit.
+                let catalog: serde_json::Value = reqwest::Client::new()
+                    .get(format!("{}/catalog", bridge.endpoint.url))
+                    .bearer_auth(bridge.endpoint.token.as_deref().unwrap())
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(catalog["resources"][0]["name"], "slow");
                 bridge.shutdown().await.unwrap();
             });
             std::fs::remove_dir_all(&base).unwrap();
