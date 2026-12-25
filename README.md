@@ -9,7 +9,7 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 
 ## Install
 
-Add these tools to your project's `mise.toml`, then run `mise install`.
+Add this to your project's `mise.toml`.
 Use a prerelease for the commands and Nushell plugin described here.
 Mise selects the newest eligible build for your platform.
 
@@ -22,11 +22,12 @@ Mise selects the newest eligible build for your platform.
   { version = "latest", version_prefix = "macos-x64/v", prerelease = "true", os = ["macos/x64"] },
   { version = "latest", version_prefix = "windows-x64/v", prerelease = "true", os = ["windows/x64"] },
 ]
-nu = "0.118.0"
-usage = "7.6.0"
 ```
 
-Run `mise exec -- nus --help` to check the installation.
+`nus` also needs `nu` and `usage`.
+Add both with the versions in [`share/nusage.toml`](share/nusage.toml), because the plugin only loads in the Nushell version it was built for.
+
+Run `mise install`, then `mise exec -- nus --help` to check the installation.
 To use the optional [Nushell plugin](#nushell-plugin), run `mise exec -- nus plugin register`.
 
 ## Scripts
