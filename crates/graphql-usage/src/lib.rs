@@ -960,8 +960,11 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     };
     let mut raw_spec = Node::new("cmd")
         .arg(raw_cmd_name)
-        .prop("help", "Execute an ad-hoc GraphQL query document")
-        .prop("effect", "read");
+        .prop(
+            "help",
+            "Execute an ad-hoc GraphQL query or mutation document",
+        )
+        .prop("effect", "write");
     raw_spec.push(
         Node::new("flag")
             .arg("--variables <json>")
@@ -974,7 +977,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     );
     raw_spec.push(json_output());
     spec_nodes.push(raw_spec);
-    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "observe"));
+    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "mutate"));
 
     let mut raw_gql = Node::new("cmd").arg(raw_cmd_name).prop_bool("raw", true);
     raw_gql.push(Node::new("query_arg").arg("query"));
@@ -2005,6 +2008,15 @@ mod tests {
         assert!(parsed.cmd.subcommands.contains_key("trace"));
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
+        let raw = out
+            .spec
+            .lines()
+            .find(|line| line.starts_with(r#"cmd "query""#))
+            .unwrap();
+        assert!(raw.contains(r#"effect="write""#));
+        let overlay = out.overlay.as_deref().unwrap();
+        assert!(overlay.contains("cmd \"query\" {\n    nusage-effect \"mutate\""));
+        assert!(overlay.contains("cmd \"traces\" {\n    nusage-effect \"observe\""));
 
         assert!(out.graphql.contains(
             "default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""
