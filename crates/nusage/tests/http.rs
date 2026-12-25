@@ -1228,41 +1228,47 @@ fn openapi_194_only_the_selected_operation_sends_its_login() {
 }
 
 #[test]
-fn openapi_194_fetch_errors_hide_query_and_header_credentials() {
-    let (url, server) = serve(vec![(
-        401,
-        "Unknown ticket: s3cret s3%63ret Basic bG9naW46cGFzcw== key-value",
-    )]);
-    let output = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .args([
-            "extract",
-            "openapi",
-            "--url",
-            &format!(
-                "{}/api?key=s3%63ret#hidden",
-                url.replace("://", "://login:pass@")
-            ),
-            "--header",
-            "X-Key: key-value",
-        ])
-        .output()
-        .unwrap();
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success() && message.contains("401"),
-        "{message}"
-    );
-    for secret in ["s3cret", "s3%63ret", "bG9naW46cGFzcw==", "key-value"] {
-        assert!(!message.contains(secret), "{message}");
+fn extract_fetch_errors_hide_query_and_header_credentials() {
+    for protocol in ["openapi", "openrpc", "graphql"] {
+        let (url, server) = serve(vec![(
+            401,
+            "Unknown ticket: s3cret s3%63ret Basic bG9naW46cGFzcw== key-value. Send application/json or */*",
+        )]);
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args([
+                "extract",
+                protocol,
+                "--url",
+                &format!(
+                    "{}/api?key=s3%63ret#hidden",
+                    url.replace("://", "://login:pass@")
+                ),
+                "--header",
+                "X-Key: key-value",
+            ])
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && message.contains("401"),
+            "{message}"
+        );
+        for secret in ["s3cret", "s3%63ret", "bG9naW46cGFzcw==", "key-value"] {
+            assert!(!message.contains(secret), "{message}");
+        }
+        assert!(message.contains(&format!("{url}/api")) && message.contains("Unknown ticket"));
+        assert!(
+            message.contains("Send application/json or */*"),
+            "{message}"
+        );
+        assert!(!message.contains("login:pass") && !message.contains("hidden"));
+        let seen = server.join().unwrap();
+        assert_eq!(seen[0].header("x-key"), Some("key-value"));
+        assert_eq!(
+            seen[0].header("authorization"),
+            Some("Basic bG9naW46cGFzcw==")
+        );
     }
-    assert!(message.contains(&format!("{url}/api")) && message.contains("Unknown ticket"));
-    assert!(!message.contains("login:pass") && !message.contains("hidden"));
-    let seen = server.join().unwrap();
-    assert_eq!(seen[0].header("x-key"), Some("key-value"));
-    assert_eq!(
-        seen[0].header("authorization"),
-        Some("Basic bG9naW46cGFzcw==")
-    );
 }
 
 #[test]

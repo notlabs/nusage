@@ -201,6 +201,29 @@ pub fn render_nodes(nodes: &[Node]) -> String {
     out
 }
 
+/// Wire bindings for the login schemes supplied by the extractor.
+pub fn auth_nodes(schemes: &[String]) -> impl Iterator<Item = Node> {
+    schemes.iter().map(|scheme| match scheme.split_once(':') {
+        Some((kind, name)) => Node::new("auth").arg(kind).prop("name", name),
+        None => Node::new("auth").arg(scheme),
+    })
+}
+
+/// Default output for a command returning a single JSON value.
+pub fn json_output() -> Node {
+    Node::new("output")
+        .arg("json")
+        .prop("framing", "json")
+        .flag("default")
+}
+
+/// Give a generated schema a dialect, preserving any explicit declaration.
+pub fn set_dialect(schema: &mut serde_json::Map<String, serde_json::Value>) {
+    schema
+        .entry("$schema")
+        .or_insert_with(|| "https://json-schema.org/draft/2020-12/schema".into());
+}
+
 /// What the authentication of a client needs from the environment, where the generated module reads it: `<BIN>_TOKEN`, or `<BIN>_USER` and `<BIN>_PASSWORD`.
 /// Each scheme is written as `--auth` takes it: `bearer`, `basic`, `header:<Name>` or `query:<Name>`.
 /// `api` is what the help calls the service.

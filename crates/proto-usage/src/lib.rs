@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use nusage_client::ClientPool;
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_headers, render_nodes,
-    unique_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, kebab_case, one_line, parse_headers,
+    render_nodes, set_dialect, unique_name,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, MessageDescriptor};
@@ -220,13 +220,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
     if options.reflection {
         grpc_nodes.push(Node::new("reflection").arg_bool(true));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            grpc_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            grpc_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    grpc_nodes.extend(auth_nodes(&options.auths));
 
     let mut overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
     let mut schemas = BTreeMap::new();
@@ -328,10 +322,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                         .as_object_mut()
                         .and_then(|obj| obj.remove("$defs"));
                     let mut arr = Map::new();
-                    arr.insert(
-                        "$schema".into(),
-                        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                    );
+                    set_dialect(&mut arr);
                     arr.insert("type".into(), Value::String("array".into()));
                     arr.insert("items".into(), req_schema);
                     if let Some(defs) = defs {
@@ -339,10 +330,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                     }
                     req_schema = Value::Object(arr);
                 } else if let Some(obj) = req_schema.as_object_mut() {
-                    obj.insert(
-                        "$schema".into(),
-                        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                    );
+                    set_dialect(obj);
                 }
                 schemas.insert(req_path.clone(), req_schema);
                 g_cmd.push(
@@ -355,10 +343,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
             let resp_path = format!("schemas/{slug}.schema.json");
             let mut resp_schema = build_root_message_schema(&method.output());
             if let Some(obj) = resp_schema.as_object_mut() {
-                obj.insert(
-                    "$schema".into(),
-                    Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                );
+                set_dialect(obj);
             }
             schemas.insert(resp_path.clone(), resp_schema);
 

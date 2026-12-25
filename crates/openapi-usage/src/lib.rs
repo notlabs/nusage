@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, first_paragraph_line as line, kebab_case as word,
-    parse_header, render_nodes as document_text,
+    Node, OutputBundle, auth_nodes, auth_requirements, first_paragraph_line as line, json_output,
+    kebab_case as word, render_nodes as document_text, set_dialect,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -83,58 +83,9 @@ impl Run for CliArgs {
 /// Load an OpenAPI document from local file or live URL and transform it according to `args`.
 pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     let (document, base_dir): (Value, Option<PathBuf>) = if let Some(url) = &args.url {
-        let client = reqwest::blocking::Client::new();
-        let mut shown = reqwest::Url::parse(url).map_err(|_| "invalid OpenAPI URL")?;
-        let mut req = client.get(shown.clone());
-        let mut hidden: Vec<String> = shown.query_pairs().map(|(_, v)| v.into_owned()).collect();
-        for value in [Some(shown.username()), shown.password(), shown.fragment()]
-            .into_iter()
-            .flatten()
-        {
-            hidden.push(value.into());
-            hidden.push(percent_decode(value));
-        }
-        if let Some(query) = shown.query() {
-            hidden.extend(
-                query
-                    .split('&')
-                    .filter_map(|pair| pair.split_once('=').map(|(_, v)| v.to_owned())),
-            );
-        }
-        let _ = shown.set_password(None);
-        let _ = shown.set_username("");
-        shown.set_query(None);
-        shown.set_fragment(None);
-        for raw in &args.header {
-            let (k, v) = parse_header(raw).map_err(|_| "invalid --header (expected Key: Value)")?;
-            req = req.header(k, v);
-        }
-        let fetch_error =
-            |err: reqwest::Error| format!("fetch OpenAPI document {shown}: {}", err.without_url());
-        let req = req.build().map_err(fetch_error)?;
-        // Include Basic authentication that reqwest derived from the URL.
-        for (name, value) in req.headers() {
-            if let Ok(value) = value.to_str() {
-                if name == reqwest::header::AUTHORIZATION
-                    && let Some((_, credential)) = value.split_once(' ')
-                {
-                    hidden.push(credential.into());
-                }
-                hidden.push(value.into());
-            }
-        }
-        let resp = client.execute(req).map_err(fetch_error)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let mut message = resp.text().unwrap_or_default();
-            hidden.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            for value in hidden.iter().filter(|s| !s.is_empty()) {
-                message = message.replace(value, "***");
-            }
-            return Err(format!(
-                "fetch OpenAPI document {shown}: HTTP {status}\n{message}"
-            ));
-        }
+        let resp = nusage_spec::fetch::fetch("fetch OpenAPI document", url, &args.header, |url| {
+            reqwest::blocking::Client::new().get(url)
+        })?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -143,7 +94,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
             .to_ascii_lowercase();
         let text = resp
             .text()
-            .map_err(|err| format!("read OpenAPI document {shown}: {}", err.without_url()))?;
+            .map_err(|err| format!("read OpenAPI document: {}", err.without_url()))?;
         let is_yaml = content_type.contains("yaml")
             || url.ends_with(".yaml")
             || url.ends_with(".yml")
@@ -1103,11 +1054,7 @@ impl Command {
         }
         match &self.output {
             Some(CommandOutput::JsonSchema(file)) => {
-                let output = Node::new("output")
-                    .arg("json")
-                    .prop("framing", "json")
-                    .flag("default")
-                    .child(Node::new("schema").prop("file", file));
+                let output = json_output().child(Node::new("schema").prop("file", file));
                 cmd = cmd.child(output);
             }
             Some(CommandOutput::Binary(media)) => {
@@ -1409,10 +1356,7 @@ impl Resolver {
             state.defs.insert(key, def_schema);
         }
         let mut bundled = Map::new();
-        bundled.insert(
-            "$schema".into(),
-            Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-        );
+        set_dialect(&mut bundled);
         if !state.defs.is_empty() {
             bundled.insert("$defs".into(), Value::Object(state.defs));
         }
@@ -1492,36 +1436,8 @@ impl Resolver {
 }
 
 fn decode_pointer_segment(seg: &str) -> String {
-    let pct = percent_decode(seg);
+    let pct = nusage_spec::schema_flag::percent_decode(seg);
     pct.replace("~1", "/").replace("~0", "~")
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn resolve_json_pointer<'a>(doc: &'a Value, pointer: &str) -> Option<&'a Value> {
@@ -1864,13 +1780,7 @@ impl Login {
     }
 
     fn emit(&self, bin: &str, http: &mut Vec<Node>, overlay: &mut Vec<Node>) {
-        for scheme in &self.schemes {
-            let auth = Node::new("auth");
-            http.push(match scheme.split_once(':') {
-                Some((kind, name)) => auth.arg(kind).prop("name", name),
-                None => auth.arg(scheme),
-            });
-        }
+        http.extend(auth_nodes(&self.schemes));
         if !self.optional {
             overlay.extend(auth_requirements(bin, "API", &self.schemes));
         }
