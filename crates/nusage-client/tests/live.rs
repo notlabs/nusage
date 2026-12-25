@@ -321,6 +321,28 @@ impl tonic::codegen::Service<http::Request<tonic::body::Body>> for DynamicEchoTo
 }
 
 #[test]
+fn grpc_https_starts_tls_and_reports_the_connection_failure() {
+    let pool = ClientPool::new().unwrap();
+    pool.block_on(async {
+        let (addr, probe) = tls_probe().await;
+        let error = pool
+            .grpc
+            .reflect_descriptor_set(&format!("https://{addr}"), &BTreeMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("transport error: "), "{error}");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), probe)
+                .await
+                .unwrap()
+                .unwrap(),
+            22
+        );
+    });
+}
+
+#[test]
 fn dynamic_grpc_unary_and_server_streaming_work_live() {
     let bytes = echo_descriptor_bytes();
     let dir = std::env::temp_dir().join(format!("nusage-grpc-live-{}", std::process::id()));
