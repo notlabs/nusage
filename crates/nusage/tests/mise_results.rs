@@ -630,12 +630,16 @@ export def count [usage] { {all: 2} }
             "mistyped.nu",
             "#!/usr/bin/env nus\n#NUSAGE nusage-error (\"nonsense\")\"Broken\"\n{_tag: \"Ok\", value: 1}\n",
         ),
+        (
+            "duplicate.nu",
+            "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n#NUSAGE nusage-error \"Missing\"\n#NUSAGE nusage-error \"Missing\"\n{_tag: \"Ok\", value: $usage.args.id}\n",
+        ),
     ] {
         let script_path = dir.join(name);
         fs::write(&script_path, script).unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let project = ["item", "items", "mistyped"]
+    let project = ["item", "items", "mistyped", "duplicate"]
         .map(|name| format!("[tasks.{name}]\nfile = \"{name}.nu\"\n"))
         .concat();
 
@@ -711,6 +715,18 @@ export def count [usage] { {all: 2} }
     );
     assert!(
         stderr.contains("`nonsense` is not a Nushell type"),
+        "{stderr}"
+    );
+
+    let (_, stderr) = run(&["mise run duplicate a1"]);
+    assert!(
+        stderr.contains(
+            "nus: cannot read the declared result of `duplicate`, so this call returns text: "
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("error variant `Missing` declared more than once on the same command"),
         "{stderr}"
     );
 }

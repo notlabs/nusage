@@ -127,7 +127,10 @@ impl ResolvedTask {
                         || crate::calls::has_script_parent(&path) =>
                 {
                     task::supply_template(&mut facts, task, &path, &src);
-                    crate::task_surface::backing_declarations(&path, &facts).ok()
+                    Some(
+                        crate::task_surface::backing_declarations(&path, &facts)
+                            .map_err(|why| why.to_string())?,
+                    )
                 }
                 _ => None,
             }
