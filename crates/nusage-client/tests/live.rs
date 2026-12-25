@@ -478,6 +478,78 @@ while read -r line; do :; done"#,
     });
 }
 
+/// A bridge that started with a short limit still waits for a server's slow lists, and the caller stops at its own limit.
+#[cfg(unix)]
+#[test]
+fn mcp_lists_through_a_bridge_use_the_callers_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use nusage_client::pitchfork::{BridgeSpec, PitchforkSupervisor, SupervisorMode};
+
+    with_short_request_timeout(
+        "mcp_lists_through_a_bridge_use_the_callers_deadline",
+        || {
+            let base =
+                std::env::temp_dir().join(format!("nusage-mcp-limit-{}", std::process::id()));
+            let state = base.join("state");
+            let endpoints = state.join("endpoints");
+            std::fs::create_dir_all(&endpoints).unwrap();
+            for dir in [&state, &endpoints] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let target = McpTarget::Stdio {
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"answer() { echo "{\"jsonrpc\":\"2.0\",\"id\":$1,\"result\":$2}"; }
+while read -r line; do
+  id=$(expr "$line" : '.*"id":\([0-9]*\)')
+  case "$line" in
+    *'"initialize"'*) answer "$id" '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}' ;;
+    *'"tools/list"'*) sleep 1; answer "$id" '{"tools":[{"name":"slow","inputSchema":{"type":"object"}}]}' ;;
+  esac
+done"#
+                        .into(),
+                ],
+            };
+            let spec = BridgeSpec::Mcp {
+                target: target.clone(),
+                name: None,
+                cwd: None,
+            };
+            let supervisor = PitchforkSupervisor::new(
+                state,
+                "nusage-test",
+                "5m",
+                std::path::PathBuf::from("nus"),
+            );
+            let pool = ClientPool::with_supervisor(supervisor, SupervisorMode::Pitchfork).unwrap();
+            pool.block_on(async {
+                let bridge = start_mcp(
+                    target.clone(),
+                    Arc::new(|_: &nusage_client::mcp::Introspected| String::new()),
+                    BridgeConfig {
+                        endpoint_file: Some(endpoints.join(format!("{}.json", spec.daemon_name()))),
+                        handle_signals: false,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                let error = pool.mcp_catalog(&target).await.unwrap_err().to_string();
+                assert!(error.contains("NUSAGE_REQUEST_TIMEOUT"), "{error}");
+                let catalog =
+                    fetch_mcp_catalog(&bridge.endpoint.url, bridge.endpoint.token.as_deref())
+                        .await
+                        .unwrap();
+                assert_eq!(catalog.tools[0].name, "slow");
+                bridge.shutdown().await.unwrap();
+            });
+            std::fs::remove_dir_all(&base).unwrap();
+        },
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn rpc_bridge_uses_the_callers_deadline() {
