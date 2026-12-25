@@ -14,11 +14,59 @@ use usage::parse::TokenRole;
 /// Set for the `nu` a language server of nusage's starts: that one is Nushell's own.
 pub const SERVING: &str = "NUS_LSP";
 
-/// Set on the `nu` this runs, to this process's id, or to its [`pass`] when [`real_nu`] found no Nushell on PATH and fell back to the bare `nu`.
-/// When a command wrapper brings that same call back to `nus nu`, the arguments go straight on to `nu`, marked with the id, so Mise's shim skips the active wrapper and installs a missing Nushell.
-/// Any other return, from a Nushell that `exec`s `nus nu` or a wrapper that loops, stops with an error instead of going round for ever.
-/// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden, so it may also `exec` one.
+/// Set on the `nu` this runs, to a [`Mark`] of the call, so that one a command wrapper brings back is told from a new one.
+/// A `nu` that Nushell starts in turn is a process of its own, and runs; a script nusage runs has the mark hidden.
 pub(crate) const RAN: &str = "NUS_NU_PID";
+
+/// How often one process may come back to `nus nu` with other arguments: far more than commands that `exec` one another do, and soon reached by a wrapper that adds an argument each time.
+const ROUNDS: u32 = 50;
+
+/// What `nus nu` ran as this process, from [`RAN`].
+#[derive(Debug, PartialEq)]
+struct Mark {
+    /// The arguments, as a hash.
+    args: u64,
+    /// Whether they may come back once: [`real_nu`] found no Nushell on PATH, and the bare `nu` was a command wrapper.
+    /// They then go straight on to `nu`, so Mise's shim skips the active wrapper and installs a missing Nushell.
+    pass: bool,
+    /// How many times this process has been `nus nu` before.
+    round: u32,
+}
+
+impl Mark {
+    fn new(args: impl IntoIterator<Item = impl AsRef<OsStr>>, pass: bool) -> Self {
+        let mut hash = DefaultHasher::new();
+        for arg in args {
+            arg.as_ref().hash(&mut hash);
+        }
+        Self {
+            args: hash.finish(),
+            pass,
+            round: Self::read().map_or(0, |last| last.round + 1),
+        }
+    }
+
+    /// The mark of this process, if `nus nu` already ran a `nu` as it.
+    fn read() -> Option<Self> {
+        let text = std::env::var(RAN).ok()?;
+        let mut parts = text.split(':');
+        if parts.next()?.parse() != Ok(std::process::id()) {
+            return None;
+        }
+        Some(Self {
+            args: parts.next()?.parse().ok()?,
+            pass: parts.next()?.parse().ok()?,
+            round: parts.next()?.parse().ok()?,
+        })
+    }
+}
+
+impl std::fmt::Display for Mark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { args, pass, round } = self;
+        write!(f, "{}:{args}:{pass}:{round}", std::process::id())
+    }
+}
 
 /// nusage's layer for kakehashi: the queries it adds, by path under the layer.
 const LAYER: &[(&str, &str)] = &[
@@ -34,17 +82,17 @@ const LAYER: &[(&str, &str)] = &[
 
 /// Run as `nu` with these arguments; the exit code is what ran's.
 pub fn run(args: &[String]) -> io::Result<i32> {
-    let pid = std::process::id().to_string();
-    match std::env::var(RAN).ok().as_deref() {
-        Some(ran) if ran == pass(args) => {
-            return replace_with(Command::new(real_nu()).env(RAN, pid).args(args));
+    if let Some(last) = Mark::read() {
+        let mark = Mark::new(args, false);
+        if last.args == mark.args && last.pass {
+            return replace_with(nushell().env(RAN, mark.to_string()).args(args));
         }
-        Some(ran) if ran.split(':').next() == Some(pid.as_str()) => {
+        // An `exec` of another `nu` keeps the process too, but not the arguments.
+        if last.args == mark.args || last.round >= ROUNDS {
             return Err(io::Error::other(
                 "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
             ));
         }
-        _ => {}
     }
     let failed = |why: crate::Diagnostic| io::Error::other(why.to_string());
     let ran = match asked(args) {
@@ -88,21 +136,8 @@ pub(crate) fn nushell() -> Command {
 
 /// Become this [`nushell`], marked with [`RAN`].
 pub(crate) fn become_nushell(nu: &mut Command) -> io::Result<i32> {
-    let mark = if Path::new(nu.get_program()).is_absolute() {
-        std::process::id().to_string()
-    } else {
-        pass(nu.get_args())
-    };
-    replace_with(nu.env(RAN, mark))
-}
-
-/// The value of [`RAN`] for the bare `nu` with these arguments, good for that one call.
-fn pass(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> String {
-    let mut hash = DefaultHasher::new();
-    for arg in args {
-        arg.as_ref().hash(&mut hash);
-    }
-    format!("{}:{:x}", std::process::id(), hash.finish())
+    let mark = Mark::new(nu.get_args(), !Path::new(nu.get_program()).is_absolute());
+    replace_with(nu.env(RAN, mark.to_string()))
 }
 
 /// Nushell's own command line, as a usage spec.

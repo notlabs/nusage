@@ -588,10 +588,17 @@ fn a_nu_that_leads_back_here_stops() {
     let dir = std::env::temp_dir().join(format!("nusage-nu-loop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let nu = dir.join("nu");
-    std::fs::write(&nu, "#!/bin/sh\nexec \"$NUS_UNDER_TEST\" nu \"$@\"\n").unwrap();
-    std::fs::set_permissions(&nu, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The same arguments come back, or one more each time.
     // Nushell's own command, and one nusage runs.
-    for script in ["print hi", "#USAGE flag \"-x\"\nprint hi"] {
+    for (added, script) in ["", "-n"].into_iter().flat_map(|added| {
+        ["print hi", "#USAGE flag \"-x\"\nprint hi"].map(|script| (added, script))
+    }) {
+        std::fs::write(
+            &nu,
+            format!("#!/bin/sh\nexec \"$NUS_UNDER_TEST\" nu {added} \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&nu, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_nus"))
             .args(["nu", "-c", script])
             .env("PATH", &dir)
@@ -636,7 +643,7 @@ fn a_nu_another_one_ran_runs() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "inner");
 
-    // With real Nushell on PATH, `exec nus nu` from a plain `nu` stops with the loop error rather than forwarding a `#USAGE` script unread.
+    // One that `exec`s `nus nu` stays the same process, and its script is still read for `#USAGE`.
     #[cfg(unix)]
     {
         let dir = tempfile::tempdir().unwrap();
@@ -651,10 +658,8 @@ fn a_nu_another_one_ran_runs() {
             .args(["nu", "-n", "-c", &cmd])
             .output()
             .unwrap();
-        assert!(!out.status.success(), "{out:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("leads back to `nus nu`"), "{out:?}");
-        assert!(!err.contains("$usage"), "{out:?}");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi ada");
     }
 }
 
