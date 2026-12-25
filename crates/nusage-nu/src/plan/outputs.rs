@@ -95,6 +95,7 @@ pub(crate) fn collect_from_program(
     let mut collector = Collector {
         prog,
         consts: HashMap::new(),
+        loop_break: false,
         exits: Vec::new(),
     };
 
@@ -111,6 +112,7 @@ pub(crate) fn collect_from_program(
 struct Collector<'a> {
     prog: &'a ParsedProgram<'a>,
     consts: HashMap<VarId, Value>,
+    loop_break: bool,
     exits: Vec<ExitReturn>,
 }
 
@@ -371,11 +373,27 @@ impl Collector<'_> {
                             return false;
                         }
                     }
+                    "break" => {
+                        self.loop_break = true;
+                        return true;
+                    }
                     "for" | "while" | "loop" => {
+                        // Only a break in this loop can reach the statement after it.
+                        let outer_break = std::mem::take(&mut self.loop_break);
                         for arg in &call.arguments {
                             if let Some(e) = arg.expr() {
                                 self.scan_returns_in_expr(e);
                             }
+                        }
+                        let can_break = std::mem::replace(&mut self.loop_break, outer_break);
+                        let unconditional = name == "loop"
+                            || (name == "while"
+                                && call
+                                    .positional_iter()
+                                    .next()
+                                    .is_some_and(|e| matches!(e.expr, Expr::Bool(true))));
+                        if unconditional && !can_break {
+                            return true;
                         }
                         if is_tail {
                             self.exits.push(ExitReturn {
@@ -474,7 +492,10 @@ impl Collector<'_> {
                     self.walk_expr(expr, true);
                     return;
                 }
-                if name == "if" || name == "match" || name == "try" {
+                if matches!(
+                    name,
+                    "if" | "match" | "try" | "break" | "loop" | "for" | "while"
+                ) {
                     self.walk_expr(expr, false);
                     return;
                 }
@@ -799,6 +820,27 @@ fn extract_var_id(expr: &Expression) -> Option<VarId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_break_in_the_unconditional_loop_allows_fallthrough() {
+        for head in ["loop", "while true"] {
+            for suffix in ["", "\n'unreachable'"] {
+                let src = format!("{head} {{ loop {{ break }}; if true {{ return 3 }} }}{suffix}");
+                let exits = collect_exit_returns(&src, &src, None, None, &[]);
+                assert_eq!(exits.len(), 1, "{src}: {exits:?}");
+                assert_eq!(exits[0].ty, Type::Int);
+            }
+            let src = format!("{head} {{ if true {{ break }}; return 3 }}");
+            let exits = collect_exit_returns(&src, &src, None, None, &[]);
+            assert!(
+                exits.iter().any(|e| e.ty == Type::Nothing),
+                "{src}: {exits:?}"
+            );
+        }
+        let src = "while false { return 3 }";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert!(exits.iter().any(|e| e.ty == Type::Nothing), "{exits:?}");
+    }
 
     #[test]
     fn stops_after_unconditional_return_and_ignores_non_tail_do_returns() {
