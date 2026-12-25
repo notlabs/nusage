@@ -52,8 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `exec nu` and `exec` of a Nushell script work where a command wrapper runs `nus nu` in place of `nu`.
-  They stopped with "the `nu` on PATH leads back to `nus nu`".
+- `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
+  It stopped with "the `nu` on PATH leads back to `nus nu`".
 - `nus generate --out` and `nus extract` no longer leave half a file behind when they are stopped. Each file gets its name only when it is complete.
 - `nus model`, `explain` and `plan` read the task details that Mise 2026.12.17 writes, in `--context` and for the Effect client.
   `active_profiles` in a plan has the environments that a task chooses with `mise_env`.

@@ -580,7 +580,7 @@ fn a_command_runs_in_nu() {
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ab");
 }
 
-/// A `nu` first on PATH that runs `nus nu` again, as a wrapper of mise's would that nusage cannot tell for one: the second time round, the same process stops.
+/// A `nu` first on PATH that runs `nus nu` again, as a wrapper of mise's would that nusage cannot tell for one: after some rounds, the process stops.
 #[cfg(unix)]
 #[test]
 fn a_nu_that_leads_back_here_stops() {
@@ -637,7 +637,7 @@ fn a_nu_another_one_ran_runs() {
     // The mark of a `nus nu` that ran this process's parent, as a `nu` Nushell starts has.
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args(["nu", "-n", "-c", "print inner"])
-        .env("NUS_NU_PID", "1")
+        .env("NUS_NU_PID", "1:19:99999999999999:")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -660,6 +660,22 @@ fn a_nu_another_one_ran_runs() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi ada");
+
+        // Also with the same arguments, as `exec nu` typed at a prompt has.
+        let script = dir.path().join("again.nu");
+        std::fs::write(
+            &script,
+            "if AGAIN in $env { print done } else { $env.AGAIN = 1; exec $env.NUS nu -n again.nu }\n",
+        )
+        .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["nu", "-n", "again.nu"])
+            .current_dir(dir.path())
+            .env("NUS", env!("CARGO_BIN_EXE_nus"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
     }
 }
 
