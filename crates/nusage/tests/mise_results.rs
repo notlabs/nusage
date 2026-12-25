@@ -48,6 +48,10 @@ run = '''print '{"body":[1,2]}' '''
 usage = 'output ("table<made: datetime, sold: oneof<datetime, nothing>>")"csv" default=#true'
 run = 'print "made,sold\n2024-01-01,2024-01-02\n2024-01-01,"'
 
+[tasks.sale]
+usage = 'output ("record<made: datetime, sold: oneof<datetime, nothing>>")"toml" default=#true'
+run = 'print ({made: "2024-01-01", sold: null} | to toml)'
+
 [tasks.report]
 usage = '''
 flag "--preview"
@@ -247,6 +251,8 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
             r#"["2024-01-02",""]"#,
         ),
         ("mise run dates | get made.0 | describe", "datetime"),
+        ("mise run sale | get sold", "<Nothing>"),
+        ("mise run sale | get made | describe", "datetime"),
         ("mise run plain 'two words' | str trim", "two words"),
         ("mise run plain true | str trim", "true"),
         ("let n = 2; mise run plain $n | str trim", "2"),

@@ -916,14 +916,16 @@ fn resolve_depends_facade(
 /// Schema validation restores its own types and plain formats run in the caller's Nushell.
 /// Only custom readers and annotated conversions need a separate pipeline.
 fn output_pipeline(out: &Structured) -> Result<Option<String>, String> {
-    let table =
-        matches!(&out.decoder, Decoder::From { format, .. } if nusage_model::reader_infers(format));
+    let without_null = matches!(
+        &out.decoder,
+        Decoder::From { format, .. } if matches!(format.as_str(), "csv" | "tsv" | "toml")
+    );
     // A reader gives bytes where its format has them, and `into binary` can't read the list of numbers that others print.
-    // An empty cell of a CSV or TSV column is text, which is no date or size, so a column that may be empty stays as it is.
+    // CSV, TSV and TOML have no null. Nushell prints it as text, which is no date or size, so a value that may be null stays as it is.
     let conversions: Vec<_> = out
         .conversions
         .iter()
-        .filter(|c| c.ty != "binary" && !(table && !c.nullable.is_empty()))
+        .filter(|c| c.ty != "binary" && !(without_null && !c.nullable.is_empty()))
         .cloned()
         .collect();
     if out.schema.is_some() || (out.fills.is_empty() && conversions.is_empty()) {
