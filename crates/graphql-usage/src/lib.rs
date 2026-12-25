@@ -1455,20 +1455,6 @@ fn input_arg_flag(schema: &Schema, arg: &GqlInputValue, flag_name: &str) -> Node
     let required = arg.ty.is_non_null() && arg.default_value.is_none();
     let is_list = arg.ty.is_list();
     let base_name = arg.ty.named();
-    let is_bool = !is_list && base_name == "Boolean";
-
-    if is_bool && !required {
-        let mut f = Node::new("flag").arg(format!("--{flag_name}"));
-        if let Some(desc) = arg
-            .description
-            .as_deref()
-            .map(one_line)
-            .filter(|s| !s.is_empty())
-        {
-            f = f.prop("help", desc);
-        }
-        return f;
-    }
 
     let placeholder = flag_name.replace('-', "_");
     let ty_annot = match base_name {
@@ -1970,7 +1956,7 @@ mod tests {
         }
 
         type Query {
-            traces(limit: Int, from: Time, severity: Severity): TraceConnection!
+            traces(limit: Int, from: Time, severity: Severity, active: Boolean = true): TraceConnection!
             trace(traceId: ID!): Trace
         }
 
@@ -2001,6 +1987,7 @@ mod tests {
         let parsed = usage::Spec::parse_file(&spec_path).expect("valid usage KDL");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(parsed.cmd.subcommands.contains_key("traces"));
+        assert!(out.spec.contains(r#"flag (bool)"--active <active>""#));
         assert!(parsed.cmd.subcommands.contains_key("trace"));
         assert!(parsed.cmd.subcommands.contains_key("clear-signals"));
         assert!(parsed.cmd.subcommands.contains_key("query"));
