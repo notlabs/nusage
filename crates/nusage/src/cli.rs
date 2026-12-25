@@ -1221,6 +1221,9 @@ pub struct MiseOutput {
     /// Validate and restore a schema-backed response from the Nu wrapper
     #[usage(long)]
     decode: bool,
+    /// Trust the project the way the `mise run` that follows does, instead of failing in an untrusted one
+    #[usage(long)]
+    trust: bool,
     /// Original arguments to mise run, after the delimiter
     words: Vec<String>,
 }
@@ -1235,7 +1238,11 @@ impl Run for MiseOutput {
             );
             return Ok(());
         }
-        crate::mise_output::run(self.decode, self.words)
+        crate::mise_output::run(
+            self.decode,
+            self.words,
+            crate::task::Lookup::trusting(self.trust),
+        )
     }
 }
 

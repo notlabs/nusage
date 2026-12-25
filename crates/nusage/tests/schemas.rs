@@ -276,11 +276,11 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "description": "Build demo",
             "source": "/repo/mise.toml",
             "config_sources": ["/repo/mise.toml"],
-            "depends": ["lint", {"task": "gen", "args": ["--fast"]}],
+            "depends": ["lint", {"task": "gen", "args": ["--fast"], "optional": true}],
             "outputs": {"auto": true},
             "tools": {"rust": "1.85.0"},
+            "run": ["cargo build", {"task": "check", "args": ["--all"]}, {"parallel": ["one", "two"]}],
             "mise_env": "ci,test",
-            "run": ["cargo build", {"task": "check", "args": ["--all"]}],
             "usage_spec": {"name": "demo:build", "cmd": {"name": "demo:build"}}
         }),
         json!({"name": "demo:build", "mise_env": null}),
@@ -562,6 +562,9 @@ run = 'echo plain'
     let uncached = run_mise_output(&["--task-cache=off", "--report-file", "r.json", "facade"]);
     assert_eq!(uncached["cached"], false);
     assert!(uncached["report"].as_str().unwrap().ends_with("r.json"));
+
+    let unread = run_mise_output(&["nowhere"]);
+    assert!(unread["warning"].as_str().unwrap().contains("`nowhere`"));
 
     assert!(run_mise_output(&["plain_task"]).is_null());
     assert!(run_mise_output(&["--dry-run", "json_task"]).is_null());
