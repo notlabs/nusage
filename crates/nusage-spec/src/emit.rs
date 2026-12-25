@@ -3,6 +3,7 @@
 //! Used across `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage`, and `proto-usage` so every extractor formats canonical Usage KDL, protocol sidecars, overlays, and bundled JSON Schemas identically.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
 
 /// A KDL argument or property value emitted by [`Node`].
@@ -355,7 +356,57 @@ pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     {
         std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
     }
-    std::fs::write(path, bytes).map_err(|err| format!("{}: {err}", path.display()))
+    replace_file(path, bytes)
+}
+
+/// Write raw bytes to `path` in one step: whoever reads it, or stops this program, finds the old contents or the new ones, never a part.
+///
+/// The bytes go to a temporary file in the same folder, which then takes the name.
+/// A file that exists keeps its permissions, and a link still points to its target, which gets the new contents.
+/// Something other than a regular file, such as `/dev/stdout`, is written to directly.
+pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    replace(path, bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // A name for a file that is already open, where `/dev/stdout` leads: whoever redirected it may write on.
+    let descriptor = path.starts_with("/proc") || path.starts_with("/dev/fd");
+    let permissions = match std::fs::metadata(path) {
+        Ok(found) if descriptor || !found.is_file() => return std::fs::write(path, bytes),
+        Ok(found) => {
+            // A rename only asks for the folder, so a file that is protected from writing is found here.
+            std::fs::OpenOptions::new().write(true).open(path)?;
+            Some(found.permissions())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if let Ok(target) = std::fs::read_link(path) {
+        return replace(&folder.join(target), bytes);
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".nusage-").suffix(".partial");
+    // From the start no more open than the file it replaces, or as any new file.
+    #[cfg(unix)]
+    builder.permissions(
+        permissions
+            .clone()
+            .unwrap_or_else(|| std::os::unix::fs::PermissionsExt::from_mode(0o666)),
+    );
+    let mut partial = builder.tempfile_in(folder)?;
+    partial.write_all(bytes)?;
+    if let Some(permissions) = permissions {
+        partial.as_file().set_permissions(permissions)?;
+    }
+    // Unlike `persist`, this also replaces a file that someone is reading on Windows.
+    let partial = partial.into_temp_path().keep()?;
+    std::fs::rename(&partial, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&partial);
+    })
 }
 
 /// Write UTF-8 text to `path`, creating parent directories as needed.
@@ -423,6 +474,108 @@ impl OutputBundle<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Read;
+
+    #[test]
+    fn a_reader_of_the_old_file_never_sees_a_part_of_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mod.nu");
+        replace_file(&file, b"old").unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+
+        replace_file(&file, b"new and longer").unwrap();
+
+        let mut seen = String::new();
+        reader.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new and longer");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mod.nu");
+        std::fs::write(&file, "old").unwrap();
+        let writable = std::fs::metadata(&file).unwrap().permissions();
+        let mut protected = writable.clone();
+        protected.set_readonly(true);
+        std::fs::set_permissions(&file, protected).unwrap();
+
+        // Root may write to it all the same.
+        let refused = std::fs::OpenOptions::new().write(true).open(&file).is_err();
+        assert_eq!(replace_file(&file, b"new").is_err(), refused);
+        assert_eq!(std::fs::read(&file).unwrap() == b"old", refused);
+
+        let missing = dir.path().join("missing/mod.nu");
+        assert!(replace_file(&missing, b"new").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::set_permissions(&file, writable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions_and_a_link_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let file = dir.path().join("mod.nu");
+        replace_file(&file, b"old").unwrap();
+        assert_eq!(mode(&file), mode(&plain), "a new file has the usual mode");
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let link = dir.path().join("link.nu");
+        symlink("mod.nu", &link).unwrap();
+        replace_file(&link, b"new").unwrap();
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("mod.nu"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+        assert_eq!(mode(&file), 0o750);
+
+        let ahead = dir.path().join("ahead.nu");
+        symlink("later.nu", &ahead).unwrap();
+        replace_file(&ahead, b"first").unwrap();
+        assert_eq!(std::fs::read_link(&ahead).unwrap(), Path::new("later.nu"));
+        assert_eq!(
+            std::fs::read(dir.path().join("later.nu")).unwrap(),
+            b"first"
+        );
+
+        replace_file(Path::new("/dev/null"), b"new").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_file_is_written_to_directly_whatever_link_names_it() {
+        use std::os::{fd::AsRawFd, unix::fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let link = dir.path().join("link");
+        let mut open = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let descriptor = open.as_raw_fd();
+        symlink(format!("/dev/fd/{descriptor}"), &link).unwrap();
+        for path in [
+            format!("/proc/self/fd/{descriptor}").into(),
+            format!("/dev/fd/{descriptor}").into(),
+            link,
+        ] {
+            replace_file(&path, b"module\n").unwrap();
+            open.write_all(b"trailer\n").unwrap();
+            assert_eq!(
+                std::fs::read(&log).unwrap(),
+                b"module\ntrailer\n",
+                "{path:?}"
+            );
+        }
+    }
 
     #[test]
     fn renders_typed_nodes_in_either_builder_order() {
