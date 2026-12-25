@@ -628,7 +628,7 @@ impl RpcConnection {
 
     /// Stream notifications followed by the final result.
     /// Each request queues its own events, so a slow reader cannot block other calls.
-    /// A reader that falls [`MAX_STREAM_QUEUE`] events behind gets those events and then an error.
+    /// A reader that falls 65,536 events behind gets those events and then an error.
     pub fn request_streaming_channel(
         &self,
         method: String,
