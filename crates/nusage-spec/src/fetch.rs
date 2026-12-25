@@ -14,6 +14,19 @@ pub fn public_url(mut url: Url) -> Url {
     url
 }
 
+/// The credentials of a request, which its answer may repeat.
+pub struct Hidden(Vec<String>);
+
+impl Hidden {
+    /// Replace every credential in a message from the server.
+    pub fn redact(&self, mut message: String) -> String {
+        for value in self.0.iter().filter(|s| !s.is_empty()) {
+            message = message.replace(value, "***");
+        }
+        message
+    }
+}
+
 /// Send a document request without exposing URL or header credentials in diagnostics.
 pub fn fetch(
     action: &str,
@@ -21,6 +34,16 @@ pub fn fetch(
     headers: &[String],
     build: impl FnOnce(Url) -> RequestBuilder,
 ) -> Result<Response, String> {
+    fetch_with_hidden(action, url, headers, build).map(|(response, _)| response)
+}
+
+/// [`fetch`] for an answer whose text ends up in a message, along with what to redact there.
+pub fn fetch_with_hidden(
+    action: &str,
+    url: &str,
+    headers: &[String],
+    build: impl FnOnce(Url) -> RequestBuilder,
+) -> Result<(Response, Hidden), String> {
     let shown = Url::parse(url).map_err(|_| format!("{action}: invalid URL"))?;
     let mut req = build(shown.clone());
     let mut hidden: Vec<String> = shown.query_pairs().map(|(_, v)| v.into_owned()).collect();
@@ -58,15 +81,13 @@ pub fn fetch(
         }
     }
     let resp = client.execute(req).map_err(fetch_error)?;
+    hidden.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let hidden = Hidden(hidden);
     let status = resp.status();
     if !status.is_success() {
-        let mut message = resp.text().unwrap_or_default();
-        hidden.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        for value in hidden.iter().filter(|s| !s.is_empty()) {
-            message = message.replace(value, "***");
-        }
+        let message = hidden.redact(resp.text().unwrap_or_default());
         return Err(format!("{action} {shown}: HTTP {status}\n{message}"));
     }
 
-    Ok(resp)
+    Ok((resp, hidden))
 }

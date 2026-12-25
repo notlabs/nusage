@@ -14,7 +14,7 @@ use nusage_spec::emit::{
     Node, OutputBundle, auth_nodes, auth_requirements, first_paragraph_line as line, json_output,
     kebab_case as word, render_nodes as document_text, set_dialect,
 };
-use nusage_spec::schema_flag::FlagType;
+use nusage_spec::schema_flag::{FlagType, resolve_ref, schema_primary_type};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use usage_rs::{Args, Run};
@@ -853,8 +853,12 @@ impl Command {
                 _ => continue,
             };
             let ty = if let Some(schema) = &parameter.schema {
-                let bundled = resolver.bundle(param_file.as_deref(), at, schema)?;
-                FlagType::from_schema(&bundled, &bundled)
+                let schema = match resolver.bundle(param_file.as_deref(), at, schema) {
+                    Ok(bundled) => bundled,
+                    // A flag doesn't show the inside of an object, so a missing reference in there doesn't matter.
+                    Err(_) => resolver.deref_chain(param_file.as_deref(), schema, at)?.0,
+                };
+                FlagType::from_schema(list_branch(&schema), &schema)
             } else {
                 FlagType::default()
             };
@@ -1569,6 +1573,19 @@ fn has_uri_scheme(s: &str) -> bool {
 // ============================================================================
 // Parameter Typing, Media Selection, Server Variables, Auth & Overlays
 // ============================================================================
+
+/// The list in a parameter that takes one text or a list of them, because a list can also hold just one.
+fn list_branch(schema: &Value) -> &Value {
+    let resolved = resolve_ref(schema, schema, 0);
+    ["anyOf", "oneOf"]
+        .iter()
+        .filter_map(|keyword| resolved[*keyword].as_array())
+        .flatten()
+        .map(|branch| (branch, schema_primary_type(branch, schema, 0)))
+        .find(|(_, ty)| !matches!(ty, None | Some("string")))
+        .filter(|(_, ty)| *ty == Some("array"))
+        .map_or(schema, |(branch, _)| branch)
+}
 
 fn expand_server_url(server: &Server) -> String {
     let mut url = server.url.clone();

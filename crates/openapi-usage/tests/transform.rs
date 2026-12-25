@@ -29,6 +29,39 @@ fn help_is_reserved_only_for_flags() {
 }
 
 #[test]
+fn a_parameter_that_takes_one_text_or_a_list_stays_a_list() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "components":{"schemas":{"Tags":{"type":"array","items":{"type":"string"}}}},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"tags","in":"query","schema":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"integer"}},{"type":"null"}]}},
+            {"name":"shared","in":"query","schema":{"oneOf":[{"type":"string"},{"$ref":"#/components/schemas/Tags"}]}},
+            {"name":"count","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}}]}}
+        ]}}}
+    });
+    let spec: usage::Spec = transform(&doc, &Options::default())
+        .unwrap()
+        .spec
+        .parse()
+        .unwrap();
+    let flags = &spec.cmd.subcommands.values().next().unwrap().flags;
+    let list = |name: &str| flags.iter().find(|flag| flag.name == name).unwrap().var;
+    assert!(list("tags") && list("shared") && !list("count"));
+}
+
+#[test]
+fn a_reference_missing_inside_an_object_parameter_does_not_stop_the_extraction() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"filter","in":"query","schema":{"type":"object","properties":{"a":{"$ref":"https://example.com/s.json"}}}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(out.spec.contains("--filter"), "{}", out.spec);
+}
+
+#[test]
 fn scalar_unions_keep_all_types_and_open_choices() {
     let doc = json!({
         "openapi":"3.1.0", "info":{"title":"Demo"},

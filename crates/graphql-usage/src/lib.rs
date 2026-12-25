@@ -102,7 +102,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
     };
 
     if let Some(url) = &args.introspect {
-        let resp = nusage_spec::fetch::fetch("introspect", url, &args.header, |url| {
+        let build = |url| {
             let req = reqwest::blocking::Client::new()
                 .post(url)
                 .json(&json!({ "query": INTROSPECTION_QUERY }));
@@ -111,11 +111,13 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
             } else {
                 req
             }
-        })?;
+        };
+        let (resp, hidden) =
+            nusage_spec::fetch::fetch_with_hidden("introspect", url, &args.header, build)?;
         let json_doc: Value = resp
             .json()
             .map_err(|err| format!("introspect: invalid JSON: {}", err.without_url()))?;
-        transform_introspection(&json_doc, &options).map_err(|e| e.to_string())
+        transform_introspection(&json_doc, &options).map_err(|e| hidden.redact(e.to_string()))
     } else if let Some(path) = &args.schema {
         let text =
             std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
