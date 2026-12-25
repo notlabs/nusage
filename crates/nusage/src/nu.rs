@@ -312,13 +312,22 @@ fn layer(nusage: &Path, args: &[String]) -> io::Result<PathBuf> {
         .join("kakehashi")
         .join(digest(&files));
     for (path, text) in &files {
-        let file = dir.join(path);
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(text) {
-            std::fs::create_dir_all(file.parent().expect("a file in the layer"))?;
-            std::fs::write(&file, text)?;
-        }
+        write_layer_file(&dir.join(path), text)?;
     }
     Ok(dir.join("kakehashi.toml"))
+}
+
+/// Publish each complete file at once, as another editor may be reading the same layer.
+fn write_layer_file(file: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    if std::fs::read_to_string(file).ok().as_deref() != Some(text) {
+        let parent = file.parent().expect("a file in the layer");
+        std::fs::create_dir_all(parent)?;
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        pending.write_all(text.as_bytes())?;
+        pending.persist(file)?;
+    }
+    Ok(())
 }
 
 /// kakehashi's configuration in nusage's layer.
@@ -388,6 +397,17 @@ pub(crate) fn replace_with(command: &mut Command) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_layer_file_leaves_existing_readers_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kakehashi.toml");
+        std::fs::write(&file, "old").unwrap();
+        let reader = std::fs::File::open(&file).unwrap();
+        write_layer_file(&file, "new").unwrap();
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "new");
+    }
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
