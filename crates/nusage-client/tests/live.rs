@@ -5502,7 +5502,7 @@ fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
 
     let renderer = Arc::new(|_intro: &nusage_client::mcp::Introspected| "cmd \"demo\"\n".into());
 
-    // 1. Idle timeout exits promptly even while an active `/catalog` request is stalled on upstream.
+    // 1. A `/catalog` request stalled on upstream holds the bridge only as long as its client waits.
     pool.block_on(async {
         let running = start_mcp(
             McpTarget::Http {
@@ -5532,21 +5532,19 @@ fn mcp_bridge_shuts_down_promptly_when_catalog_stalls_on_upstream() {
             .await
             .expect("upstream tools/list should be entered");
 
-        let started = std::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3), running.wait())
-            .await
-            .expect("bridge with stalled /catalog must exit promptly on idle timeout")
-            .unwrap();
+        let stopped = running.wait();
+        tokio::pin!(stopped);
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "idle shutdown took {:?}",
-            started.elapsed()
+            tokio::time::timeout(Duration::from_millis(600), &mut stopped)
+                .await
+                .is_err(),
+            "a bridge must outlive its idle timeout while a client waits for /catalog"
         );
-        let cat_res = tokio::time::timeout(Duration::from_secs(2), cat_task)
+        cat_task.abort();
+        tokio::time::timeout(Duration::from_secs(3), stopped)
             .await
-            .expect("active /catalog client must not hang after bridge shutdown")
+            .expect("bridge must exit once the client of a stalled /catalog is gone")
             .unwrap();
-        assert!(cat_res.is_err(), "stalled /catalog should fail on shutdown");
     });
 
     // 2. Explicit shutdown also completes promptly while `/usage.kdl` is stalled on upstream.
