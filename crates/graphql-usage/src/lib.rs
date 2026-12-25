@@ -1804,6 +1804,9 @@ fn make_nullable(schema: Value) -> Value {
             Some(Value::String(ty)) if ty != "null" => {
                 let mut copy = obj.clone();
                 copy.insert("type".into(), json!([ty, "null"]));
+                if let Some(Value::Array(values)) = copy.get_mut("enum") {
+                    values.push(Value::Null);
+                }
                 return Value::Object(copy);
             }
             Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some("null")) => {
@@ -1926,6 +1929,17 @@ mod tests {
                 .get("type")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_nullable_enum_fields_accept_null() {
+        let out = transform_sdl("enum State { OPEN CLOSED } type Item { id: ID! state: State required: State! } type Query { item: Item! }", &Options::default()).unwrap();
+        let schema =
+            nushell_schema::validate::Schema::new(&out.schemas["schemas/item.schema.json"])
+                .unwrap();
+        assert!(schema.is_valid(&json!({"id":"1","state":null,"required":"OPEN"})));
+        assert!(!schema.is_valid(&json!({"id":"1","state":null,"required":null})));
+        assert!(!schema.is_valid(&json!({"id":"1","state":"BAD","required":"OPEN"})));
     }
 
     const SAMPLE_SDL: &str = r#"
