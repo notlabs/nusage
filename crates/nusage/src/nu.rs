@@ -319,13 +319,8 @@ fn layer(nusage: &Path, args: &[String]) -> io::Result<PathBuf> {
 
 /// Publish each complete file at once, as another editor may be reading the same layer.
 fn write_layer_file(file: &Path, text: &str) -> io::Result<()> {
-    use std::io::Write;
     if std::fs::read_to_string(file).ok().as_deref() != Some(text) {
-        let parent = file.parent().expect("a file in the layer");
-        std::fs::create_dir_all(parent)?;
-        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-        pending.write_all(text.as_bytes())?;
-        pending.persist(file)?;
+        nusage_spec::emit::write_file(file, text.as_bytes()).map_err(io::Error::other)?;
     }
     Ok(())
 }
