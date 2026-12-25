@@ -1014,7 +1014,7 @@ mod tests {
             ("mut r = {a: 1}; $r = ($r | insert b 2); $r", Type::record()),
             (
                 "mut t = [{name: a}]; $t = ($t | insert n 1); $t",
-                Type::table(),
+                Type::list(Type::record()),
             ),
             (
                 "mut r = {u: {x: 1}}; $r.u = ($r.u | insert y 2); $r",
