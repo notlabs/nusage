@@ -225,9 +225,9 @@ pub struct Analysis {
     pub header: Option<Diagnostic>,
     /// Why the script cannot have a module its calls name ([`crate::modules`]), which the interpreter would refuse it for.
     pub modules: Option<String>,
-    /// Static Nu syntax, type, and closed `$usage` field diagnostics from the shared parse pass.
+    /// Nushell syntax and type diagnostics from the shared parse pass.
     pub syntax_errors: Vec<nusage_nu::ScriptCheckError>,
-    /// Static typed-error (`nusage-error`) match exhaustiveness and propagation diagnostics.
+    /// Shared diagnostics for usage fields, typed errors and outputs.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
 }
 
@@ -556,7 +556,17 @@ fn analyze_with_cache_in_env_and_host(
             extra_usage: &usage_check_fields,
             output_handlers,
         });
+    let mut syntax_errors = static_analysis.syntax_errors;
     let mut error_diagnostics = static_analysis.error_diagnostics;
+    // Nu's language server supplies its own parse diagnostics, but only we know these fields.
+    for field in syntax_errors.extract_if(.., |err| err.code == "undeclared_usage_field") {
+        error_diagnostics.push(nusage_nu::plan::PlanDiagnostic {
+            level: "error".into(),
+            code: field.code.into(),
+            message: field.message,
+            line: field.line,
+        });
+    }
     for (cmd, (_, exits)) in output_targets.iter().zip(&static_analysis.handler_exits) {
         error_diagnostics.extend(crate::script_contract::check_static_outputs(
             cmd, None, exits,
@@ -572,7 +582,7 @@ fn analyze_with_cache_in_env_and_host(
         calls,
         header,
         modules,
-        syntax_errors: static_analysis.syntax_errors,
+        syntax_errors,
         error_diagnostics,
     })
 }

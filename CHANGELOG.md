@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
 - `nus check` no longer rejects a returned record or table for fields added after its `mut` declaration.
+- `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
   It stopped with "the `nu` on PATH leads back to `nus nu`".
 - `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.

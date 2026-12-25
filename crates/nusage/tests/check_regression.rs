@@ -352,7 +352,7 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
     let script = dir.join("check_shared.nu");
     fs::write(
         &script,
-        "#!/usr/bin/env nus\n#USAGE output (int)\"nuon\" default=#true\nmatch (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n\"not_an_int\"\n",
+        "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\n#USAGE output (int)\"nuon\" default=#true\nprint $usage.args.nme\nmatch (gate check) {\n    { _tag: \"Ok\", value: $v } => $v\n}\n\"not_an_int\"\n",
     )
     .unwrap();
 
@@ -365,6 +365,13 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
         .unwrap();
     assert!(!check_out.status.success());
     let check_stderr = String::from_utf8_lossy(&check_out.stderr);
+    assert_eq!(
+        check_stderr
+            .matches("line 4 [undeclared_usage_field]")
+            .count(),
+        1,
+        "{check_stderr}"
+    );
     assert!(
         check_stderr.contains("non_exhaustive_result_match") && check_stderr.contains("Blocked"),
         "{check_stderr}"
@@ -393,7 +400,9 @@ fn nus_check_and_inspect_share_error_and_output_diagnostics() {
         .filter_map(|d| d["code"].as_str())
         .collect();
     assert!(
-        codes.contains(&"non_exhaustive_result_match") && codes.contains(&"output_type_mismatch"),
+        codes.contains(&"non_exhaustive_result_match")
+            && codes.contains(&"output_type_mismatch")
+            && codes.contains(&"undeclared_usage_field"),
         "expected nus inspect to report the exact same error_diagnostics as nus check: {report}"
     );
 
