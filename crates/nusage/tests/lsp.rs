@@ -637,7 +637,7 @@ fn a_nu_another_one_ran_runs() {
     // The mark of a `nus nu` that ran this process's parent, as a `nu` Nushell starts has.
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args(["nu", "-n", "-c", "print inner"])
-        .env("NUS_NU_PID", "1:19:99999999999999:")
+        .env("NUS_NU_PID", "1:100:")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

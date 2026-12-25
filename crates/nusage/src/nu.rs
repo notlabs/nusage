@@ -8,7 +8,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
 
 use usage::parse::TokenRole;
 
@@ -19,17 +18,14 @@ pub const SERVING: &str = "NUS_LSP";
 /// A `nu` that Nushell starts in turn is a process of its own, and a script nusage runs has the mark hidden.
 pub(crate) const RAN: &str = "NUS_NU_PID";
 
-/// A process that comes back to `nus nu` this often in a row, each time within [`SOON`], goes round in a loop.
-/// `exec nu` typed at a prompt, and commands that `exec` one another, also come back, but not like that.
-const ROUNDS: u32 = 20;
-const SOON: Duration = Duration::from_secs(2);
+/// A process that has come back to `nus nu` this often goes round in a loop, which takes about a second.
+/// `exec nu` typed at a prompt, and commands that `exec` one another, also come back, but not that often.
+const ROUNDS: u32 = 100;
 
 /// What `nus nu` last ran as this process.
 struct Mark {
-    /// How often in a row the process came back to `nus nu` soon.
+    /// How often the process came back to `nus nu` before that.
     round: u32,
-    /// When it ran, as the time since 1970.
-    at: Duration,
     /// The hash of arguments that may come back once: [`real_nu`] found no Nushell on PATH, and the bare `nu` can be a command wrapper.
     /// They then go straight on to `nu`, so Mise's shim skips the active wrapper and installs a missing Nushell.
     pass: Option<u64>,
@@ -45,32 +41,15 @@ impl Mark {
         }
         Some(Self {
             round: parts.next()?.parse().ok()?,
-            at: Duration::from_millis(parts.next()?.parse().ok()?),
             pass: parts.next()?.parse().ok(),
         })
     }
 
-    /// The mark of a run now, after this one.
-    fn next(last: Option<&Self>) -> Self {
-        let at = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        Self {
-            round: last
-                .filter(|last| at.saturating_sub(last.at) < SOON)
-                .map_or(0, |last| last.round.saturating_add(1)),
-            at,
-            pass: None,
-        }
-    }
-
-    fn put_on(&self, nu: &mut Command) {
-        let pass = self.pass.map(|hash| hash.to_string()).unwrap_or_default();
-        let at = self.at.as_millis();
-        nu.env(
-            RAN,
-            format!("{}:{}:{at}:{pass}", std::process::id(), self.round),
-        );
+    /// Set the mark of the next run on the `nu` that is to become this process.
+    fn put_on(nu: &mut Command, pass: Option<u64>) {
+        let round = Self::read().map_or(0, |last| last.round + 1);
+        let pass = pass.map(|hash| hash.to_string()).unwrap_or_default();
+        nu.env(RAN, format!("{}:{round}:{pass}", std::process::id()));
     }
 }
 
@@ -97,15 +76,14 @@ const LAYER: &[(&str, &str)] = &[
 /// Run as `nu` with these arguments; the exit code is what ran's.
 pub fn run(args: &[String]) -> io::Result<i32> {
     if let Some(last) = Mark::read() {
-        let mark = Mark::next(Some(&last));
-        if mark.round >= ROUNDS {
+        if last.round >= ROUNDS {
             return Err(io::Error::other(
                 "the `nu` on PATH leads back to `nus nu`: there is no Nushell past it",
             ));
         }
         if last.pass == Some(hash(args)) {
             let mut nu = nushell();
-            mark.put_on(&mut nu);
+            Mark::put_on(&mut nu, None);
             return replace_with(nu.args(args));
         }
     }
@@ -151,11 +129,9 @@ pub(crate) fn nushell() -> Command {
 
 /// Become this [`nushell`], marked with [`RAN`].
 pub(crate) fn become_nushell(nu: &mut Command) -> io::Result<i32> {
-    let mut mark = Mark::next(Mark::read().as_ref());
-    if !Path::new(nu.get_program()).is_absolute() {
-        mark.pass = Some(hash(nu.get_args()));
-    }
-    mark.put_on(nu);
+    let bare = !Path::new(nu.get_program()).is_absolute();
+    let pass = bare.then(|| hash(nu.get_args()));
+    Mark::put_on(nu, pass);
     replace_with(nu)
 }
 
@@ -422,18 +398,6 @@ mod tests {
             Asked::Lsp(rest) => Some(rest),
             _ => None,
         }
-    }
-
-    #[test]
-    fn only_quick_returns_in_a_row_are_a_loop() {
-        let mut mark = Mark::next(None);
-        assert_eq!(mark.round, 0);
-        for round in 1..=ROUNDS {
-            mark = Mark::next(Some(&mark));
-            assert_eq!(mark.round, round);
-        }
-        mark.at -= SOON;
-        assert_eq!(Mark::next(Some(&mark)).round, 0);
     }
 
     #[test]
