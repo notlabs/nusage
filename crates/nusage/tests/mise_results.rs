@@ -715,6 +715,53 @@ export def count [usage] { {all: 2} }
     );
 }
 
+/// Typed and untyped declared errors keep the same types and JSON schemas in a Mise task's model as in its script's model.
+#[cfg(unix)]
+#[test]
+fn mise_model_errors_match_script_model() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let script = dir.join("lookup.nu");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error ("record<id: string>")"NotFound"
+#NUSAGE nusage-error "Forbidden"
+match $usage.args.id {
+  "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: null}} }
+  $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
+}
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let project = "[tasks.lookup]\nfile = \"lookup.nu\"\n";
+
+    let script_out = caller(dir, project)
+        .args(["model", "--json", script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(script_out.status.success(), "{script_out:?}");
+    let script_model: serde_json::Value = serde_json::from_slice(&script_out.stdout).unwrap();
+
+    let task_out = caller(dir, project)
+        .args(["model", "--mise", "--json", "lookup"])
+        .output()
+        .unwrap();
+    assert!(task_out.status.success(), "{task_out:?}");
+    let task_model: serde_json::Value = serde_json::from_slice(&task_out.stdout).unwrap();
+
+    let script_errors = &script_model["commands"][0]["errors"];
+    let task_errors = &task_model["commands"][0]["errors"];
+    assert_eq!(task_errors, script_errors);
+    assert_eq!(task_errors[1]["tag"], "Forbidden");
+    assert_eq!(task_errors[1]["payload_type"], "any");
+    assert_eq!(task_errors[1]["json_schema"], serde_json::json!({}));
+}
+
 /// `which` searches every directory of PATH for a command that is not loaded, which takes long where some are slow, as those of Windows are under WSL.
 #[test]
 fn no_nushell_code_searches_path_for_the_plugin() {

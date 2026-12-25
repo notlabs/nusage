@@ -2692,7 +2692,7 @@ fn lower_errors(
                     })?;
                     nu_ty
                 }
-                None if execution.script().is_some() => NuType("any".into()),
+                None if spec.matcher.is_none() => NuType("any".into()),
                 None if matches!(execution, Execution::Rpc(_)) => {
                     NuType("record<code: int, message: string, data: any>".into())
                 }
