@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nus check` reports each missing module once per import.
+- `mise run` restores the dates, file sizes and durations that a script declares in its output type.
+- Editors starting `nus nu --lsp` together can no longer read a partially written kakehashi configuration or query.
 - `nus extract mcp` reads resource templates from snapshots using the protocol spelling `resourceTemplates`.
 - `nus extract graphql` reports the server’s introspection errors when no schema was returned.
 - `nus plan` treats the raw GraphQL `query` command as a mutation because it accepts arbitrary documents, including mutations.

@@ -33,6 +33,27 @@ if $env.usage_format == "yaml" {
 usage = 'arg "<message>"'
 run = 'print $env.usage_message'
 
+# On Windows, Mise runs a file by the shell of `task_config` unless the task has its own.
+[tasks.measure]
+file = "measure.nu"
+shell = "nus"
+
+[tasks.packet]
+file = "packet.nu"
+shell = "nus"
+
+[tasks.bytes]
+file = "bytes.nu"
+shell = "nus"
+
+[tasks.dates]
+file = "dates.nu"
+shell = "nus"
+
+[tasks.sale]
+file = "sale.nu"
+shell = "nus"
+
 [tasks.report]
 usage = '''
 flag "--preview"
@@ -122,6 +143,48 @@ fn caller(dir: &Path, project: &str) -> Command {
 fn mise_owns_execution_and_only_declared_results_are_decoded() {
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
+    // Mise passes on the declared type only for a task that is a script.
+    for (name, ty, format, value) in [
+        (
+            "measure",
+            "record<at: datetime, size: filesize, elapsed: duration>",
+            "json",
+            "{at: 2024-01-01, size: 3kb, elapsed: 5sec}",
+        ),
+        (
+            "packet",
+            "record<at: datetime, body: binary>",
+            "json",
+            "{at: 2024-01-01, body: 0x[01 02]}",
+        ),
+        ("bytes", "record<body: binary>", "json", "{body: 0x[01 02]}"),
+        (
+            "dates",
+            "table<made: datetime, sold: oneof<datetime, nothing>>",
+            "csv",
+            "[{made: 2024-01-01, sold: null}]",
+        ),
+        (
+            "sale",
+            "record<made: datetime, sold: oneof<datetime, nothing>>",
+            "toml",
+            "{made: 2024-01-01, sold: null}",
+        ),
+    ] {
+        let script = dir.join(format!("{name}.nu"));
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env nus\n#USAGE output (\"{ty}\")\"{format}\" default=#true\n{value}\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
     // The active alias has the same output declaration in inspection and execution.
     // Usage treats a presence-only switch as present even when spelled =false.
     let model = caller(&dir, PROJECT)
@@ -199,6 +262,14 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     }
 
     for (body, expected) in [
+        ("(mise run measure) == (./measure.nu)", "true"),
+        ("mise run packet | get body | to json -r", "[1,2]"),
+        ("mise run packet | get at | describe", "datetime"),
+        ("mise run bytes | get body | to json -r", "[1,2]"),
+        ("mise run dates | get sold | to json -r", r#"[""]"#),
+        ("mise run dates | get made.0 | describe", "datetime"),
+        ("mise run sale | get sold", "<Nothing>"),
+        ("mise run sale | get made | describe", "datetime"),
         ("mise run plain 'two words' | str trim", "two words"),
         ("mise run plain true | str trim", "true"),
         ("let n = 2; mise run plain $n | str trim", "2"),

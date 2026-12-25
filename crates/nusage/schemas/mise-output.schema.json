@@ -47,7 +47,7 @@
           "type": "boolean"
         },
         "pipeline": {
-          "description": "Custom Nushell decoder pipeline from `nusage-decode`, or null.",
+          "description": "Nushell pipeline for a custom decoder or declared type conversions, or null when the format and schema suffice.",
           "type": ["string", "null"]
         },
         "schema": {

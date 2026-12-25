@@ -480,16 +480,6 @@ fn resolve_against(path: &Path, base: &Path) -> PathBuf {
     std::path::absolute(&joined).unwrap_or(joined)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
 fn read_source(path: &Path, texts: &Texts) -> Option<String> {
     texts
         .get(path)
@@ -634,7 +624,7 @@ fn resolve_live_templates(
         let script_abs = std::path::absolute(&script).unwrap_or_else(|_| script.clone());
         let matches_script = |task: &MiseListedTask| {
             resolve_task_file(task, Some(probe_dir))
-                .is_some_and(|resolved| same_path(&script_abs, &resolved))
+                .is_some_and(|resolved| crate::common::same_path(&script_abs, &resolved))
         };
 
         // Try targeted `mise tasks info --json` first. Only skip `mise tasks ls` when `info`
@@ -995,15 +985,8 @@ impl Resolver {
     }
 }
 
-/// Assemble a script or script tree, delegating `#MISE extends` to native `mise` only when no explicit [`SpecContext`] was supplied and a script declares `#MISE extends`.
-pub fn assemble_script(
-    root: &Path,
-    texts: &Texts,
-    explicit: Option<&SpecContext>,
-) -> Result<Assembled, Diagnostic> {
-    if let Some(ctx) = explicit {
-        return assemble_in_with_context(root, texts, Some(ctx));
-    }
+/// Assemble a script or script tree, asking Mise for any templates named by `#MISE extends`.
+pub fn assemble_script(root: &Path, texts: &Texts) -> Result<Assembled, Diagnostic> {
     let mut cached = None;
     let templates =
         resolve_live_templates(root, collect_extends_refs(root, texts), None, &mut cached)?;
@@ -1014,13 +997,12 @@ pub fn assemble_script(
     assemble_in_with_context(root, texts, (!ctx.is_empty()).then_some(&ctx))
 }
 
-/// Assemble and model a script or script tree, keeping explicit [`SpecContext`] authoritative and invoking native `mise` at most once (and zero times for standalone Usage/nusage scripts).
+/// Assemble and model a script or script tree, asking Mise for templates and task types as needed.
 pub fn assemble_and_model(
     root: &Path,
     texts: &Texts,
-    explicit: Option<&SpecContext>,
 ) -> Result<(Assembled, CommandTree), Diagnostic> {
-    assemble_for_command(root, &CommandPath::root(), texts, explicit)
+    assemble_for_command(root, &CommandPath::root(), texts)
 }
 
 /// A direct file invocation fixes the command prefix before Usage parses argv.
@@ -1030,7 +1012,6 @@ pub(crate) fn assemble_for_command(
     root: &Path,
     requested: &CommandPath,
     texts: &Texts,
-    explicit: Option<&SpecContext>,
 ) -> Result<(Assembled, CommandTree), Diagnostic> {
     let mut refs = collect_extends_refs(root, texts);
     let mut deferred = BTreeSet::new();
@@ -1052,11 +1033,6 @@ pub(crate) fn assemble_for_command(
             nusage_spec::assemble_directory(root, texts, context, &deferred)
         }
     };
-    if let Some(ctx) = explicit {
-        let assembled = assemble(Some(ctx))?;
-        let tree = nusage_model::model_with_context(&assembled, Some(ctx))?;
-        return Ok((assembled, tree));
-    }
     let mut cached = None;
     let templates = resolve_live_templates(root, refs, None, &mut cached)?;
     let mut ctx = SpecContext {
