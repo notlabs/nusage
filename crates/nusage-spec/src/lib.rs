@@ -28,8 +28,8 @@ pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::Diagnostic;
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
-    Header, HeaderNode, ScriptHeader, Texts, declares_usage, names_nusage, own_output_type,
-    own_output_type_in, read_header, read_header_in, read_header_with_context,
+    Header, HeaderNode, ScriptHeader, Texts, declares_usage, has_usage_header, names_nusage,
+    own_output_type, own_output_type_in, read_header, read_header_in, read_header_with_context,
     read_subcommand_header, script_mise_extends,
 };
 pub use input::{
