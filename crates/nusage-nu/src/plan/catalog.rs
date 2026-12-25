@@ -702,12 +702,12 @@ impl EffectCatalog {
     ///
     /// Only `.kdl` spec files are loaded (scripts are ignored), and parsing is strictly inert (never executes `mount run=...`).
     /// Precedence: explicit `nusage-effect` > native Usage `effect=` > protocol sidecar defaults.
-    pub fn load_spec_file(&mut self, path: &Path) {
+    pub fn load_spec_file(&mut self, path: &Path) -> Result<(), nusage_spec::Diagnostic> {
         if path.extension().and_then(|e| e.to_str()) != Some("kdl") {
-            return;
+            return Ok(());
         }
         let Ok(text) = fs::read_to_string(path) else {
-            return;
+            return Ok(());
         };
         let _ = self.load_kdl(&text, path);
 
@@ -826,7 +826,7 @@ impl EffectCatalog {
                 Protocol::Http(http) => {
                     // OpenAPI writes requirements in the sibling overlay, relative to the spec's bin.
                     // An optional login has a wire mapping but no requirement.
-                    for (mut path, entries) in nusage_spec::http::sibling_requirements(path) {
+                    for (mut path, entries) in nusage_spec::http::sibling_requirements(path)? {
                         path.0.insert(0, bin_name.clone());
                         self.requirements.entry(path).or_default().extend(entries);
                     }
@@ -919,6 +919,7 @@ impl EffectCatalog {
                 }
             }
         }
+        Ok(())
     }
 
     /// Insert a single entry directly (useful in tests).
@@ -2086,7 +2087,7 @@ cmd "custom" effect="read" {
 
         let mut cat = EffectCatalog::default();
         for p in [&gql_spec, &rpc_spec, &mcp_spec, &grpc_spec, &native_spec] {
-            cat.load_spec_file(p);
+            cat.load_spec_file(p).unwrap();
         }
 
         let gql_q = cat.resolve("gql", &s(&["viewer"]));
@@ -2157,8 +2158,8 @@ cmd "custom" effect="read" {
         .unwrap();
 
         let mut cat = EffectCatalog::default();
-        cat.load_spec_file(&kdl_spec);
-        cat.load_spec_file(&script);
+        cat.load_spec_file(&kdl_spec).unwrap();
+        cat.load_spec_file(&script).unwrap();
 
         assert!(
             !marker.exists(),

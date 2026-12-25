@@ -6,6 +6,122 @@ use openapi_usage::{Options, Transformed, transform};
 use serde_json::json;
 
 #[test]
+fn openapi_194_split_operation_keeps_its_login_and_relative_references() {
+    let dir = std::env::temp_dir().join(format!("openapi-split-{}", std::process::id()));
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    std::fs::write(
+        resources.join("read.yml"),
+        r#"
+operationId: readItem
+security: [{key: []}]
+parameters:
+  - $ref: filter.yml
+"#,
+    )
+    .unwrap();
+    std::fs::write(resources.join("filter.yml"), "name: filter\nin: query\n").unwrap();
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Split"},
+        "components":{"securitySchemes":{"key":{"type":"apiKey","in":"header","name":"X-Key"}}},
+        "paths":{"/items":{"get":{"$ref":"resources/read.yml"}}}
+    });
+    let run = || openapi_usage::transform_with_base(&doc, Some(&dir), &Options::default());
+    let out = run().unwrap();
+    assert!(out.http.contains(r#"cmd "read-item""#) && out.spec.contains("--filter"));
+    assert!(out.http.contains(r#"auth "header" name="X-Key""#));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(matches!(run(), Err(openapi_usage::Error::Reference { .. })));
+}
+
+fn login_document(security: serde_json::Value) -> serde_json::Value {
+    json!({
+        "openapi":"3.1.0", "info":{"title":"Example"}, "security":security,
+        "components":{"securitySchemes":{
+            "key":{"type":"apiKey","in":"header","name":"X-Key"},
+            "cookie":{"type":"apiKey","in":"cookie","name":"session"},
+            "oauth":{"type":"oauth2"},
+            "basic":{"type":"http","scheme":"basic"},
+            "bearer":{"type":"http","scheme":"bearer"},
+            "auth":{"type":"apiKey","in":"header","name":"authorization"}
+        }},
+        "paths":{"/a":{"get":{"operationId":"read"}}}
+    })
+}
+
+#[test]
+fn openapi_194_keeps_the_supported_part_only_if_no_complete_alternative_exists() {
+    for entry in [
+        json!({"oauth":[], "key":[]}),
+        json!({"key":[], "cookie":[]}),
+    ] {
+        let out = transform(&login_document(json!([entry])), &Options::default()).unwrap();
+        assert!(out.http.contains(r#"auth "header" name="X-Key""#));
+        assert!(out.overlay.unwrap().contains("EXAMPLE_TOKEN"));
+        let out = transform(
+            &login_document(json!([entry, {"basic":[]}])),
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(out.http.contains(r#"auth "basic""#) && !out.http.contains("X-Key"));
+    }
+}
+
+#[test]
+fn openapi_194_colliding_headers_make_a_login_partial() {
+    for entry in [
+        json!({"basic":[], "bearer":[]}),
+        json!({"auth":[], "basic":[]}),
+    ] {
+        let out = transform(
+            &login_document(json!([entry, {"key":[]}])),
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(out.http.contains("X-Key") && !out.http.contains("basic"));
+        let out = transform(&login_document(json!([entry])), &Options::default()).unwrap();
+        assert_eq!(out.http.matches("auth \"").count(), 1);
+    }
+}
+
+#[test]
+fn openapi_194_explicit_auth_fills_gaps_but_never_an_explicit_public_operation() {
+    let mut doc = login_document(json!([{"key":[]}]));
+    let options = Options {
+        auths: vec!["query:ticket".into()],
+        ..Default::default()
+    };
+    assert!(
+        transform(
+            &doc,
+            &Options {
+                auths: vec!["nonsense".into()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    doc["paths"]["/b"] = json!({"get":{"operationId":"other","security":[{"oauth":[]}]}});
+    doc["paths"]["/c"] = json!({"get":{"operationId":"public","security":[]}});
+    for (security, count) in [
+        (json!([{"key":[]}]), 1),
+        (json!([]), 2),
+        (json!([{"oauth":[]}]), 2),
+    ] {
+        doc["security"] = security;
+        let out = transform(&doc, &options).unwrap();
+        assert_eq!(out.http.matches("ticket").count(), count, "{}", out.http);
+        assert!(
+            !out.http
+                .split_once("cmd \"public\"")
+                .unwrap()
+                .1
+                .contains("auth")
+        );
+    }
+}
+
+#[test]
 fn openapi_194_only_schema_positions_contain_references() {
     let data = json!({"$ref": "not-a-reference"});
     let schema = json!({

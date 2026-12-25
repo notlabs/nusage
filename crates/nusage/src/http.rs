@@ -248,7 +248,7 @@ fn wrapper(tree: &CommandTree, service: &Service, command: &Command) -> Result<D
             arms.push((
                 "$status".to_string(),
                 defect_expr(
-                    r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.body)""#,
+                    r#"$"($resp.method | str uppercase) ($resp.url) answered undeclared status ($status)\n($resp.message)""#,
                 )?,
             ));
         }

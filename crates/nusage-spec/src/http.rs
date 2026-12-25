@@ -32,19 +32,20 @@ use crate::{CommandPath, CommandRequirements, Diagnostic};
 
 /// OpenAPI writes the required variables beside the mapping.
 /// Read only requirements here, so discovering a bundle cannot load commands or run a mount.
-pub fn sibling_requirements(source: &Path) -> CommandRequirements {
+pub fn sibling_requirements(source: &Path) -> Result<CommandRequirements, Diagnostic> {
     let Some(stem) = source
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".usage.kdl"))
     else {
-        return CommandRequirements::new();
+        return Ok(CommandRequirements::new());
     };
     let overlay = source.with_file_name(format!("{stem}.overlay.kdl"));
-    fs::read_to_string(&overlay)
-        .ok()
-        .and_then(|text| crate::require::parse_catalog_kdl(&text, &overlay).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(&overlay) {
+        Ok(text) => crate::require::parse_catalog_kdl(&text, &overlay),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CommandRequirements::new()),
+        Err(err) => Err(Diagnostic::new(&overlay, format!("cannot read: {err}"))),
+    }
 }
 
 /// The mapping: the service, and a request per command.

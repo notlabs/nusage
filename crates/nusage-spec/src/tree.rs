@@ -311,7 +311,7 @@ pub fn assemble_http(
         source,
         overlays,
         crate::http::read_http(http)?,
-    );
+    )?;
     Ok(assembled)
 }
 
@@ -330,7 +330,7 @@ pub fn assemble_protocol(
     }
     match crate::protocol::read_protocol(protocol_file)? {
         crate::protocol::Protocol::Http(http) => {
-            attach_http(&mut assembled, source, overlays, http)
+            attach_http(&mut assembled, source, overlays, http)?
         }
         other => assembled.protocol = Some(other),
     }
@@ -342,9 +342,9 @@ fn attach_http(
     source: &Path,
     overlays: &[PathBuf],
     http: crate::http::Http,
-) {
+) -> Result<(), Diagnostic> {
     if overlays.is_empty() {
-        for (path, entries) in crate::http::sibling_requirements(source) {
+        for (path, entries) in crate::http::sibling_requirements(source)? {
             assembled
                 .requirements
                 .entry(path)
@@ -353,6 +353,7 @@ fn attach_http(
         }
     }
     assembled.http = Some(http);
+    Ok(())
 }
 
 /// [`assemble`] for a script or a tree, reading each script from the text `texts` holds for it when it holds one: as an editor has the scripts, saved or not.

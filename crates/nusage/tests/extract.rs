@@ -84,7 +84,8 @@ fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
     let mut doc = json!({
         "openapi": "3.1.0", "info": {"title": "Library", "version": 1},
         "servers": [{"url":"http://h:{port}", "variables":{"port":{"default":8080}}}],
-        "paths": {"/items": {"get": {"summary": {"value":"s3cret"}, "responses":null}}}
+        "paths": {"/items": {"get": {"summary": {"value":"s3cret"}, "responses":null},
+            "post": {"summary": 42, "description": null}}}
     });
     std::fs::write(&source, doc.to_string()).unwrap();
     let extract = || {
@@ -98,9 +99,11 @@ fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
     let out = extract();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    for field in ["warning", "version", "default", "summary", "responses"] {
+    for field in ["warning", "version", "default", "summary", "2 occurrences"] {
         assert!(stderr.contains(field), "{stderr}");
     }
+    assert_eq!(stderr.matches("summary").count(), 1);
+    assert!(!stderr.contains("responses") && !stderr.contains("description"));
     assert!(!stderr.contains("s3cret"));
     generates_with_auth(
         dir.path(),
@@ -125,6 +128,22 @@ fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
     let out = openapi_usage::transform(&doc, &Default::default()).unwrap();
     assert!(out.http.contains(r#"auth "bearer""#) && !out.http.contains(r#"auth "query""#));
     assert!(!out.overlay.unwrap().contains("nusage-require"));
+
+    doc["info"] = json!({"title":123, "description": null});
+    doc["components"] = json!({"securitySchemes":null});
+    doc["security"] = json!(null);
+    doc["servers"] = json!([{"url":"https://example.org","variables":null},
+        {"url":"https://{region}.example.org","variables":{"region":{}}}]);
+    doc["paths"] = json!({"/gone":null, "/items":{"get":null,"post":{"description":null}}});
+    std::fs::write(&source, doc.to_string()).unwrap();
+    let out = extract();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("title"), "{stderr}");
+    assert_eq!(stderr.matches("warning").count(), 1, "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).matches("cmd ").count(),
+        1
+    );
 }
 
 #[test]

@@ -646,7 +646,7 @@ pub(crate) fn plan_with_draft_in(
     let mut nu_lib_dirs: Vec<PathBuf> = Vec::new();
 
     for spec_path in &context.usage_specs {
-        catalog.load_spec_file(spec_path);
+        catalog.load_spec_file(spec_path)?;
     }
     for dir in &context.nu_lib_dirs {
         if !nu_lib_dirs.contains(dir) {
@@ -702,7 +702,7 @@ pub(crate) fn plan_with_draft_in(
     }
 
     for spec_path in &options.specs {
-        catalog.load_spec_file(spec_path);
+        catalog.load_spec_file(spec_path)?;
     }
     for tool in &options.tools {
         if let Some((key, ver)) = tool.split_once('=') {
