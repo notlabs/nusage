@@ -45,13 +45,10 @@ export def local [usage] { $usage }
 
 #[test]
 fn root_argv_and_direct_file_resolve_only_the_selected_branch() {
-    let Ok(nu) = Command::new("nu")
+    let nu = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
         .output()
-    else {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return;
-    };
+        .unwrap();
     assert!(nu.status.success(), "{nu:?}");
     let dir = std::env::temp_dir().join(format!("nusage-route-{}", std::process::id()));
     let tools = dir.join("tools");
@@ -186,13 +183,10 @@ $usage.cmd | str join ' '
 
 #[test]
 fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
-    let Ok(nu) = Command::new("nu")
+    let nu = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
         .output()
-    else {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"));
-        return;
-    };
+        .unwrap();
     assert!(nu.status.success(), "{nu:?}");
     let dir = std::env::temp_dir().join(format!("nusage-route-ann-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

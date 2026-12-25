@@ -19,23 +19,6 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn find_nu() -> Option<String> {
-    if Command::new("nu").arg("--version").output().is_ok() {
-        return Some("nu".to_string());
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let mise_nu = format!("{home}/.local/share/mise/installs/nu/latest/.mise-bins/nu");
-        if Path::new(&mise_nu).is_file() {
-            return Some(mise_nu);
-        }
-    }
-    assert!(
-        std::env::var("CI").as_deref() != Ok("true"),
-        "nu is not on PATH"
-    );
-    None
-}
-
 fn nus_bin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nus"))
         .parent()
@@ -44,14 +27,13 @@ fn nus_bin_dir() -> PathBuf {
 }
 
 fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
-    let nu = find_nu().expect("nu available");
     let mut paths: Vec<PathBuf> = extra_path.iter().map(|p| p.to_path_buf()).collect();
     paths.push(nus_bin_dir());
     if let Some(existing) = std::env::var_os("PATH") {
         paths.extend(std::env::split_paths(&existing));
     }
     let joined = std::env::join_paths(paths).unwrap();
-    Command::new(nu)
+    Command::new("nu")
         .args(["-n", "-c", script])
         .env("PATH", joined)
         .output()
@@ -62,10 +44,6 @@ fn run_nu(script: &str, extra_path: &[&Path]) -> std::process::Output {
 #[test]
 fn binary_nusage_input_via_replaces_schema_jsonl_encode_and_errors_live() {
     use std::os::unix::fs::PermissionsExt;
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
 
     let dir = temp_dir("binary");
     let bin_dir = dir.join("bin");
@@ -256,11 +234,6 @@ let r_csv = ([[k, v]; [a, 1], [b, 2]] | docproc csv | str trim)
 
 #[test]
 fn script_shim_and_interpreter_enforce_nusage_input() {
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
-
     let dir = temp_dir("script");
     let script_path = dir.join("double.nu");
     std::fs::write(
@@ -302,17 +275,6 @@ $in * 2
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                Path::new(&find_nu().unwrap())
-                    .parent()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
         .spawn()
         .unwrap();
     {
@@ -390,32 +352,24 @@ $in | to nuon
             &[],
         )
     };
-    let has_nu = find_nu().is_some();
-    if has_nu {
-        for result in [
-            live(&event),
-            run_nu(&report.partial_eval.residual_script, &[]),
-        ] {
-            assert!(result.status.success(), "{result:?}");
-            let value =
-                nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
-            let row = value.as_record().unwrap();
-            assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
-            assert_eq!(row["epoch"].as_date().unwrap().timestamp().as_second(), 5);
-            assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
-            assert!(row["extra"].is_nothing());
-            assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);
-            assert_eq!(row["data"].as_binary().unwrap(), &[0, 255]);
-        }
+    for result in [
+        live(&event),
+        run_nu(&report.partial_eval.residual_script, &[]),
+    ] {
+        assert!(result.status.success(), "{result:?}");
+        let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+        let row = value.as_record().unwrap();
+        assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
+        assert_eq!(row["epoch"].as_date().unwrap().timestamp().as_second(), 5);
+        assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
+        assert!(row["extra"].is_nothing());
+        assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);
+        assert_eq!(row["data"].as_binary().unwrap(), &[0, 255]);
     }
 
     // The minimum applies to the count of kB before conversion to bytes.
     event["size"] = json!(1);
-    let mut failures = vec![strict(&event)];
-    if has_nu {
-        failures.push(live(&event));
-    }
-    for bad in failures {
+    for bad in [strict(&event), live(&event)] {
         assert!(
             !bad.status.success()
                 && String::from_utf8_lossy(&bad.stderr).contains("does not match declared schema"),
@@ -448,25 +402,22 @@ $in | to nuon
         report.call.pipeline_input,
         PipelineInput::Present { value: batch }
     );
-    if has_nu {
-        let pipe = format!(
-            "'{event}\n{second}' | ^nus {}",
-            nusage_nu::word(&rows.to_string_lossy())
-        );
-        for result in [
-            run_nu(&pipe, &[]),
-            run_nu(&report.partial_eval.residual_script, &[]),
-        ] {
-            assert!(result.status.success(), "{result:?}");
-            let value =
-                nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
-            let rows = value.as_list().unwrap();
-            assert_eq!(rows.len(), 2);
-            assert!(rows[0].as_record().unwrap()["extra"].is_nothing());
-            let row = rows[1].as_record().unwrap();
-            assert_eq!(row["elapsed"].as_duration().unwrap(), 1_500_000);
-            assert_eq!(row["extra"].as_duration().unwrap(), 3_000_000_000);
-        }
+    let pipe = format!(
+        "'{event}\n{second}' | ^nus {}",
+        nusage_nu::word(&rows.to_string_lossy())
+    );
+    for result in [
+        run_nu(&pipe, &[]),
+        run_nu(&report.partial_eval.residual_script, &[]),
+    ] {
+        assert!(result.status.success(), "{result:?}");
+        let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+        let rows = value.as_list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].as_record().unwrap()["extra"].is_nothing());
+        let row = rows[1].as_record().unwrap();
+        assert_eq!(row["elapsed"].as_duration().unwrap(), 1_500_000);
+        assert_eq!(row["extra"].as_duration().unwrap(), 3_000_000_000);
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -651,7 +602,7 @@ $in.x
     // 2. Run the SAME `nullable-in.nu` fixture through native Nu shim AND the `nus` interpreter,
     //    verifying JSON framing parity and distinct diagnostics for missing stream, empty pipe,
     //    malformed JSON, and wrong JSON type.
-    if let Some(nu_bin) = find_nu() {
+    {
         let shim_path = dir.join("nullable-shim.nu");
         let shim_src = generate_with(&declared_script, Some(&shim_path), &[], None).unwrap();
         std::fs::write(&shim_path, &shim_src).unwrap();
@@ -679,7 +630,7 @@ $in.x
         assert_eq!(String::from_utf8_lossy(&shim_null.stdout).trim(), "0");
 
         let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
-        let nu_exe = Command::new(&nu_bin)
+        let nu_exe = Command::new("nu")
             .args(["-n", "-c", "print $nu.current-exe"])
             .env_remove("MISE_LOCKED")
             .output()
@@ -687,7 +638,7 @@ $in.x
             .filter(|o| o.status.success())
             .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
             .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from(&nu_bin));
+            .expect("real Nu executable");
         let test_bin = dir.join("test-bin");
         std::fs::create_dir_all(&test_bin).unwrap();
         #[cfg(unix)]
@@ -815,8 +766,6 @@ $in.x
 
         // 3. Mise file-task discovery + raw `usage lint` + `nus spec` + actual `mise run` execution
         //    on the single `#USAGE` + `#NUSAGE` authoring surface (zero warnings, output preserved).
-        if Command::new("mise").arg("--version").output().is_ok()
-            && Command::new("usage").arg("--version").output().is_ok()
         {
             let mise_dir = dir.join("mise-proj");
             let task_dir = mise_dir.join(".mise/tasks");
@@ -1054,9 +1003,6 @@ $v
 
 #[test]
 fn event_schema_input_enforced_identically_across_stdin_nested_and_generated_calls() {
-    if find_nu().is_none() {
-        return;
-    }
     let dir = temp_dir("event-boundaries");
     std::fs::write(
         dir.join("schemas/event.json"),
@@ -1320,19 +1266,9 @@ $payload | ./event.nu | to nuon
 
 #[test]
 fn binary_and_scalar_text_stdin_inputs_preserve_types() {
-    let Some(nu_bin) = find_nu() else {
-        eprintln!("skipped: nu is not available");
-        return;
-    };
     let dir = temp_dir("binary-and-scalars");
     let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
     let mut path_entries = vec![nus_bin_dir()];
-    if let Some(nu_dir) = Path::new(&nu_bin)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        path_entries.push(nu_dir.to_path_buf());
-    }
     if let Some(existing) = std::env::var_os("PATH") {
         path_entries.extend(std::env::split_paths(&existing));
     }
@@ -1443,10 +1379,6 @@ if $in == null { "null" } else { $"($in | describe):($in | encode hex)" }
 #[test]
 fn binary_replaces_handles_rest_and_switch_params_without_false_positives() {
     use std::os::unix::fs::PermissionsExt;
-    if find_nu().is_none() {
-        eprintln!("skipped: nu is not available");
-        return;
-    }
 
     let dir = temp_dir("replaces-rest-switch");
     let bin_path = dir.join("echoer");

@@ -3,5 +3,5 @@ release-plz = "0.5.0"
 
 # The release is the commit this leaves to make: pushed to main, release.yml tags it.
 [tasks.release]
-description = "Bump the versions and write the changelog from the commits since the last tag"
+description = "Bump the versions and put the handwritten release notes under the new version"
 run = "release-plz update"

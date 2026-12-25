@@ -1,5 +1,4 @@
 //! `nus lsp` in front of the pinned `nu --lsp`: requests are sent together, then answers are read through the shutdown acknowledgment before exit, draining all complete frames.
-//! Without `nu` on PATH the session is skipped, except in CI, where it fails.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -45,12 +44,7 @@ fn at(text: &str, word: &str, into: usize) -> Json {
 }
 
 /// The answers to a session: each request's result by id, and the diagnostics last published for the document.
-/// `None` when there is no `nu` to run it with.
-fn session(
-    open: &str,
-    change: Option<&str>,
-    requests: &[(&str, Json)],
-) -> Option<(Vec<Json>, Vec<Json>)> {
+fn session(open: &str, change: Option<&str>, requests: &[(&str, Json)]) -> (Vec<Json>, Vec<Json>) {
     session_with(&["lsp"], &[], open, change, requests)
 }
 
@@ -61,26 +55,16 @@ fn session_with(
     open: &str,
     change: Option<&str>,
     requests: &[(&str, Json)],
-) -> Option<(Vec<Json>, Vec<Json>)> {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "CI runs the language server against nu, and nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return None;
-    }
-    Some(
-        exchange_session(
-            server,
-            vars,
-            open,
-            change,
-            requests,
-            Duration::from_secs(30),
-        )
-        .expect("a complete LSP session"),
+) -> (Vec<Json>, Vec<Json>) {
+    exchange_session(
+        server,
+        vars,
+        open,
+        change,
+        requests,
+        Duration::from_secs(30),
     )
+    .expect("a complete LSP session")
 }
 
 fn exchange_session(
@@ -331,9 +315,7 @@ fn mise_is_visible_without_claiming_the_usage_header() {
             json!({"position": at(text, "$usage", 1)}),
         ),
     ];
-    let Some((results, diagnostics)) = session(text, None, &requests) else {
-        return;
-    };
+    let (results, diagnostics) = session(text, None, &requests);
     assert!(said(&diagnostics).is_empty(), "{diagnostics:?}");
     assert!(
         results[0]["contents"]["value"]
@@ -371,9 +353,7 @@ fn a_script_is_checked_as_nusage_runs_it() {
         ),
         ("textDocument/documentSymbol", json!({})),
     ];
-    let Some((results, diagnostics)) = session(&text, Some(&broken), &requests) else {
-        return;
-    };
+    let (results, diagnostics) = session(&text, Some(&broken), &requests);
     // `$usage` has the header's type.
     let hover = results[0]["contents"]["value"].as_str().unwrap();
     assert!(hover.contains("args: record<who: string>"), "{hover}");
@@ -415,9 +395,7 @@ fn a_header_that_does_not_read_is_said_and_the_script_still_checks() {
     let text = std::fs::read_to_string(caller())
         .unwrap()
         .replace("#USAGE arg \"<who>\"", "#USAGE arg \"<who>\" {");
-    let Some((_, diagnostics)) = session(&text, None, &[]) else {
-        return;
-    };
+    let (_, diagnostics) = session(&text, None, &[]);
     let said = said(&diagnostics);
     assert!(
         said.iter()
@@ -437,9 +415,7 @@ fn a_script_nusage_does_not_run_passes_as_it_is() {
     let text = std::fs::read_to_string(caller())
         .unwrap()
         .replace("#!/usr/bin/env nus", "#!/usr/bin/env nu");
-    let Some((_, diagnostics)) = session(&text, None, &[]) else {
-        return;
-    };
+    let (_, diagnostics) = session(&text, None, &[]);
     // Nushell sees no `$usage` in a script it runs itself.
     let said = said(&diagnostics);
     assert!(
@@ -459,26 +435,15 @@ fn a_shebang_typed_or_taken_away_changes_what_nushell_sees() {
             .any(|(_, message)| message.contains("Variable not found"))
     };
     // Typed: from the change on, Nushell knows `$usage`.
-    let Some((_, typed)) = session(&plain, Some(&text), &[]) else {
-        return;
-    };
+    let (_, typed) = session(&plain, Some(&text), &[]);
     assert!(!unknown(&typed), "{:?}", said(&typed));
     // Taken away: Nushell sees the script as it is, with no `$usage` in it.
-    let Some((_, taken)) = session(&text, Some(&plain), &[]) else {
-        return;
-    };
+    let (_, taken) = session(&text, Some(&plain), &[]);
     assert!(unknown(&taken), "{:?}", said(&taken));
 }
 
 #[test]
 fn an_editor_that_goes_without_saying_exit_ends_the_session() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return;
-    }
     // Nushell's own server would wait for `exit` with its input closed, and so would the
     // server in front of it.
     let document = uri(&caller());
@@ -537,9 +502,7 @@ fn nu_lsp_is_nusages_server_when_kakehashi_is_not_there() {
         json!({"position": at(&text, "$usage.args.who", 1)}),
     )];
     let vars = [("PATH", without_kakehashi())];
-    let Some((results, _)) = session_with(&["nu", "--lsp"], &vars, &text, None, &requests) else {
-        return;
-    };
+    let (results, _) = session_with(&["nu", "--lsp"], &vars, &text, None, &requests);
     let hover = results[0]["contents"]["value"].as_str().unwrap();
     assert!(hover.contains("args: record<who: string>"), "{hover}");
 }
@@ -555,9 +518,7 @@ fn the_nu_a_server_of_nusages_starts_is_nushells_own() {
     // `-n`: a Nushell of a home of its own says so on standard output as it writes its
     // configuration files.
     let server = ["nu", "--lsp", "-n"];
-    let Some((results, _)) = session_with(&server, &vars, &text, None, &requests) else {
-        return;
-    };
+    let (results, _) = session_with(&server, &vars, &text, None, &requests);
     // Nushell's own server, which knows no `$usage`.
     let hover = results[0]["contents"]["value"].as_str().unwrap();
     assert!(!hover.contains("record<"), "{hover}");
@@ -565,13 +526,6 @@ fn the_nu_a_server_of_nusages_starts_is_nushells_own() {
 
 #[test]
 fn a_command_runs_in_nu() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return;
-    }
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args(["nu", "-n", "-c", "print ([a b] | str join)"])
         .output()
@@ -627,13 +581,6 @@ fn a_nu_that_leads_back_here_stops() {
 
 #[test]
 fn a_nu_another_one_ran_runs() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        return;
-    }
     // The mark of a `nus nu` that ran this process's parent, as a `nu` Nushell starts has.
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .args(["nu", "-n", "-c", "print inner"])
@@ -703,9 +650,7 @@ fn package(name: &str) -> PathBuf {
 fn a_call_is_checked_against_the_module_its_word_names() {
     let root = package("calls");
     let text = "#!/usr/bin/env nus\ngreet twice abc\n";
-    let Some((_, diagnostics)) = session(text, None, &[]) else {
-        return;
-    };
+    let (_, diagnostics) = session(text, None, &[]);
     let without = said(&diagnostics);
     assert!(without.iter().all(|(line, _)| *line != 1), "{without:?}");
     let modules = (
@@ -716,7 +661,7 @@ fn a_call_is_checked_against_the_module_its_word_names() {
         modules.clone(),
         ("NUS_TOOLS", "{greeter: '1.2.0'}".to_string()),
     ];
-    let (_, diagnostics) = session_with(&["lsp"], &vars, text, None, &[]).unwrap();
+    let (_, diagnostics) = session_with(&["lsp"], &vars, text, None, &[]);
     let with = said(&diagnostics);
     assert!(
         with.iter()
@@ -724,7 +669,7 @@ fn a_call_is_checked_against_the_module_its_word_names() {
         "{with:?}"
     );
     let vars = [modules, ("NUS_TOOLS", "{greeter: '1.3.0'}".to_string())];
-    let (_, diagnostics) = session_with(&["lsp"], &vars, text, None, &[]).unwrap();
+    let (_, diagnostics) = session_with(&["lsp"], &vars, text, None, &[]);
     let other = said(&diagnostics);
     assert!(
         other
@@ -741,9 +686,7 @@ fn the_editor_checks_modules_used_only_by_a_called_script() {
     let helper = root.join("helper.nu");
     std::fs::write(&helper, "#!/usr/bin/env nus\ngreet twice abc\n").unwrap();
     let text = format!("#!/usr/bin/env nus\nnu {}\n", helper.display());
-    let Some((_, without)) = session(&text, None, &[]) else {
-        return;
-    };
+    let (_, without) = session(&text, None, &[]);
     assert!(said(&without).is_empty(), "{without:?}");
     let vars = [
         (
@@ -752,7 +695,7 @@ fn the_editor_checks_modules_used_only_by_a_called_script() {
         ),
         ("NUS_TOOLS", "{greeter: '1.2.0'}".to_string()),
     ];
-    let (_, diagnostics) = session_with(&["lsp"], &vars, &text, None, &[]).unwrap();
+    let (_, diagnostics) = session_with(&["lsp"], &vars, &text, None, &[]);
     let messages = said(&diagnostics);
     assert!(
         messages.iter().any(|(_, message)| message.contains("int")),
@@ -774,9 +717,7 @@ fn an_unsaved_callee_can_add_a_package_dependency() {
         ),
         ("NUS_TOOLS", "{greeter: '1.3.0'}".to_string()),
     ];
-    let Some((_, saved)) = session_with(&["lsp"], &vars, &text, None, &[]) else {
-        return;
-    };
+    let (_, saved) = session_with(&["lsp"], &vars, &text, None, &[]);
     assert!(said(&saved).is_empty(), "{saved:?}");
     let (_, diagnostics) = exchange_documents(
         &["lsp"],
@@ -824,10 +765,7 @@ cmd "check" {
         "#!/usr/bin/env nus\nuse {:?} *\nmatch (gate check) {{\n    {{ _tag: \"Ok\", value: $v }} => $v\n}}\n",
         mod_path.to_string_lossy()
     );
-    let Some((_, diagnostics)) = session(&text, None, &[]) else {
-        let _ = std::fs::remove_dir_all(&dir);
-        return;
-    };
+    let (_, diagnostics) = session(&text, None, &[]);
     let messages = said(&diagnostics);
     assert!(
         messages.iter().any(|(line, msg)| *line == 2
@@ -873,15 +811,6 @@ fn nu_lsp_strips_only_the_parsed_flag_token_not_flag_values() {
 
 #[test]
 fn lsp_spec_flag_code_actions_hover_and_cross_file_sync_work_end_to_end() {
-    if Command::new("nu").arg("--version").output().is_err() {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "CI runs the language server against nu, and nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = std::env::temp_dir().join(format!("nusage-lsp-e2e-v2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -922,7 +851,7 @@ export def show [request] {
         ),
     ];
     let (results, diagnostics) =
-        session_with(&["lsp", "--spec", &spec_arg], &[], text, None, &requests).unwrap();
+        session_with(&["lsp", "--spec", &spec_arg], &[], text, None, &requests);
 
     assert!(
         said(&diagnostics)

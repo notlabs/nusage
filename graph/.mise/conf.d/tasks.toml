@@ -5,11 +5,24 @@ dynamic = ["mise.toml", "check.nu", "assemble.nu"]
 cache = { enabled = true }
 
 [tasks.test]
+depends = [":unit", ":acceptance"]
+
+# Acceptance cases build workspaces from the entire repository.
+[tasks.acceptance]
+cache = { enabled = false }
 run = '''
 nu --no-config-file -c '
 use "{{tools.nutest.path}}/nutest"
-let results = nutest run-tests --fail --strategy {threads: 1} --returns table --display terminal
+let results = nutest run-tests --path acceptance_test.nu --fail --strategy {threads: 1} --returns table --display terminal
 $results | get output | flatten | each { print $in } | ignore
+'
+'''
+
+[tasks.unit]
+run = '''
+nu --no-config-file -c '
+use "{{tools.nutest.path}}/nutest"
+nutest run-tests --match-suites "^(?!acceptance_test$)" --fail --strategy {threads: 1} --display terminal
 '
 '''
 sources = [
@@ -18,7 +31,6 @@ sources = [
   "**/*.toml",
   "**/*.json",
   "**/*.kdl",
-  "**/*.gotmpl",
   "plugin/**/*.lua",
 ]
 outputs = []
@@ -26,16 +38,8 @@ outputs = []
 [tasks.check]
 file = "check.nu"
 depends = [":test"]
-sources = [
-  "**/*.nu",
-  "**/*.sh",
-  "**/*.toml",
-  "**/*.json",
-  "**/*.kdl",
-  "**/*.gotmpl",
-  "plugin/**/*.lua",
-]
-outputs = []
+# Providers discover inputs outside graph/ and validate them with the current nus.
+cache = { enabled = false }
 
 [tasks.assemble]
 sources = ["assemble.nu", "common.nu", "discovery.nu", "materialize.json"]

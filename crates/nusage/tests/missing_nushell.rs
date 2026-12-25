@@ -16,9 +16,9 @@ fn exe(name: &str) -> String {
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn real_tool(name: &str) -> Option<PathBuf> {
+fn real_tool(name: &str) -> PathBuf {
     let file = exe(name);
-    let found = std::env::var_os("PATH")
+    std::env::var_os("PATH")
         .into_iter()
         .flat_map(|raw| std::env::split_paths(&raw).collect::<Vec<_>>())
         .find_map(|dir| {
@@ -31,24 +31,14 @@ fn real_tool(name: &str) -> Option<PathBuf> {
                     || (d.ends_with("shims") && d.join(".mode").is_file())
             });
             (real.is_file() && ok && !shim).then_some(real)
-        });
-    if found.is_none() {
-        assert_ne!(
-            std::env::var("CI").as_deref(),
-            Ok("true"),
-            "CI needs {name}"
-        );
-        eprintln!("skipped: {name} is not on PATH");
-    }
-    found
+        })
+        .unwrap_or_else(|| panic!("{name} is not on PATH"))
 }
 
-fn tools() -> Option<(&'static Path, &'static Path)> {
-    static TOOLS: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
-    let (nu, mise) = TOOLS
-        .get_or_init(|| Some((real_tool("nu")?, real_tool("mise")?)))
-        .as_ref()?;
-    Some((nu, mise))
+fn tools() -> (&'static Path, &'static Path) {
+    static TOOLS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+    let (nu, mise) = TOOLS.get_or_init(|| (real_tool("nu"), real_tool("mise")));
+    (nu, mise)
 }
 
 fn nu_config(file: &Path, version: &str) -> String {
@@ -226,7 +216,7 @@ fn run(cmd: &mut Command, label: &str) -> Output {
 /// `nus nu -c` and a `#!/usr/bin/env nus` script install a missing `nu` through Mise's shim with exact stdout.
 #[test]
 fn nus_nu_and_shebang_script_install_missing_nu() {
-    let Some((nu, mise)) = tools() else { return };
+    let (nu, mise) = tools();
 
     let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
     let out = run(
@@ -269,7 +259,7 @@ fn nus_nu_and_shebang_script_install_missing_nu() {
 #[cfg(unix)]
 #[test]
 fn an_installed_nu_does_not_keep_the_pass() {
-    let Some((nu, mise)) = tools() else { return };
+    let (nu, mise) = tools();
     let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
     fs::write(
         sb.root.join("project/required.nu"),
@@ -289,7 +279,7 @@ fn an_installed_nu_does_not_keep_the_pass() {
 /// Raising the configured `nu` version while an older version is installed installs the new version and runs it.
 #[test]
 fn raised_nu_version_installs_over_older_installed_version() {
-    let Some((nu, mise)) = tools() else { return };
+    let (nu, mise) = tools();
     let sb = Sandbox::new(mise);
     let old = sb.root.join("old-nu-standin");
     fs::write(&old, "#!/bin/sh\necho old\n").unwrap();
@@ -330,7 +320,7 @@ fn raised_nu_version_installs_over_older_installed_version() {
 /// With auto-install disabled, `nus nu` exits non-zero, names the missing version on stderr, and writes nothing to stdout.
 #[test]
 fn auto_install_disabled_reports_missing_version_without_stdout() {
-    let Some((nu, mise)) = tools() else { return };
+    let (nu, mise) = tools();
     let sb = Sandbox::with_project_nu(mise, nu, "0.118.0");
     let mut cmd = sb.cmd(NUS, "project", true);
     cmd.env("MISE_AUTO_INSTALL", "0")
@@ -345,7 +335,7 @@ fn auto_install_disabled_reports_missing_version_without_stdout() {
 /// Installing global `nu` inside an untrusted plain `[tools]` project leaves that project untrusted.
 #[test]
 fn untrusted_plain_project_stays_untrusted() {
-    let Some((nu, mise)) = tools() else { return };
+    let (nu, mise) = tools();
     let sb = Sandbox::new(mise);
     fs::write(sb.root.join("config/config.toml"), nu_config(nu, "0.118.0")).unwrap();
     fs::write(

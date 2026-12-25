@@ -6,6 +6,94 @@ use openapi_usage::{Options, Transformed, transform};
 use serde_json::json;
 
 #[test]
+fn relative_servers_in_local_files_leave_the_service_url_to_the_environment() {
+    let doc = json!({"openapi":"3.1.0", "info":{"title":"Demo"}, "servers":[{"url":"/api/v3"}], "paths":{"/items":{"get":{}}}});
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(!out.http.contains("base "), "{}", out.http);
+}
+
+#[test]
+fn help_is_reserved_only_for_flags() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/{help}":{"get":{"operationId":"help","parameters":[
+            {"name":"help","in":"query","schema":{"type":"string"}},
+            {"name":"help","in":"path","required":true,"schema":{"type":"string"}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(out.spec.contains(r#"cmd "help""#));
+    assert!(out.spec.contains(r#"arg "<help>""#));
+    assert!(out.spec.contains(r#"flag "--help-query""#));
+    assert!(out.http.contains(r#"query "help" flag="help-query""#));
+}
+
+#[test]
+fn a_parameter_that_takes_one_text_or_a_list_stays_a_list() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "components":{"schemas":{"Tags":{"type":"array","items":{"type":"string"}}}},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"tags","in":"query","schema":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"integer"}},{"type":"null"}]}},
+            {"name":"shared","in":"query","schema":{"oneOf":[{"type":"string"},{"$ref":"#/components/schemas/Tags"}]}},
+            {"name":"count","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}}]}},
+            {"name":"sort","in":"query","schema":{"anyOf":[{"type":"string","enum":["asc","desc"]},{"type":"array","items":{"type":"string"}}]}},
+            {"name":"since","in":"query","schema":{"anyOf":[{"type":"string","format":"date-time"},{"type":"array","items":{"type":"string"}}]}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap().spec;
+    let spec: usage::Spec = out.parse().unwrap();
+    let flags = &spec.cmd.subcommands.values().next().unwrap().flags;
+    let list = |name: &str| flags.iter().find(|flag| flag.name == name).unwrap().var;
+    assert!(list("tags") && list("shared"), "{out}");
+    assert!(!list("count") && !list("sort") && !list("since"), "{out}");
+    assert!(
+        out.contains(r#"choices "asc" "desc""#) && !out.contains("strict"),
+        "{out}"
+    );
+    assert!(out.contains(r#"arg (datetime)"<SINCE>""#), "{out}");
+}
+
+#[test]
+fn a_reference_missing_inside_an_object_parameter_does_not_stop_the_extraction() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"filter","in":"query","schema":{"type":"object","properties":{"a":{"$ref":"https://example.com/s.json"}}}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(out.spec.contains("--filter"), "{}", out.spec);
+}
+
+#[test]
+fn scalar_unions_keep_all_types_and_open_choices() {
+    let doc = json!({
+        "openapi":"3.1.0", "info":{"title":"Demo"},
+        "paths":{"/items":{"get":{"parameters":[
+            {"name":"id","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"string"}]}},
+            {"name":"code","in":"query","schema":{"type":["string","integer","null"]}},
+            {"name":"model","in":"query","schema":{"anyOf":[{"type":"string"},{"enum":["m1","m2"]}]}},
+            {"name":"color","in":"query","schema":{"anyOf":[{"type":"boolean","const":false},{"enum":["auto","always"]}]}}
+        ]}}}
+    });
+    let out = transform(&doc, &Options::default()).unwrap();
+    assert!(
+        out.spec.contains(r#"arg ("oneof<int, string>")"<ID>""#),
+        "{}",
+        out.spec
+    );
+    assert!(out.spec.contains(r#"arg ("oneof<string, int>")"<CODE>""#));
+    assert!(out.spec.contains(r#"choices "m1" "m2" strict=#false"#));
+    assert!(
+        out.spec.contains(r#"choices "false" "auto" "always""#),
+        "{}",
+        out.spec
+    );
+    out.spec.parse::<usage::Spec>().unwrap();
+}
+
+#[test]
 fn openapi_194_split_operation_keeps_its_login_and_relative_references() {
     let dir = std::env::temp_dir().join(format!("openapi-split-{}", std::process::id()));
     let resources = dir.join("resources");

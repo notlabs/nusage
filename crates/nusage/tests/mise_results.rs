@@ -139,16 +139,6 @@ fn caller(dir: &Path, project: &str) -> Command {
 
 #[test]
 fn mise_owns_execution_and_only_declared_results_are_decoded() {
-    for tool in ["nu", "mise"] {
-        if Command::new(tool).arg("--version").output().is_err() {
-            assert!(
-                std::env::var("CI").as_deref() != Ok("true"),
-                "missing {tool}"
-            );
-            eprintln!("skipped: {tool} unavailable");
-            return;
-        }
-    }
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let measure = dir.join("measure.nu");
@@ -396,15 +386,6 @@ run = '''print --stderr "no result"'''
 /// A typed call returns the result of the task it names, or an error that a script can read.
 #[test]
 fn a_typed_call_returns_its_own_result_or_says_why_not() {
-    for tool in ["nu", "mise"] {
-        if Command::new(tool).arg("--version").output().is_err() {
-            assert!(
-                std::env::var("CI").as_deref() != Ok("true"),
-                "missing {tool}"
-            );
-            return;
-        }
-    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::write(dir.join("input"), "1").unwrap();
@@ -596,15 +577,6 @@ fn no_nushell_code_searches_path_for_the_plugin() {
 #[cfg(unix)]
 #[test]
 fn mise_depends_facade_with_bare_nuon_output_decodes_once() {
-    if Command::new("mise").arg("--version").output().is_err()
-        || Command::new("nu").arg("--version").output().is_err()
-    {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "CI requires both mise and nu on PATH"
-        );
-        return;
-    }
     let root = env::temp_dir().join(format!(
         "nusage-mise-facade-{}-{}",
         std::process::id(),

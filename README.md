@@ -1,4 +1,4 @@
-# nusage: bootstrap with `mise plugins link nusage-graph ./graph/plugin`
+# nusage
 
 Typed Nushell commands from usage-annotated scripts, and typed wrappers from the usage specs of binaries and services.
 The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early development.
@@ -6,6 +6,29 @@ The command is `nus`, and so is the shebang, `#!/usr/bin/env nus`. Early develop
 - `crates/`: `nus` and its crates; `nus --help` for the CLI, and each crate's documentation, `cargo doc --workspace --no-deps`, for what it is.
 - `effect/`: [`@notlabs/nusage`](effect/README.md), the typed Effect client: scripts as TypeScript functions, and forms for tasks.
 - `mergiraf/`: Mergiraf, the structural merge tool `jj resolve` runs here, built with patches that teach it Nushell.
+
+## Install
+
+Add this to your project's `mise.toml`.
+Use a prerelease for the commands and Nushell plugin described here.
+Mise selects the newest eligible build for your platform.
+
+```toml
+[tools]
+"github:notlabs/nusage" = [
+  { version = "latest", version_prefix = "v", prerelease = "true", os = ["linux/x64"] },
+  { version = "latest", version_prefix = "linux-arm64/v", prerelease = "true", os = ["linux/arm64"] },
+  { version = "latest", version_prefix = "macos-arm64/v", prerelease = "true", os = ["macos/arm64"] },
+  { version = "latest", version_prefix = "macos-x64/v", prerelease = "true", os = ["macos/x64"] },
+  { version = "latest", version_prefix = "windows-x64/v", prerelease = "true", os = ["windows/x64"] },
+]
+```
+
+`nus` also needs `nu` and `usage`.
+Add both with the versions in [`share/nusage.toml`](share/nusage.toml), because the plugin only loads in the Nushell version it was built for.
+
+Run `mise install`, then `mise exec -- nus --help` to check the installation.
+To use the optional [Nushell plugin](#nushell-plugin), run `mise exec -- nus plugin register`.
 
 ## Scripts
 
@@ -594,7 +617,7 @@ See [Trace scripts and requests](#trace-scripts-and-requests).
 
 ## Nushell plugin
 
-Release archives ship `nus` and `nu_plugin_nus` together, and each platform has its own series of releases.
+The [prereleases recommended above](#install) ship `nus` and `nu_plugin_nus` together, and each platform has its own series of releases.
 Those for Linux `x86_64` are named like `v0.3.0`. The others have the platform in front, as in `windows-x64/v0.3.0`: `linux-arm64`, `macos-arm64`, `macos-x64` or `windows-x64`.
 [`share/nusage.toml`](share/nusage.toml) has the Mise entry that installs the newest version built for the platform.
 It leaves prereleases out. To get them too, set `nusage_prerelease = "true"` in the `[vars]` of the config that includes it.
@@ -652,7 +675,9 @@ The root tests run `mise run usage:sync --check` to verify the CLI, source corpu
 External CLI specs and overlays live colocated inside their owning `bri` slices rather than in a central catalog.
 The built `target/install/bin/nus` is on the development PATH; `//:build` refreshes it.
 
-After linking the plugin, `mise tasks ls --all` refuses once while writing the graph; run it again.
+Link the development plugin with `mise plugins link nusage-graph ./graph/plugin`.
+The first `mise tasks ls --all` refuses once while writing the graph.
+Run it again to list the tasks.
 Run `mise run //:build` to install the local binaries, then `mise install --monorepo` for the remaining tools.
 The build runs `cargo build --workspace --locked` once and copies the workspace's binary artifacts from Cargo's JSON messages into `target/install/bin`, including Nushell plugins.
 Mise tracks the Cargo workspace inputs and installed binaries so an unchanged build is skipped.

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use nusage_client::ClientPool;
 use nusage_spec::emit::{
-    Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_headers, render_nodes,
-    unique_name,
+    Node, OutputBundle, auth_nodes, auth_requirements, kebab_case, one_line, parse_headers,
+    render_nodes, set_dialect, unique_name,
 };
 use prost::Message;
 use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, MessageDescriptor};
@@ -220,13 +220,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
     if options.reflection {
         grpc_nodes.push(Node::new("reflection").arg_bool(true));
     }
-    for auth in &options.auths {
-        if let Some((kind, param)) = auth.split_once(':') {
-            grpc_nodes.push(Node::new("auth").arg(kind).prop("name", param));
-        } else {
-            grpc_nodes.push(Node::new("auth").arg(auth));
-        }
-    }
+    grpc_nodes.extend(auth_nodes(&options.auths));
 
     let mut overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
     let mut schemas = BTreeMap::new();
@@ -279,7 +273,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                 .prop("streaming", streaming);
 
             let input_desc = method.input();
-            let mut used_flags = BTreeSet::new();
+            let mut used_flags = nusage_spec::emit::reserved_flags();
             let mut field_flags: BTreeMap<String, String> = BTreeMap::new();
             let mut has_complex = method.is_client_streaming();
 
@@ -328,10 +322,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                         .as_object_mut()
                         .and_then(|obj| obj.remove("$defs"));
                     let mut arr = Map::new();
-                    arr.insert(
-                        "$schema".into(),
-                        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                    );
+                    set_dialect(&mut arr);
                     arr.insert("type".into(), Value::String("array".into()));
                     arr.insert("items".into(), req_schema);
                     if let Some(defs) = defs {
@@ -339,10 +330,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
                     }
                     req_schema = Value::Object(arr);
                 } else if let Some(obj) = req_schema.as_object_mut() {
-                    obj.insert(
-                        "$schema".into(),
-                        Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                    );
+                    set_dialect(obj);
                 }
                 schemas.insert(req_path.clone(), req_schema);
                 g_cmd.push(
@@ -355,10 +343,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
             let resp_path = format!("schemas/{slug}.schema.json");
             let mut resp_schema = build_root_message_schema(&method.output());
             if let Some(obj) = resp_schema.as_object_mut() {
-                obj.insert(
-                    "$schema".into(),
-                    Value::String("https://json-schema.org/draft/2020-12/schema".into()),
-                );
+                set_dialect(obj);
             }
             schemas.insert(resp_path.clone(), resp_schema);
 
@@ -440,11 +425,6 @@ fn proto_field_flag(field: &FieldDescriptor, flag_name: &str) -> Node {
     let help = source_comment_line(&field.parent_file(), field.path())
         .unwrap_or_else(|| format!("Protobuf field {}", field.name()));
     let is_list = field.is_list();
-    if !is_list && matches!(field.kind(), Kind::Bool) {
-        return Node::new("flag")
-            .arg(format!("--{flag_name}"))
-            .prop("help", help);
-    }
     let placeholder = flag_name.replace('-', "_");
     let ty_annot = match field.kind() {
         Kind::Int32
@@ -480,11 +460,10 @@ fn proto_field_flag(field: &FieldDescriptor, flag_name: &str) -> Node {
     f
 }
 
-/// Convert a Protobuf [`MessageDescriptor`] into a Draft 2020-12 JSON Schema (Proto3 JSON mapping), emitting `#/$defs` entries for recursive messages, Well-Known Type JSON encodings, `contentEncoding: "base64"` for `bytes`, `SourceCodeInfo` descriptions, and `oneOf` constraints for Protobuf `oneof` groups.
+/// Convert a Protobuf [`MessageDescriptor`] into a Draft 2020-12 JSON Schema (Proto3 JSON mapping), emitting `#/$defs` entries for nested and recursive messages, Well-Known Type JSON encodings, `contentEncoding: "base64"` for `bytes`, `SourceCodeInfo` descriptions, and `oneOf` constraints for Protobuf `oneof` groups.
 pub fn message_to_json_schema(msg: &MessageDescriptor, visiting: &mut BTreeSet<String>) -> Value {
     let mut builder = SchemaBuilder {
         active: visiting.clone(),
-        recursive: BTreeSet::new(),
         defs: BTreeMap::new(),
     };
     let mut root = builder.build_message(msg, true);
@@ -503,7 +482,6 @@ fn build_root_message_schema(msg: &MessageDescriptor) -> Value {
 
 struct SchemaBuilder {
     active: BTreeSet<String>,
-    recursive: BTreeSet<String>,
     defs: BTreeMap<String, Value>,
 }
 
@@ -514,8 +492,8 @@ impl SchemaBuilder {
             return wkt;
         }
 
-        if !self.active.insert(full.clone()) {
-            self.recursive.insert(full.clone());
+        if self.defs.contains_key(&full) || !self.active.insert(full.clone()) {
+            self.defs.entry(full.clone()).or_insert(Value::Null);
             return json!({ "$ref": format!("#/$defs/{full}") });
         }
 
@@ -524,7 +502,6 @@ impl SchemaBuilder {
             let mut field_schema = self.build_field(&field);
             if let Some(desc) = source_comment(&field.parent_file(), field.path())
                 && let Some(obj) = field_schema.as_object_mut()
-                && !obj.contains_key("$ref")
             {
                 obj.entry("description".to_string())
                     .or_insert(Value::String(desc));
@@ -556,15 +533,14 @@ impl SchemaBuilder {
         }
 
         let schema = Value::Object(obj);
-        if self.recursive.contains(&full) {
-            self.defs.insert(full.clone(), schema.clone());
-            if is_root {
-                schema
-            } else {
-                json!({ "$ref": format!("#/$defs/{full}") })
+        if is_root {
+            if let Some(def) = self.defs.get_mut(&full) {
+                *def = schema.clone();
             }
-        } else {
             schema
+        } else {
+            self.defs.insert(full.clone(), schema);
+            json!({ "$ref": format!("#/$defs/{full}") })
         }
     }
 
@@ -692,6 +668,43 @@ mod tests {
         MethodDescriptorProto, ServiceDescriptorProto,
         field_descriptor_proto::{Label, Type},
     };
+
+    #[test]
+    fn repeated_submessages_share_a_definition() {
+        let fields = (1..=2)
+            .map(|n| FieldDescriptorProto {
+                name: Some(format!("child{n}")),
+                number: Some(n),
+                r#type: Some(Type::Message as i32),
+                type_name: Some(".Child".into()),
+                ..Default::default()
+            })
+            .collect();
+        let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("shared.proto".into()),
+                syntax: Some("proto3".into()),
+                message_type: vec![
+                    DescriptorProto {
+                        name: Some("Parent".into()),
+                        field: fields,
+                        ..Default::default()
+                    },
+                    DescriptorProto {
+                        name: Some("Child".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+        let schema = build_root_message_schema(&pool.get_message_by_name("Parent").unwrap());
+        assert_eq!(schema["$defs"].as_object().unwrap().len(), 1);
+        for child in ["child1", "child2"] {
+            assert_eq!(schema["properties"][child]["$ref"], "#/$defs/Child");
+        }
+    }
 
     #[test]
     fn converts_protobuf_service_descriptor_into_valid_usage_and_grpc_kdl() {
@@ -826,12 +839,12 @@ mod tests {
                     ..Default::default()
                 },
                 FieldDescriptorProto {
-                    name: Some("by_slug".into()),
+                    name: Some("all".into()),
                     number: Some(2),
                     label: Some(Label::Optional as i32),
-                    r#type: Some(Type::String as i32),
+                    r#type: Some(Type::Bool as i32),
                     oneof_index: Some(0),
-                    json_name: Some("bySlug".into()),
+                    json_name: Some("all".into()),
                     ..Default::default()
                 },
                 FieldDescriptorProto {
@@ -1039,8 +1052,12 @@ mod tests {
 
         // Oneof emits Usage mutually-exclusive flag group, skipping synthetic proto3 optional.
         assert!(
+            out.spec.contains("group \"target\" \"--by-id\" \"--all\""),
+            "{}",
             out.spec
-                .contains("group \"target\" \"--by-id\" \"--by-slug\""),
+        );
+        assert!(
+            out.spec.contains(r#"flag (bool)"--all <all>""#),
             "{}",
             out.spec
         );
