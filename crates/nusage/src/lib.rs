@@ -414,7 +414,7 @@ fn assemble(
         None if overlays.is_empty()
             && source.extension().and_then(|e| e.to_str()) != Some("kdl") =>
         {
-            mise_host::assemble_script(source, &nusage_spec::Texts::new(), None)
+            mise_host::assemble_script(source, &nusage_spec::Texts::new())
         }
         None => nusage_spec::assemble_with(source, overlays),
     }
@@ -542,7 +542,7 @@ fn assemble_and_model(
         && overlays.is_empty()
         && source.extension().and_then(|e| e.to_str()) != Some("kdl")
     {
-        return mise_host::assemble_and_model(source, &nusage_spec::Texts::new(), None);
+        return mise_host::assemble_and_model(source, &nusage_spec::Texts::new());
     }
     let assembled = assemble(source, overlays, protocol)?;
     let tree = nusage_model::model(&assembled)?;
