@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GraphQL and Protobuf extraction reuse schema definitions for repeated and recursive input types and messages.
 - GraphQL and OpenRPC extraction errors hide URL and header credentials, including values repeated in an HTTP error response.
 - MCP and OpenRPC flag types and choices follow local JSON Schema references with Unicode and percent-encoded names.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.

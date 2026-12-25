@@ -1076,7 +1076,7 @@ fn build_root_field_cmd(
         if is_input_obj && !body_assigned {
             body_assigned = true;
             let schema_path = format!("schemas/{cmd_name}.input.schema.json");
-            let input_schema = input_type_json_schema(schema, &arg.ty, &mut BTreeSet::new());
+            let input_schema = input_type_json_schema(schema, &arg.ty);
             schemas.insert(schema_path.clone(), input_schema);
             let mut bv = Node::new("body_var")
                 .arg(&arg.name)
@@ -1215,10 +1215,7 @@ fn build_custom_op_cmd(
         if is_input_obj && !body_assigned {
             body_assigned = true;
             let schema_path = format!("schemas/{cmd_name}.input.schema.json");
-            schemas.insert(
-                schema_path.clone(),
-                input_type_json_schema(schema, &ty, &mut BTreeSet::new()),
-            );
+            schemas.insert(schema_path.clone(), input_type_json_schema(schema, &ty));
             let mut bv = Node::new("body_var")
                 .arg(&vd.name)
                 .prop("schema", &schema_path);
@@ -1829,42 +1826,43 @@ fn leaf_json_schema(schema: &Schema, name: &str) -> Value {
     }
 }
 
-fn input_type_json_schema(schema: &Schema, ty: &TypeRef, visiting: &mut BTreeSet<String>) -> Value {
-    let named = ty.named();
-    let inner = if let Some(t) = schema.types.get(named)
-        && t.kind == TypeKind::InputObject
-    {
-        if !visiting.insert(named.to_string()) {
-            json!({ "type": "object" })
-        } else {
-            let mut props = Map::new();
-            let mut req = Vec::new();
-            for f in &t.input_fields {
-                props.insert(
-                    f.name.clone(),
-                    input_type_json_schema(schema, &f.ty, visiting),
-                );
-                if f.ty.is_non_null() && f.default_value.is_none() {
-                    req.push(Value::String(f.name.clone()));
-                }
-            }
-            visiting.remove(named);
-            let mut obj = Map::new();
-            obj.insert("type".into(), Value::String("object".into()));
-            obj.insert("properties".into(), Value::Object(props));
-            if !req.is_empty() {
-                obj.insert("required".into(), Value::Array(req));
-            }
-            Value::Object(obj)
-        }
-    } else {
-        leaf_json_schema(schema, named)
-    };
-    let mut wrapped = wrap_schema_for_ref(ty, inner);
-    if let Some(m) = wrapped.as_object_mut() {
-        set_dialect(m);
+fn input_type_json_schema(schema: &Schema, ty: &TypeRef) -> Value {
+    let mut defs = Map::new();
+    let mut root = input_schema_ref(schema, ty, &mut defs);
+    if let Some(obj) = root.as_object_mut() {
+        set_dialect(obj);
+        obj.insert("$defs".into(), Value::Object(defs));
     }
-    wrapped
+    root
+}
+
+fn input_schema_ref(schema: &Schema, ty: &TypeRef, defs: &mut Map<String, Value>) -> Value {
+    let named = ty.named();
+    let Some(t) = schema
+        .types
+        .get(named)
+        .filter(|t| t.kind == TypeKind::InputObject)
+    else {
+        return scalar_or_list_schema(schema, ty);
+    };
+    if !defs.contains_key(named) {
+        // Reserve the name before descending so recursive edges are references too.
+        defs.insert(named.into(), Value::Null);
+        let mut props = Map::new();
+        let mut req = Vec::new();
+        for f in &t.input_fields {
+            props.insert(f.name.clone(), input_schema_ref(schema, &f.ty, defs));
+            if f.ty.is_non_null() && f.default_value.is_none() {
+                req.push(Value::String(f.name.clone()));
+            }
+        }
+        let mut obj = json!({"type": "object", "properties": props});
+        if !req.is_empty() {
+            obj["required"] = Value::Array(req);
+        }
+        defs.insert(named.into(), obj);
+    }
+    wrap_schema_for_ref(ty, json!({"$ref": format!("#/$defs/{named}")}))
 }
 
 fn pascal_case(s: &str) -> String {
@@ -1886,6 +1884,24 @@ fn pascal_case(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recursive_inputs_share_definitions_and_keep_list_nullability() {
+        let out = transform_sdl(
+            "input A { x: B! y: B! } input B { back: [A!] } type Query { search(where: A!): Int }",
+            &Options::default(),
+        )
+        .unwrap();
+        let root = &out.schemas["schemas/search.input.schema.json"];
+        assert_eq!(root["$defs"].as_object().unwrap().len(), 2);
+        let a = &root["$defs"]["A"];
+        assert_eq!(a["properties"]["x"]["$ref"], "#/$defs/B");
+        assert_eq!(a["properties"]["x"], a["properties"]["y"]);
+        let back = &root["$defs"]["B"]["properties"]["back"];
+        assert_eq!(back["items"]["$ref"], "#/$defs/A");
+        assert_eq!(back["type"], json!(["array", "null"]));
+        assert!(a.get("$schema").is_none());
+    }
 
     const SAMPLE_SDL: &str = r#"
         scalar Time

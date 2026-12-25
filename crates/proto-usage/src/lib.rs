@@ -460,11 +460,10 @@ fn proto_field_flag(field: &FieldDescriptor, flag_name: &str) -> Node {
     f
 }
 
-/// Convert a Protobuf [`MessageDescriptor`] into a Draft 2020-12 JSON Schema (Proto3 JSON mapping), emitting `#/$defs` entries for recursive messages, Well-Known Type JSON encodings, `contentEncoding: "base64"` for `bytes`, `SourceCodeInfo` descriptions, and `oneOf` constraints for Protobuf `oneof` groups.
+/// Convert a Protobuf [`MessageDescriptor`] into a Draft 2020-12 JSON Schema (Proto3 JSON mapping), emitting `#/$defs` entries for nested and recursive messages, Well-Known Type JSON encodings, `contentEncoding: "base64"` for `bytes`, `SourceCodeInfo` descriptions, and `oneOf` constraints for Protobuf `oneof` groups.
 pub fn message_to_json_schema(msg: &MessageDescriptor, visiting: &mut BTreeSet<String>) -> Value {
     let mut builder = SchemaBuilder {
         active: visiting.clone(),
-        recursive: BTreeSet::new(),
         defs: BTreeMap::new(),
     };
     let mut root = builder.build_message(msg, true);
@@ -483,7 +482,6 @@ fn build_root_message_schema(msg: &MessageDescriptor) -> Value {
 
 struct SchemaBuilder {
     active: BTreeSet<String>,
-    recursive: BTreeSet<String>,
     defs: BTreeMap<String, Value>,
 }
 
@@ -494,8 +492,8 @@ impl SchemaBuilder {
             return wkt;
         }
 
-        if !self.active.insert(full.clone()) {
-            self.recursive.insert(full.clone());
+        if self.defs.contains_key(&full) || !self.active.insert(full.clone()) {
+            self.defs.entry(full.clone()).or_insert(Value::Null);
             return json!({ "$ref": format!("#/$defs/{full}") });
         }
 
@@ -504,7 +502,6 @@ impl SchemaBuilder {
             let mut field_schema = self.build_field(&field);
             if let Some(desc) = source_comment(&field.parent_file(), field.path())
                 && let Some(obj) = field_schema.as_object_mut()
-                && !obj.contains_key("$ref")
             {
                 obj.entry("description".to_string())
                     .or_insert(Value::String(desc));
@@ -536,15 +533,14 @@ impl SchemaBuilder {
         }
 
         let schema = Value::Object(obj);
-        if self.recursive.contains(&full) {
-            self.defs.insert(full.clone(), schema.clone());
-            if is_root {
-                schema
-            } else {
-                json!({ "$ref": format!("#/$defs/{full}") })
+        if is_root {
+            if let Some(def) = self.defs.get_mut(&full) {
+                *def = schema.clone();
             }
-        } else {
             schema
+        } else {
+            self.defs.insert(full.clone(), schema);
+            json!({ "$ref": format!("#/$defs/{full}") })
         }
     }
 
@@ -672,6 +668,43 @@ mod tests {
         MethodDescriptorProto, ServiceDescriptorProto,
         field_descriptor_proto::{Label, Type},
     };
+
+    #[test]
+    fn repeated_submessages_share_a_definition() {
+        let fields = (1..=2)
+            .map(|n| FieldDescriptorProto {
+                name: Some(format!("child{n}")),
+                number: Some(n),
+                r#type: Some(Type::Message as i32),
+                type_name: Some(".Child".into()),
+                ..Default::default()
+            })
+            .collect();
+        let pool = DescriptorPool::from_file_descriptor_set(FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("shared.proto".into()),
+                syntax: Some("proto3".into()),
+                message_type: vec![
+                    DescriptorProto {
+                        name: Some("Parent".into()),
+                        field: fields,
+                        ..Default::default()
+                    },
+                    DescriptorProto {
+                        name: Some("Child".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+        let schema = build_root_message_schema(&pool.get_message_by_name("Parent").unwrap());
+        assert_eq!(schema["$defs"].as_object().unwrap().len(), 1);
+        for child in ["child1", "child2"] {
+            assert_eq!(schema["properties"][child]["$ref"], "#/$defs/Child");
+        }
+    }
 
     #[test]
     fn converts_protobuf_service_descriptor_into_valid_usage_and_grpc_kdl() {
