@@ -54,6 +54,7 @@ const TASK_INFO_KEYS: &[&str] = &[
     "depends",
     "depends_post",
     "daemons",
+    "mise_env",
     "secrets",
     "wait_for",
     "env",
@@ -123,10 +124,7 @@ fn validate_task_info_object(obj: &serde_json::Map<String, JVal>) -> Result<(), 
     let mixed: Vec<&str> = obj
         .keys()
         .map(String::as_str)
-        .filter(|k| {
-            EXPLICIT_ONLY_KEYS.contains(k)
-                || matches!(*k, "mise_env" | "config_root" | "cwd" | "vars")
-        })
+        .filter(|k| EXPLICIT_ONLY_KEYS.contains(k) || matches!(*k, "config_root" | "cwd" | "vars"))
         .collect();
     if !mixed.is_empty() {
         return Err(format!(
@@ -343,6 +341,7 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
         let task: MiseTaskContext = serde_json::from_value(val)
             .map_err(|err| format!("invalid Mise task info JSON: {err}"))?;
         let active_fragments = task.config_sources.clone();
+        let active_profiles = task.profiles();
         let cwd = task.dir.clone();
         let selected_tools = task
             .tools
@@ -352,6 +351,7 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
         return Ok(MiseContext {
             kind: Some(MiseContextKind::TaskInfo),
             task: Some(task),
+            active_profiles,
             active_fragments,
             selected_tools,
             cwd,
@@ -438,12 +438,7 @@ pub(crate) fn plan_with_draft_in(
         && !has_explicit_context
         && let Some(env_str) = env_var("MISE_ENV")
     {
-        context.active_profiles = env_str
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        context.active_profiles = nusage_nu::plan::profiles(&env_str);
     }
 
     let initial_ws_root = options

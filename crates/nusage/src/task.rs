@@ -331,6 +331,11 @@ pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
             .entry(k.clone())
             .or_insert_with(|| MiseTool::version(v.clone()));
     }
+    // A task that names none, also with an empty string, runs in the environments of the caller.
+    let chosen = task.profiles();
+    if !chosen.is_empty() {
+        context.active_profiles = chosen;
+    }
     context.task = Some(task);
 }
 
@@ -1343,5 +1348,25 @@ mod tests {
         assert_eq!(task.run.len(), 2);
         assert!(task.depends[0].is_optional());
         assert!(!task.depends[1].is_optional());
+    }
+
+    #[test]
+    fn a_task_replaces_the_callers_environments_only_when_it_names_one() {
+        for (mise_env, expected) in [
+            (None, &["dev"][..]),
+            (Some(""), &["dev"]),
+            (Some("ci,test"), &["ci", "test"]),
+        ] {
+            let mut context = MiseContext {
+                active_profiles: vec!["dev".into()],
+                ..MiseContext::default()
+            };
+            let task = MiseTaskContext {
+                mise_env: mise_env.map(str::to_string),
+                ..MiseTaskContext::default()
+            };
+            activate(&mut context, task);
+            assert_eq!(context.active_profiles, expected, "{mise_env:?}");
+        }
     }
 }

@@ -280,8 +280,10 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "outputs": {"auto": true},
             "tools": {"rust": "1.85.0"},
             "run": ["cargo build", {"task": "check", "args": ["--all"]}, {"parallel": ["one", "two"]}],
+            "mise_env": "ci,test",
             "usage_spec": {"name": "demo:build", "cmd": {"name": "demo:build"}}
         }),
+        json!({"name": "demo:build", "mise_env": null}),
         // 2. Native Mise Tera template context with execution env
         json!({
             "mise_env": ["dev"],

@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A task that passes an argument on, as `depends = ["build {{ usage.target }}"]` does, returns the declared result of `build`.
 - `mise run -- a` is read as Mise does, as the default task with the argument `a`.
 - Tasks with `parallel` scripts or with options on their `tools` no longer fail in `nus plan`, `model` and `explain`.
+- `nus model`, `explain` and `plan` read the task details that Mise 2026.12.17 writes, in `--context` and for the Effect client.
+  `active_profiles` in a plan has the environments that a task chooses with `mise_env`.
 - A `nus` script ahead of a package's program on `PATH` no longer hides its typed commands from scripts or its module from `nus modules`.
 - Errors from GraphQL, JSON-RPC (including event commands), WebSocket, gRPC and MCP hide logins, query values and fragments in service URLs.
   Generated GraphQL and JSON-RPC calls over HTTP now report lost connections and incomplete answers and have a 30-second limit.
