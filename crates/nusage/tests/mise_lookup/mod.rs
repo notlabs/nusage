@@ -323,9 +323,17 @@ depends = ["arg {{ usage.val }} 'two words'"]
 usage = 'arg "<val>"'
 depends = ["LEVEL=1 arg \"{{ usage.val }}\""]
 
+# Only Mise can fill this one in, but `free` declares the same result for any argument.
 [tasks.filtered]
 usage = 'arg "<val>"'
-depends = ["arg {{ usage.val | upper }}"]
+depends = ["free {{ usage.val | upper }}"]
+
+[tasks.free]
+usage = '''
+arg "[val]"
+output ("record<val: string>")"json" default=#true
+'''
+run = '''printf '{"val":"%s"}' "$usage_val"'''
 
 [tasks.optional]
 usage = 'arg "<val>"'
@@ -344,14 +352,14 @@ depends = [{ task = "arg {{ usage.val }}", optional = true }]
         ]),
     ));
     let expected = [
-        ("hi", ""),
-        ("a", "b"),
-        ("hi", "two words"),
-        ("a b", ""),
-        ("HI", ""),
-        ("hi", ""),
+        json!({"val": "hi", "more": ""}),
+        json!({"val": "a", "more": "b"}),
+        json!({"val": "hi", "more": "two words"}),
+        json!({"val": "a b", "more": ""}),
+        json!({"val": "HI"}),
+        json!({"val": "hi", "more": ""}),
     ]
-    .map(|(val, more)| json!({"value": {"val": val, "more": more}}));
+    .map(|value| json!({ "value": value }));
     assert_eq!(results, expected, "{stderr}");
     quiet(&stderr);
 }
