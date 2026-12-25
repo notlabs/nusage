@@ -1010,6 +1010,16 @@ export def "repo list" [request] {
         };
         let none = UsageCheckFields::default();
 
+        let missing = check("use nowhere.nu; use absent.nu\n", false, &none);
+        for name in ["nowhere.nu", "absent.nu"] {
+            assert!(
+                missing
+                    .iter()
+                    .any(|e| e.line == 1 && e.code == "nu_parse_error" && e.message.contains(name)),
+                "{missing:?}"
+            );
+        }
+
         // Broken Nu syntax
         let syntax_errs = check("let x = (\n", false, &none);
         assert!(

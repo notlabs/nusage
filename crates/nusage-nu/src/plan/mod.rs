@@ -1113,6 +1113,12 @@ fn check_program_syntax(
     let mut errors = Vec::new();
     for err in &working_set.parse_errors {
         let span = err.span();
+        let message = match err {
+            nu_protocol::ParseError::ModuleNotFound(_, name) => {
+                format!("Module `{name}` not found.")
+            }
+            _ => err.to_string(),
+        };
         if let Some(origin) = working_set.find_file_by_span(span)
             && origin.covered_span.start != prog.base_offset
         {
@@ -1128,13 +1134,13 @@ fn check_program_syntax(
             errors.push(crate::ScriptCheckError {
                 line: 1,
                 code: "nu_parse_error",
-                message: format!("{}:{imp_line}: {err}", origin.name),
+                message: format!("{}:{imp_line}: {message}", origin.name),
             });
         } else {
             errors.push(crate::ScriptCheckError {
                 line: prog.line_of(span),
                 code: "nu_parse_error",
-                message: err.to_string(),
+                message,
             });
         }
     }
