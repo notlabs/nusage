@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 use crate::SpecContext;
-use crate::task::{self, Lookup, TaskUsage};
+use crate::task::{self, Failed, Lookup, TaskUsage};
 use nusage_model::{Command, CommandPath, Decoder, Structured, identifier};
-use nusage_nu::plan::MiseTaskContext;
+use nusage_nu::plan::{MiseTaskContext, MiseTaskDep};
 use serde::Serialize;
 use serde_json::{Value, json};
 use usage::parse::{ParseOutput, ParseValue};
@@ -237,14 +237,36 @@ struct Contract {
     cached: bool,
 }
 
-/// Negotiate output for a single task.
-/// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
-pub(crate) fn select(words: Vec<String>, lookup: Lookup) -> Result<Option<MiseOutputPlan>, String> {
-    select_in(words, Path::new("."), None, lookup)
+/// What `nus mise-output` says about a call (`mise-output.schema.json`).
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Answer {
+    /// How to run the task and read its result, or null for a call that returns text.
+    Known(Option<MiseOutputPlan>),
+    /// The call returns text because nobody could find out what the task declares.
+    Unread {
+        /// A line for stderr that says so and why.
+        warning: String,
+    },
 }
 
-/// [`select`], executing `mise` in `cwd` with optional explicit environment variables (for plugin callers).
-pub(crate) fn select_in(
+/// Find out how to run a call and read its result, asking `mise` in `cwd`.
+/// Callers in a plugin have variables of their own in `env`.
+pub(crate) fn answer(
+    words: Vec<String>,
+    cwd: &Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+    lookup: Lookup,
+) -> Answer {
+    match select_in(words, cwd, env, lookup) {
+        Ok(plan) => Answer::Known(plan),
+        Err(warning) => Answer::Unread { warning },
+    }
+}
+
+/// Negotiate output for a single task, or say in one line why its declared result can't be read.
+/// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
+fn select_in(
     words: Vec<String>,
     cwd: &Path,
     env: Option<&std::collections::BTreeMap<String, String>>,
@@ -380,7 +402,8 @@ pub(crate) fn select_in(
         None => cwd.to_path_buf(),
     };
     let root = root_buf.as_path();
-    let word = words[index].as_str();
+    let word = words[index].clone();
+    let word = word.as_str();
     // Mise runs all tasks that a pattern matches, or the script at a path, so there is no single task to ask for.
     if task::task_name(Path::new(word)).is_err() || task::is_script_path(word, root) {
         return Ok(None);
@@ -391,10 +414,19 @@ pub(crate) fn select_in(
         .take_while(|word| *word != "--")
         .any(|word| word == "-h" || word == "--help");
     let lookup = if asks_help { Lookup::Inspect } else { lookup };
-    let found = task::query_in(word, cwd, &context_refs, env, lookup)?;
+    let caller = Caller {
+        task: word,
+        cwd,
+        context: &context_refs,
+        env,
+        lookup,
+    };
+    let unread = |why: String| caller.unread(None, &why);
+    let found = caller.ask(word).map_err(|why| unread(why.in_one_line()))?;
     let task = &found.task;
     let Some(resolved) =
-        ResolvedTask::resolve(task, found.usage.as_deref(), &words[index + 1..], root, env)?
+        ResolvedTask::resolve(task, found.usage.as_deref(), &words[index + 1..], root, env)
+            .map_err(unread)?
     else {
         return Ok(None);
     };
@@ -408,15 +440,7 @@ pub(crate) fn select_in(
     let contract = match resolved.output.clone() {
         Some(output) => own(Some(output)),
         None if !skip_deps && resolved.effective_outputs.is_empty() => {
-            if let Some(end) = resolve_depends_facade(
-                task,
-                Some((&resolved.spec, &resolved.parsed)),
-                &context_refs,
-                cwd,
-                root,
-                env,
-                lookup,
-            )? {
+            if let Some(end) = resolve_depends_facade(task, &resolved.parsed, &caller, root)? {
                 Contract {
                     typed_errors: resolved.typed_errors || end.typed_errors,
                     ..end
@@ -523,9 +547,10 @@ pub(crate) fn select_in(
             return Ok(None);
         };
         let next_output = match &resolved.command {
-            Some(cmd) => cmd.automatic_output(&next)?,
-            None => nusage_model::invocation_output(&resolved.spec, &next)?,
-        };
+            Some(cmd) => cmd.automatic_output(&next),
+            None => nusage_model::invocation_output(&resolved.spec, &next),
+        }
+        .map_err(unread)?;
         let same_cmd = resolved
             .parsed
             .cmds
@@ -638,21 +663,155 @@ fn parse_value_scalar(value: &ParseValue) -> Option<String> {
     }
 }
 
+/// How to ask Mise what a call would run: where, with which options and variables, and whether it may trust the project.
+#[derive(Clone, Copy)]
+struct Caller<'a> {
+    /// The task as the call names it.
+    task: &'a str,
+    cwd: &'a Path,
+    /// `-C` and `-E` as the call has them.
+    context: &'a [&'a str],
+    env: Option<&'a std::collections::BTreeMap<String, String>>,
+    lookup: Lookup,
+}
+
+impl Caller<'_> {
+    /// The line for a call whose declared result, or the one of the `dependency` it comes from, can't be read.
+    fn unread(&self, dependency: Option<&str>, why: &str) -> String {
+        let of = dependency.map_or(String::new(), |name| {
+            format!(", which is that of its dependency `{name}`")
+        });
+        format!(
+            "nus: cannot read the declared result of `{}`{of}, so this call returns text: {why}",
+            self.task
+        )
+    }
+
+    fn ask(&self, name: &str) -> Result<task::Resolved, Failed> {
+        task::query_in(name, self.cwd, self.context, self.env, self.lookup)
+    }
+
+    /// Ask from another directory, in the same config environments.
+    fn ask_in(&self, dir: &Path, name: &str) -> Result<task::Resolved, Failed> {
+        let context: Vec<&str> = self
+            .context
+            .chunks(2)
+            .filter(|option| option[0] != "-C")
+            .flatten()
+            .copied()
+            .collect();
+        task::query_in(name, dir, &context, self.env, self.lookup)
+    }
+
+    /// The task that `parent` means by `name`.
+    fn dependency(&self, name: &str, parent: &MiseTaskContext) -> Result<task::Resolved, Failed> {
+        let found = self.ask(&task::dependency_name(name, &parent.name));
+        let in_project = task::names_project(&parent.name);
+        let bare = !name.starts_with([':', '.', '/']) && !task::names_project(name);
+        let elsewhere = match &found {
+            Ok(found) => task::names_project(&found.task.name) != in_project,
+            Err(Failed::Refused(_)) => true,
+            Err(Failed::Unanswered(_)) => false,
+        };
+        let Some(project) = task::project(parent).filter(|_| bare && elsewhere) else {
+            return found;
+        };
+        // A name without a project is also that of a global task.
+        // Mise finds that one from the parent's project, while the project of the caller can have another task of the name.
+        match self.ask_in(project, name) {
+            Ok(global) if !task::names_project(&global.task.name) => Ok(global),
+            Err(why @ Failed::Unanswered(_)) => Err(why),
+            _ => found,
+        }
+    }
+}
+
+fn has_template(text: &str) -> bool {
+    text.contains("{{") || text.contains("{%")
+}
+
+/// The task and arguments of a dependency after its templates are filled in from the arguments of its parent.
+struct DependencyCall {
+    name: String,
+    args: Vec<String>,
+    /// Whether a template is left that only Mise can fill in, so `args` isn't what the task gets.
+    unfilled: bool,
+}
+
+impl DependencyCall {
+    /// Nothing when the name isn't certain.
+    fn new(
+        dependency: &MiseTaskDep,
+        scalars: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> Option<Self> {
+        let (task, raw_args) = dependency.split()?;
+        let fill = |text: &str| match scalars {
+            Some(scalars) => expand_usage_tera(text, scalars),
+            None => (text.to_owned(), has_template(text)),
+        };
+        let (mut name, name_unfilled) = fill(task);
+        let mut args = Vec::with_capacity(raw_args.len());
+        let mut unfilled = name_unfilled;
+        for arg in raw_args {
+            let (filled, left) = fill(arg);
+            unfilled |= left;
+            // Mise leaves out an argument that its template makes empty.
+            if !filled.is_empty() || !has_template(arg) {
+                args.push(filled);
+            }
+        }
+        // In `depends = ["arg {{ usage.val }}"]` the text is one string until Mise has filled it in, and is split only then.
+        // Mise's JSON already has any other string in parts.
+        if has_template(task) && args.is_empty() {
+            let known = if name_unfilled {
+                &name[..name.find("{{").into_iter().chain(name.find("{%")).min()?]
+            } else {
+                name.as_str()
+            };
+            let mut words = shell_words::split(known)
+                .unwrap_or_else(|_| known.split_whitespace().map(str::to_owned).collect());
+            if name_unfilled && !known.ends_with(char::is_whitespace) {
+                // The template goes on in this word.
+                words.pop();
+            }
+            // `NAME=value` in front of the task is a variable for it.
+            if words.len() > 1 || name_unfilled {
+                let variables = words
+                    .iter()
+                    .take_while(|word| {
+                        word.split_once('=').is_some_and(|(name, _)| {
+                            !name.is_empty()
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        })
+                    })
+                    .count();
+                words.drain(..variables);
+            }
+            let mut words = words.into_iter();
+            name = words.next()?;
+            args = words.collect();
+        } else if name_unfilled {
+            return None;
+        }
+        Some(Self {
+            name,
+            args,
+            unfilled,
+        })
+    }
+}
+
 /// Follow a pure single-dependency `depends` facade across multi-step chains and simple `{{ usage.<key> }}` Tera templates.
 /// Resolves to the target task's name, already-active structured output (`args.is_empty()`) and typed errors.
 fn resolve_depends_facade(
     initial: &MiseTaskContext,
-    initial_parse: Option<(&usage::Spec, &ParseOutput)>,
-    context: &[&str],
-    cwd: &Path,
+    initial_parse: &ParseOutput,
+    caller: &Caller,
     root: &Path,
-    env: Option<&std::collections::BTreeMap<String, String>>,
-    lookup: Lookup,
 ) -> Result<Option<Contract>, String> {
-    let mut visited = BTreeSet::new();
-    visited.insert(initial.name.clone());
+    let mut visited = BTreeSet::from([initial.name.clone()]);
     let mut current = initial.clone();
-    let mut current_scalars = initial_parse.map(|(_, p)| extract_usage_scalars(p));
+    let mut current_scalars = Some(extract_usage_scalars(initial_parse));
     for _ in 0..16 {
         if !current.run.is_empty()
             || current.file.is_some()
@@ -662,41 +821,21 @@ fn resolve_depends_facade(
         {
             return Ok(None);
         }
-        let Some((raw_dep_name, raw_dep_args)) = current.depends[0].split() else {
+        let Some(call) = DependencyCall::new(&current.depends[0], current_scalars.as_ref()) else {
             return Ok(None);
         };
-        let (dep_name, name_has_tera) = match &current_scalars {
-            Some(scalars) => expand_usage_tera(raw_dep_name, scalars),
-            None => (
-                raw_dep_name.to_string(),
-                raw_dep_name.contains("{{") || raw_dep_name.contains("{%"),
-            ),
-        };
-        if name_has_tera || task::task_name(Path::new(&dep_name)).is_err() {
-            return Ok(None);
-        }
-        let full_name = task::dependency_name(&dep_name, &current.name);
-        if !visited.insert(full_name.clone()) {
+        if task::task_name(Path::new(&call.name)).is_err() {
             return Ok(None);
         }
         let task::Resolved {
             task: dep_task,
             usage: dep_raw_usage,
             cached,
-        } = match task::query_in(&full_name, cwd, context, env, lookup) {
+        } = match caller.dependency(&call.name, &current) {
             Ok(found) => found,
             // Mise runs the facade without an optional task that doesn't exist.
-            Err(_) if current.depends[0].is_optional() => return Ok(None),
-            // A name without a project is also that of a global task if the project has none.
-            Err(why) if full_name != dep_name && !dep_name.starts_with([':', '.']) => {
-                match task::query_in(&dep_name, cwd, context, env, lookup) {
-                    Ok(global) if !task::names_project(&global.task.name) => global,
-                    // Mise answers with a task of the current directory, and has no way to ask for the global one.
-                    Ok(_) => return Ok(None),
-                    Err(_) => return Err(why.into()),
-                }
-            }
-            Err(why) => return Err(why.into()),
+            Err(Failed::Refused(_)) if current.depends[0].is_optional() => return Ok(None),
+            Err(why) => return Err(caller.unread(Some(&call.name), &why.in_one_line())),
         };
         let contract = |output, typed_errors| Contract {
             output,
@@ -704,23 +843,18 @@ fn resolve_depends_facade(
             task: dep_task.name.clone(),
             cached,
         };
-        if dep_task.name != full_name && !visited.insert(dep_task.name.clone()) {
+        if !visited.insert(dep_task.name.clone()) {
             return Ok(None);
         }
-        let mut dep_args = Vec::with_capacity(raw_dep_args.len());
-        let mut args_have_tera = false;
-        for arg in raw_dep_args {
-            let (expanded, still_tera) = match &current_scalars {
-                Some(scalars) => expand_usage_tera(arg, scalars),
-                None => (arg.clone(), arg.contains("{{") || arg.contains("{%")),
-            };
-            args_have_tera |= still_tera;
-            dep_args.push(expanded);
-        }
 
-        if args_have_tera {
-            if let Some((output, typed_errors)) =
-                ResolvedTask::unconditional_default(&dep_task, dep_raw_usage.as_deref(), root, env)?
+        if call.unfilled {
+            if let Some((output, typed_errors)) = ResolvedTask::unconditional_default(
+                &dep_task,
+                dep_raw_usage.as_deref(),
+                root,
+                caller.env,
+            )
+            .map_err(|why| caller.unread(Some(&call.name), &why))?
             {
                 return Ok(Some(contract(output, typed_errors)));
             }
@@ -731,8 +865,14 @@ fn resolve_depends_facade(
             continue;
         }
 
-        if let Some(dep_resolved) =
-            ResolvedTask::resolve(&dep_task, dep_raw_usage.as_deref(), &dep_args, root, env)?
+        if let Some(dep_resolved) = ResolvedTask::resolve(
+            &dep_task,
+            dep_raw_usage.as_deref(),
+            &call.args,
+            root,
+            caller.env,
+        )
+        .map_err(|why| caller.unread(Some(&call.name), &why))?
         {
             if !dep_resolved.effective_outputs.is_empty() {
                 let output = dep_resolved.output.filter(|o| o.args.is_empty());
@@ -867,10 +1007,10 @@ pub(crate) fn decode_value(input: Value) -> Result<nu_protocol::Value, String> {
 
 pub(crate) fn run(decode: bool, words: Vec<String>, lookup: Lookup) -> Result<(), String> {
     if !decode {
-        let plan = select(words, lookup)?;
+        let answer = answer(words, Path::new("."), None, lookup);
         println!(
             "{}",
-            serde_json::to_string(&plan).map_err(|e| e.to_string())?
+            serde_json::to_string(&answer).map_err(|e| e.to_string())?
         );
         return Ok(());
     }

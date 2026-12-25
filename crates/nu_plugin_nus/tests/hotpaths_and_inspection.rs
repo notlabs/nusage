@@ -658,10 +658,11 @@ fi
         "PWD".into(),
         Value::string(dir.to_string_lossy(), Span::test_data()),
     );
-    let no_path = value(&mut empty_test, "nus mise-output -- facade").unwrap_err();
+    let no_path = value(&mut empty_test, "nus mise-output -- facade").unwrap();
     assert!(
-        no_path
-            .to_string()
+        no_path.as_record().unwrap()["warning"]
+            .as_str()
+            .unwrap()
             .contains("`mise` is not available on PATH"),
         "expected no `mise` when caller PATH is absent, got {no_path:?}"
     );

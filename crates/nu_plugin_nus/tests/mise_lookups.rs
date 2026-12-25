@@ -32,13 +32,23 @@ fn the_first_call_in_an_untrusted_project_returns_the_declared_value() {
 }
 
 #[test]
-fn a_project_that_mise_refuses_to_trust_stops_the_call() {
+fn a_project_that_mise_refuses_to_trust_stays_untrusted() {
     mise_lookup::refused_trust(scratch().path(), shell);
 }
 
 #[test]
-fn a_failed_lookup_stops_the_call_with_the_message_of_mise() {
+fn a_failed_lookup_leaves_the_error_to_mise() {
     mise_lookup::failed_lookups(scratch().path(), shell);
+}
+
+#[test]
+fn a_call_that_only_mise_understands_works_as_text() {
+    mise_lookup::calls_that_only_mise_understands(scratch().path(), shell);
+}
+
+#[test]
+fn a_dependency_gets_the_arguments_that_mise_gives_it() {
+    mise_lookup::dependencies_with_arguments(scratch().path(), shell);
 }
 
 #[test]

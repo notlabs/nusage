@@ -110,7 +110,7 @@ impl Project {
 /// Starts Nushell code that has the wrapper, in one of the two ways.
 pub type Start = fn(&Project, &str) -> Command;
 
-/// What each call gives, or the code and message of its error, and what they printed to stderr.
+/// What each call gives, or the exit code of its error, and what they printed to stderr.
 fn calls(command: &mut Command) -> (Vec<Value>, String) {
     let Output {
         status,
@@ -126,23 +126,39 @@ fn code(calls: &[&str]) -> String {
     let calls: Vec<String> = calls
         .iter()
         .map(|call| {
-            format!(
-                "(try {{ {{value: ({call})}} }} catch {{|e| {{code: $e.details?.code?, msg: $e.msg}} }})"
-            )
+            format!("(try {{ {{value: ({call})}} }} catch {{|e| {{exit: $e.exit_code?}} }})")
         })
         .collect();
     format!("[{}] | to json --raw", calls.join("\n"))
 }
 
-/// The message of a call that ended before the task ran.
-fn refusal(result: &Value) -> &str {
-    assert_eq!(result["code"], "nus::mise::lookup", "{result}");
-    let msg = result["msg"].as_str().unwrap();
-    assert!(
-        !msg.contains("not an existing script file") && !msg.starts_with("nus:"),
-        "{msg}"
-    );
-    msg
+/// The only line in which nusage says that it can't read a declared result.
+fn warning(stderr: &str) -> &str {
+    let lines: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("cannot read the declared result"))
+        .collect();
+    let [line] = lines[..] else {
+        panic!("{lines:?} in {stderr}");
+    };
+    assert!(line.contains("so this call returns text: "), "{line}");
+    for noise in ["mise ERROR", "Version: ", "--verbose"] {
+        assert!(!line.contains(noise), "{line}");
+    }
+    line
+}
+
+/// One call that nusage can't look up: what it gives, the reason, and all of stderr.
+fn unread(command: &mut Command) -> (Value, String, String) {
+    let (mut results, stderr) = calls(command);
+    let line = warning(&stderr).to_owned();
+    (results.remove(0), line, stderr)
+}
+
+fn quiet(stderr: &str) {
+    for warning in ["WARN", "ERROR", "nus", "not found"] {
+        assert!(!stderr.contains(warning), "{stderr}");
+    }
 }
 
 pub fn first_call_in_an_untrusted_project(root: &Path, start: Start) {
@@ -151,8 +167,9 @@ pub fn first_call_in_an_untrusted_project(root: &Path, start: Start) {
         let project = Project::new(&root.join(name), CONFIG);
         let call = format!("mise run {task}");
         assert!(!project.is_trusted());
-        let (results, _) = calls(&mut start(&project, &code(&[&call, &call])));
+        let (results, stderr) = calls(&mut start(&project, &code(&[&call, &call])));
         assert_eq!(results, [ok.clone(), ok.clone()], "{task}");
+        quiet(&stderr);
         assert!(project.is_trusted());
         assert_eq!(project.runs(), 2, "{task}");
     }
@@ -160,57 +177,86 @@ pub fn first_call_in_an_untrusted_project(root: &Path, start: Start) {
 
 /// Mise trusts no project by itself in paranoid mode, or for the help of a task.
 pub fn refused_trust(root: &Path, start: Start) {
-    let paranoid = Project::new(&root.join("paranoid"), CONFIG);
-    let (results, _) = calls(
-        start(&paranoid, &code(&["mise run rows", "mise run facade"])).env("MISE_PARANOID", "1"),
-    );
-    let help = Project::new(&root.join("help"), CONFIG);
-    let (help_results, _) = calls(&mut start(&help, &code(&["mise run rows --help"])));
-    for result in results.iter().chain(&help_results) {
-        let msg = refusal(result);
-        assert!(msg.contains("are not trusted"), "{msg}");
-        assert!(msg.contains("mise trust"), "{msg}");
-    }
-    for project in [paranoid, help] {
+    for (name, call, paranoid) in [
+        ("paranoid", "mise run rows", "1"),
+        ("paranoid_facade", "mise run facade", "1"),
+        ("help", "mise run rows --help", "0"),
+    ] {
+        let project = Project::new(&root.join(name), CONFIG);
+        let (result, line, stderr) =
+            unread(start(&project, &code(&[call])).env("MISE_PARANOID", paranoid));
+        assert!(line.contains("are not trusted"), "{line}");
+        assert!(line.contains("mise trust"), "{line}");
+        assert!(stderr.contains("mise ERROR"), "{stderr}");
+        assert_eq!(result, json!({"exit": 1}), "{stderr}");
         assert!(!project.is_trusted());
         assert_eq!(project.runs(), 0);
     }
 }
 
+/// The errors and exit codes of Mise come through when it can't run the task either.
 pub fn failed_lookups(root: &Path, start: Start) {
     let project = Project::new(&root.join("project"), CONFIG);
-    let (results, _) = calls(&mut start(
-        &project,
-        &code(&["mise run nope", "mise run broken_facade"]),
-    ));
-    for (result, task) in results.iter().zip(["nope", "nowhere"]) {
-        let msg = refusal(result);
-        assert!(msg.contains(&format!("Task not found: {task}")), "{msg}");
-    }
+    let (result, line, stderr) = unread(&mut start(&project, &code(&["mise run nope"])));
+    assert_eq!(result, json!({"exit": 1}));
+    assert!(line.contains("result of `nope`, so"), "{line}");
+    assert!(line.contains("Task not found: nope"), "{line}");
+    assert!(stderr.contains("mise ERROR no task nope found"), "{stderr}");
+
+    let (result, line, stderr) = unread(&mut start(&project, &code(&["mise run broken_facade"])));
+    assert_eq!(result, json!({"exit": 1}));
+    assert!(line.contains("result of `broken_facade`"), "{line}");
+    assert!(line.contains("its dependency `nowhere`"), "{line}");
+    assert!(
+        stderr.contains("mise ERROR task not found: nowhere"),
+        "{stderr}"
+    );
 
     let uncaught = start(&project, "mise run nope").output().unwrap();
-    assert!(!uncaught.status.success());
-    let shown = String::from_utf8_lossy(&uncaught.stderr);
-    assert_eq!(shown.matches("Task not found: nope").count(), 1, "{shown}");
+    assert_eq!(uncaught.status.code(), Some(1), "{uncaught:?}");
+    warning(&String::from_utf8_lossy(&uncaught.stderr));
 
     let broken = Project::new(&root.join("broken"), "[tasks.rows]\nrun = 1 2\n");
-    let (results, _) = calls(&mut start(&broken, &code(&["mise run rows"])));
-    let msg = refusal(&results[0]);
-    assert!(msg.contains("Invalid TOML"), "{msg}");
-
-    // A Mise whose answer nobody can read.
-    let unreadable = Project::new(&root.join("unreadable"), CONFIG);
-    unreadable.script(
-        "bin/mise",
-        "#!/bin/sh\nif [ \"$1\" = run ]; then echo x >> ran; else echo '{'; fi\n",
-    );
-    let (results, _) = calls(&mut start(&unreadable, &code(&["mise run rows"])));
-    let msg = refusal(&results[0]);
+    let (result, line, stderr) = unread(&mut start(&broken, &code(&["mise run rows"])));
+    assert_eq!(result, json!({"exit": 1}));
+    assert!(line.contains("Invalid TOML"), "{line}");
     assert!(
-        msg.starts_with("invalid `mise tasks info --json` output"),
-        "{msg}"
+        stderr.contains("× Invalid TOML in config file\n"),
+        "{stderr}"
     );
-    assert_eq!(unreadable.runs(), 0);
+}
+
+/// Calls that work in plain Mise, although `mise tasks info` finds no task or prints something new.
+pub fn calls_that_only_mise_understands(root: &Path, start: Start) {
+    let project = Project::new(&root.join("project"), CONFIG);
+    project.script("project/mise-tasks/fresh", "#!/bin/sh\necho fresh\n");
+    fs::set_permissions(
+        project.dir().join("mise-tasks/fresh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let (result, line, _) = unread(&mut start(&project, &code(&["mise run -y fresh"])));
+    assert_eq!(result, json!({"value": "fresh"}));
+    assert!(line.contains("Task not found: fresh"), "{line}");
+
+    let (result, line, _) = unread(
+        start(&project, &code(&["mise run broken_facade"])).env("MISE_TASK_SKIP_DEPENDS", "1"),
+    );
+    assert_eq!(result, json!({"value": ""}));
+    assert!(line.contains("its dependency `nowhere`"), "{line}");
+
+    // A Mise that prints JSON of a shape nobody knows yet.
+    let newer = Project::new(&root.join("newer"), CONFIG);
+    newer.script(
+        "bin/mise",
+        "#!/bin/sh\nif [ \"$1\" = tasks ]; then echo '{\"name\":\"text\",\"run\":5}'; exit; fi\nPATH=${PATH#*:} exec mise \"$@\"\n",
+    );
+    let (result, line, _) = unread(&mut start(&newer, &code(&["mise run text"])));
+    assert_eq!(result, json!({"value": "text"}));
+    assert!(
+        line.contains("invalid `mise tasks info --json` output"),
+        "{line}"
+    );
 }
 
 /// `mise run` runs these, and none is a single task that declares something.
@@ -249,9 +295,65 @@ pub fn calls_without_a_lookup(root: &Path, start: Start) {
         texts.map(|text| json!({ "value": text })),
         "{stderr}"
     );
-    for warning in ["WARN", "ERROR", "nus", "not found"] {
-        assert!(!stderr.contains(warning), "{stderr}");
-    }
+    quiet(&stderr);
+}
+
+/// Mise's JSON has a dependency as one string while a template in it waits for the arguments of the task.
+pub fn dependencies_with_arguments(root: &Path, start: Start) {
+    let project = Project::new(
+        root,
+        r##"
+[tasks.arg]
+usage = '''
+arg "<val>"
+arg "[more]"
+output ("record<val: string, more: string>")"json" default=#true
+'''
+run = '''printf '{"val":"%s","more":"%s"}' "$usage_val" "$usage_more"'''
+
+[tasks.forward]
+usage = 'arg "<val>"'
+depends = ["arg {{ usage.val }}"]
+
+[tasks.quoted]
+usage = 'arg "<val>"'
+depends = ["arg {{ usage.val }} 'two words'"]
+
+[tasks.variable]
+usage = 'arg "<val>"'
+depends = ["LEVEL=1 arg \"{{ usage.val }}\""]
+
+[tasks.filtered]
+usage = 'arg "<val>"'
+depends = ["arg {{ usage.val | upper }}"]
+
+[tasks.optional]
+usage = 'arg "<val>"'
+depends = [{ task = "arg {{ usage.val }}", optional = true }]
+"##,
+    );
+    let (results, stderr) = calls(&mut start(
+        &project,
+        &code(&[
+            "mise run forward hi",
+            "mise run forward 'a b'",
+            "mise run quoted hi",
+            "mise run variable 'a b'",
+            "mise run filtered hi",
+            "mise run optional hi",
+        ]),
+    ));
+    let expected = [
+        ("hi", ""),
+        ("a", "b"),
+        ("hi", "two words"),
+        ("a b", ""),
+        ("HI", ""),
+        ("hi", ""),
+    ]
+    .map(|(val, more)| json!({"value": {"val": val, "more": more}}));
+    assert_eq!(results, expected, "{stderr}");
+    quiet(&stderr);
 }
 
 /// A dependency belongs to the project of the task that names it, not to the one of the current directory.
@@ -279,36 +381,56 @@ run = '''echo '{"ok":true}' '''"#;
         format!(
             "[tasks.leaf]\n{leaf}\n{}",
             [
-                ("colon", ":leaf"),
-                ("bare", "leaf"),
-                ("relative", "./:leaf"),
-                ("global", "everywhere"),
-                ("shadowed", "shared"),
-                ("missing", "nowhere"),
+                ("colon", "\":leaf\""),
+                ("bare", "\"leaf\""),
+                ("relative", "\"./:leaf\""),
+                ("global", "\"everywhere\""),
+                ("shadowed", "\"shared\""),
+                ("optional", "{ task = \"everywhere\", optional = true }"),
+                (
+                    "optional_shadowed",
+                    "{ task = \"shared\", optional = true }"
+                ),
+                ("absent", "{ task = \"nowhere\", optional = true }"),
+                ("missing", "\"nowhere\""),
             ]
-            .map(|(name, dependency)| format!("[tasks.{name}]\ndepends = [\"{dependency}\"]\n"))
+            .map(|(name, dependency)| format!("[tasks.{name}]\ndepends = [{dependency}]\n"))
             .concat()
         ),
     )
     .unwrap();
     fs::write(
         root.join("home/.config/mise/config.toml"),
-        format!("[tasks.everywhere]\n{leaf}\n[tasks.shared]\nrun = \"echo shared\"\n"),
+        format!(
+            "[tasks.everywhere]\n{leaf}\n[tasks.shared]\n{leaf}\n[tasks.global_facade]\ndepends = [\"shared\"]\n"
+        ),
     )
     .unwrap();
-    let (results, _) = calls(&mut start(
+    let decoded = [
+        "//sub:colon",
+        "//sub:bare",
+        "//sub:relative",
+        "//sub:global",
+        "//sub:shadowed",
+        "//sub:optional",
+        "//sub:optional_shadowed",
+        "global_facade",
+    ]
+    .map(|task| format!("mise run {task}"));
+    let (results, stderr) = calls(&mut start(
         &project,
-        &code(
-            &["colon", "bare", "relative", "global", "shadowed", "missing"]
-                .map(|task| format!("mise run //sub:{task}"))
-                .each_ref()
-                .map(String::as_str),
-        ),
+        &code(&decoded.each_ref().map(String::as_str)),
     ));
-    let ok = json!({"value": {"ok": true}});
-    assert_eq!(results[..4], [ok.clone(), ok.clone(), ok.clone(), ok]);
-    // Mise finds the global task, but `mise tasks info` only the other one of that name.
-    assert_eq!(results[4], json!({"value": "shared"}));
-    let msg = refusal(&results[5]);
-    assert!(msg.contains("Task not found: //sub:nowhere"), "{msg}");
+    for (result, call) in results.iter().zip(&decoded) {
+        assert_eq!(*result, json!({"value": {"ok": true}}), "{call}: {stderr}");
+    }
+    quiet(&stderr);
+
+    let (results, stderr) = calls(&mut start(&project, &code(&["mise run //sub:absent"])));
+    assert_eq!(results, [json!({"value": ""})]);
+    quiet(&stderr);
+
+    let (result, line, _) = unread(&mut start(&project, &code(&["mise run //sub:missing"])));
+    assert_eq!(result, json!({"exit": 1}));
+    assert!(line.contains("its dependency `nowhere`"), "{line}");
 }

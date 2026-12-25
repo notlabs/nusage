@@ -561,6 +561,9 @@ run = 'echo plain'
     assert_eq!(uncached["cached"], false);
     assert!(uncached["report"].as_str().unwrap().ends_with("r.json"));
 
+    let unread = run_mise_output(&["nowhere"]);
+    assert!(unread["warning"].as_str().unwrap().contains("`nowhere`"));
+
     assert!(run_mise_output(&["plain_task"]).is_null());
     assert!(run_mise_output(&["--dry-run", "json_task"]).is_null());
     assert!(run_mise_output(&["--silent", "json_task"]).is_null());

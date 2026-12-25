@@ -107,18 +107,15 @@ export def --wrapped "mise run" [...words] {
 }
 
 # How to call a task and read its result, or null when there is nothing to decode.
-# The task doesn't run when Mise can't say what it declares.
+# When nobody can say what the task declares, the call goes to Mise as it is, after a line about it.
 def __nus_mise_plan [words: list<any>] {
-    # Nushell shows the caught error too when another is made inside `catch`.
-    let looked_up = try {
-        {plan: (__nus_mise_lookup $words)}
-    } catch {|err|
-        {failed: ($err.msg | ansi strip)}
+    let plan = try { __nus_mise_lookup $words } catch {|err|
+        let why = $err.msg | ansi strip | str replace --all --regex '\s+' ' ' | str trim
+        {warning: $"nus: cannot read the declared result of the task, so this call returns text: ($why)"}
     }
-    if $looked_up.failed? != null {
-        error make --unspanned {msg: $looked_up.failed, code: "nus::mise::lookup"}
-    }
-    $looked_up.plan
+    if $plan.warning? == null { return $plan }
+    print --stderr $plan.warning
+    null
 }
 
 def __nus_mise_lookup [words: list<any>] {

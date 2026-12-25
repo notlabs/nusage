@@ -53,8 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.
-  When Mise can't say what a task declares, for example because the task doesn't exist, the call fails with Mise's message and the code `nus::mise::lookup`, and the task doesn't run.
-- A task with only `depends` in another project of a monorepo returns the result of the dependency in that project.
+  When Mise can't say what a task declares, the call prints a line with the reason to stderr, runs the task as plain Mise does and returns text.
+  `nus mise-output` answers `{warning: ...}` then, instead of failing.
+- A task with only `depends` in another project of a monorepo returns the result of the dependency in that project, or of the global task if the project has none of that name.
+- A task that passes an argument on, as `depends = ["build {{ usage.target }}"]` does, returns the declared result of `build`.
 - `mise run -- a` is read as Mise does, as the default task with the argument `a`.
 - Tasks with `parallel` scripts or with options on their `tools` no longer fail in `nus plan`, `model` and `explain`.
 - A `nus` script ahead of a package's program on `PATH` no longer hides its typed commands from scripts or its module from `nus modules`.

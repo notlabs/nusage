@@ -2,9 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://notlabs.dev/domains/nusage/mise-output.schema.json",
   "title": "Nusage Mise Output Plan",
-  "description": "Structured reader plan emitted by `nus mise-output -- ...words` for the interactive `mise run` wrapper, or null when the invocation should pass through directly to `^mise run`.",
+  "description": "Structured reader plan emitted by `nus mise-output -- ...words` for the interactive `mise run` wrapper, null when the invocation should pass through directly to `^mise run`, or a warning when it should pass through because the declared result can't be read.",
   "oneOf": [
     { "type": "null" },
+    {
+      "type": "object",
+      "required": ["warning"],
+      "additionalProperties": false,
+      "properties": {
+        "warning": {
+          "description": "One line for stderr, which says that the declared result of the task or of its dependency can't be read, and why. The invocation then passes through to `^mise run` and returns text.",
+          "type": "string"
+        }
+      }
+    },
     {
       "type": "object",
       "required": [

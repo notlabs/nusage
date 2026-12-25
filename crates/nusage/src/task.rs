@@ -220,11 +220,56 @@ pub(crate) enum Failed {
     Unanswered(String),
 }
 
-impl From<Failed> for String {
-    fn from(why: Failed) -> Self {
-        match why {
-            Failed::Refused(why) | Failed::Unanswered(why) => why,
+impl Failed {
+    /// The reason in one line, without what Mise adds to every error: its version and how to see more.
+    pub(crate) fn in_one_line(&self) -> String {
+        match self {
+            Self::Refused(said) => mise_error(said),
+            Self::Unanswered(why) => words(why),
         }
+    }
+}
+
+/// Text in one line, without the lines and dots that Mise draws around the source of an error.
+fn words(text: &str) -> String {
+    let drawn = |c: char| matches!(c, '\u{2500}'..='\u{257f}' | '·');
+    text.replace(drawn, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The errors in what Mise printed to stderr, from the outer one to its cause.
+fn mise_error(said: &str) -> String {
+    let said = nu_utils::strip_ansi_string_unlikely(said.to_owned());
+    let mut errors = vec![String::new()];
+    let mut warning = false;
+    for line in said.lines() {
+        if line.starts_with("mise WARN") {
+            warning = true;
+        } else if let Some(error) = line.strip_prefix("mise ERROR") {
+            warning = false;
+            errors.push(error.to_owned());
+        } else if line.trim().is_empty() {
+            warning = false;
+        } else if !warning && let Some(error) = errors.last_mut() {
+            error.push(' ');
+            error.push_str(line);
+        }
+    }
+    let errors: Vec<String> = errors
+        .iter()
+        .map(|error| words(error))
+        .filter(|error| {
+            !error.is_empty()
+                && !error.starts_with("Version: ")
+                && !error.starts_with("Run with --verbose")
+        })
+        .collect();
+    if errors.is_empty() {
+        words(&said)
+    } else {
+        errors.join(": ")
     }
 }
 
@@ -347,6 +392,15 @@ pub(crate) fn in_config_root(file: &Path) -> &Path {
     below.map_or(file, Path::new)
 }
 
+/// The directory of the project that declares a task.
+pub(crate) fn project(task: &MiseTaskContext) -> Option<&Path> {
+    task.source
+        .iter()
+        .chain(&task.config_sources)
+        .find_map(|source| config_root(Path::new(source)))
+        .or(task.dir.as_deref())
+}
+
 pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
     let file = in_config_root(task.file.as_ref()?);
     if file.is_absolute() {
@@ -370,17 +424,7 @@ pub(crate) fn backing(task: &MiseTaskContext, base: &Path) -> Option<PathBuf> {
     {
         return Some(direct.clone());
     }
-    let root = task
-        .source
-        .as_deref()
-        .and_then(|s| config_root(Path::new(s)))
-        .or_else(|| {
-            task.config_sources
-                .iter()
-                .find_map(|s| config_root(Path::new(s)))
-        })
-        .or(task.dir.as_deref())
-        .unwrap_or(base);
+    let root = project(task).unwrap_or(base);
     let joined = root.join(file);
     let resolved = std::path::absolute(&joined).unwrap_or(joined);
     if resolved.exists() || source_direct.is_none() {
@@ -1261,6 +1305,27 @@ mod tests {
             (":build", "all", ":build"),
         ] {
             assert_eq!(dependency_name(name, parent), full, "{name} in {parent}");
+        }
+    }
+
+    #[test]
+    fn an_error_of_mise_is_one_line_without_its_version() {
+        for (said, line) in [
+            (
+                "mise WARN  a glob matched nothing\nmise ERROR error parsing config file: /p/mise.toml\nmise ERROR Config files in /p/mise.toml are not trusted.\nTrust them with `mise trust`.\nmise ERROR Version: 2026.12.16 linux-x64 (2026-12-23)\nmise ERROR Run with --verbose or MISE_VERBOSE=1 for more information",
+                "error parsing config file: /p/mise.toml: Config files in /p/mise.toml are not trusted. Trust them with `mise trust`.",
+            ),
+            (
+                "mise WARN  Error loading settings file /p/mise.toml: TOML parse error\n  |\n2 | run = 1 2\n\nmise::config::parse_error\n\n  × Invalid TOML in config file\n   ╭─[/p/mise.toml:2:7]\n 2 │ run = 1 2\n   ·       ─┬─\n   ·        ╰── expected a string\n   ╰────\n",
+                "mise::config::parse_error × Invalid TOML in config file [/p/mise.toml:2:7] 2 run = 1 2 expected a string",
+            ),
+            (
+                "\u{1b}[31mmise\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m Task not found: a",
+                "Task not found: a",
+            ),
+            ("mise WARN  only this", "mise WARN only this"),
+        ] {
+            assert_eq!(Failed::Refused(said.into()).in_one_line(), line);
         }
     }
 

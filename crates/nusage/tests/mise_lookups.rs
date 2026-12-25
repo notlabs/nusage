@@ -24,15 +24,27 @@ fn the_first_call_in_an_untrusted_project_returns_the_declared_value() {
 }
 
 #[test]
-fn a_project_that_mise_refuses_to_trust_stops_the_call() {
+fn a_project_that_mise_refuses_to_trust_stays_untrusted() {
     let temp = tempfile::tempdir().unwrap();
     mise_lookup::refused_trust(temp.path(), script);
 }
 
 #[test]
-fn a_failed_lookup_stops_the_call_with_the_message_of_mise() {
+fn a_failed_lookup_leaves_the_error_to_mise() {
     let temp = tempfile::tempdir().unwrap();
     mise_lookup::failed_lookups(temp.path(), script);
+}
+
+#[test]
+fn a_call_that_only_mise_understands_works_as_text() {
+    let temp = tempfile::tempdir().unwrap();
+    mise_lookup::calls_that_only_mise_understands(temp.path(), script);
+}
+
+#[test]
+fn a_dependency_gets_the_arguments_that_mise_gives_it() {
+    let temp = tempfile::tempdir().unwrap();
+    mise_lookup::dependencies_with_arguments(temp.path(), script);
 }
 
 #[test]
