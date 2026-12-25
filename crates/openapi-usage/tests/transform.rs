@@ -103,6 +103,7 @@ fn openapi_194_explicit_auth_fills_gaps_but_never_an_explicit_public_operation()
     );
     doc["paths"]["/b"] = json!({"get":{"operationId":"other","security":[{"oauth":[]}]}});
     doc["paths"]["/c"] = json!({"get":{"operationId":"public","security":[]}});
+    doc["paths"]["/d"] = json!({"get":{"operationId":"open","security":[{}]}});
     for (security, count) in [
         (json!([{"key":[]}]), 1),
         (json!([]), 2),

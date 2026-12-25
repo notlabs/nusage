@@ -432,7 +432,8 @@ pub fn transform_with_base(
                 .security
                 .as_ref()
                 .map(|security| {
-                    if security.is_empty() {
+                    // `[]` and `[{}]` both say that the operation is public.
+                    if security.iter().all(Map::is_empty) {
                         Ok(Login::default())
                     } else {
                         Login::read(&doc, security, &fallback, &mut resolver, &at)
