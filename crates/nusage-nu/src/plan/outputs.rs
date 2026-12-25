@@ -2,7 +2,7 @@
 //!
 //! Walks a script's entrypoint (`handler`, `main`, or top-level block) to collect every statically reachable return expression (tail expressions, `if`/`match`/`try` branches, and explicit `return` statements), along with `nu_parser`'s inferred [`Type`], constant literal [`Value`] when pure, and parsed `Ok`/`Err` `Result` record literal structure when present.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{Block, Expr, Expression, ListItem, MatchArm, RecordItem};
@@ -95,6 +95,7 @@ pub(crate) fn collect_from_program(
     let mut collector = Collector {
         prog,
         consts: HashMap::new(),
+        changed_shapes: HashSet::new(),
         loop_break: false,
         exits: Vec::new(),
     };
@@ -112,6 +113,7 @@ pub(crate) fn collect_from_program(
 struct Collector<'a> {
     prog: &'a ParsedProgram<'a>,
     consts: HashMap<VarId, Value>,
+    changed_shapes: HashSet<VarId>,
     loop_break: bool,
     exits: Vec<ExitReturn>,
 }
@@ -430,8 +432,14 @@ impl Collector<'_> {
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.walk_expr(&fcp.head, is_tail),
             Expr::BinaryOp(lhs, op, rhs) => {
                 if let Expr::Operator(nu_protocol::ast::Operator::Assignment(_)) = &op.expr {
-                    if let Some(vid) = extract_var_id(lhs) {
+                    if let Some(vid) = lhs.as_bare_var() {
                         self.consts.remove(&vid);
+                        self.changed_shapes.insert(vid);
+                    } else if let Expr::FullCellPath(path) = &lhs.expr
+                        && let Some(vid) = path.head.as_bare_var()
+                        && path.head.ty.follow_cell_path(&path.tail).is_none()
+                    {
+                        self.changed_shapes.insert(vid);
                     }
                     self.scan_returns_in_expr(rhs);
                     if is_tail {
@@ -584,6 +592,14 @@ impl Collector<'_> {
     }
 
     fn expr_type(&self, expr: &Expression) -> Type {
+        // Nu keeps the initial columns on a variable even when an assignment adds fields.
+        if let Some(vid) = expr.as_bare_var()
+            && self.changed_shapes.contains(&vid)
+            && (matches!(expr.ty, Type::Record(_) | Type::Table(_))
+                || matches!(&expr.ty, Type::List(item) if matches!(**item, Type::Record(_))))
+        {
+            return Type::Any;
+        }
         match &expr.expr {
             Expr::Record(items) => {
                 let mut cols = Vec::new();
@@ -809,17 +825,31 @@ fn extract_var_decl(expr: &Expression) -> Option<VarId> {
     }
 }
 
-fn extract_var_id(expr: &Expression) -> Option<VarId> {
-    match &expr.expr {
-        Expr::Var(vid) => Some(*vid),
-        Expr::FullCellPath(fcp) if fcp.tail.is_empty() => extract_var_id(&fcp.head),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutable_columns_are_unknown_only_after_a_possible_shape_change() {
+        for src in [
+            "mut r = {a: 1}; $r.b = 2; $r",
+            "mut r = {a: {b: 1}}; $r.a.c = 2; $r",
+            "mut r = {a: 1}; $r = ($r | insert b 2); $r",
+            "mut t = [{name: a}]; $t = ($t | insert n 1); $t",
+        ] {
+            let exits = collect_exit_returns(src, src, None, None, &[]);
+            assert_eq!(exits.len(), 1, "{src}: {exits:?}");
+            assert_eq!(exits[0].ty, Type::Any, "{src}");
+        }
+        let src = "mut r = {a: 1}; $r.a = 5; $r";
+        let exits = collect_exit_returns(src, src, None, None, &[]);
+        assert!(matches!(exits[0].ty, Type::Record(_)), "{exits:?}");
+        let src = "mut n = 1; $n = 2; $n";
+        assert_eq!(
+            collect_exit_returns(src, src, None, None, &[])[0].ty,
+            Type::Int
+        );
+    }
 
     #[test]
     fn only_a_break_in_the_unconditional_loop_allows_fallthrough() {
