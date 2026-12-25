@@ -8,8 +8,9 @@ use std::process::{Command as Process, Stdio};
 
 use crate::SpecContext;
 use crate::task::{self, Failed, Lookup, TaskUsage};
-use nusage_model::{Command, CommandPath, Decoder, Structured, identifier};
+use nusage_model::{Command, CommandPath, CommandTree, Decoder, Structured, identifier};
 use nusage_nu::plan::{MiseTaskContext, MiseTaskDep};
+use nusage_spec::Diagnostic;
 use serde::Serialize;
 use serde_json::{Value, json};
 use usage::parse::{ParseOutput, ParseValue};
@@ -84,6 +85,27 @@ fn live_parser<'a>(
     }
 }
 
+/// Whether the command has errors to return, also when they can't be read.
+fn declares_errors(script: &nusage_spec::Assembled, path: &CommandPath) -> bool {
+    script
+        .errors(path)
+        .map_or(true, |errors| !errors.is_empty())
+}
+
+/// The command of a call in the model of its task.
+/// Usage alone can tell how to read the output, but only the model has the errors, so without it a call with `typed_errors` can't be read.
+fn selected_command(
+    tree: Result<CommandTree, Diagnostic>,
+    selected: &CommandPath,
+    typed_errors: bool,
+) -> Result<Option<Command>, String> {
+    match tree {
+        Ok(tree) => Ok(tree.commands.into_iter().find(|c| c.path == *selected)),
+        Err(why) if typed_errors => Err(why.to_string()),
+        Err(_) => Ok(None),
+    }
+}
+
 impl ResolvedTask {
     fn resolve(
         task: &MiseTaskContext,
@@ -124,12 +146,12 @@ impl ResolvedTask {
             let Ok(parsed) = live_parser(&script_assembled.spec, env).parse(&argv) else {
                 return Ok(None);
             };
-            let command = nusage_model::model_with_context(&script_assembled, Some(&facts))
-                .ok()
-                .and_then(|tree| {
-                    let selected = crate::route::command_path(&parsed);
-                    tree.commands.into_iter().find(|c| c.path == selected)
-                });
+            let selected = crate::route::command_path(&parsed);
+            let command = selected_command(
+                nusage_model::model_with_context(&script_assembled, Some(&facts)),
+                &selected,
+                declares_errors(&script_assembled, &selected),
+            )?;
             let effective_outputs = command
                 .as_ref()
                 .map(|c| c.usage.outputs.clone())
@@ -170,10 +192,14 @@ impl ResolvedTask {
             None
         };
         let backing = script_backing.or(inline_backing);
-        let command = call.model(&facts, backing).ok().and_then(|tree| {
-            let selected = crate::route::command_path(&parsed);
-            tree.commands.into_iter().find(|c| c.path == selected)
+        let selected = crate::route::command_path(&parsed);
+        let typed = backing.as_ref().is_some_and(|(script, prefix)| {
+            declares_errors(
+                script,
+                &CommandPath([prefix.words(), selected.words()].concat()),
+            )
         });
+        let command = selected_command(call.model(&facts, backing), &selected, typed)?;
         let effective_outputs = usage::effective_outputs(&call.spec, &parsed.cmds);
         let output = match &command {
             Some(cmd) => cmd.automatic_output(&parsed)?,

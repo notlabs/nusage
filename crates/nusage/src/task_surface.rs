@@ -373,19 +373,9 @@ fn merge_backing_subtree(
             target.inputs.insert(rebased, input);
         }
     }
-    for (path, mut errors) in script.errors {
+    for (path, errors) in script.errors {
+        // Without a wire matcher, as in the script: the envelope it prints names the error.
         if let Some(rebased) = rebase_path(&path, prefix) {
-            // `Assembled::from_resolved_spec` lowers with `Execution::External`, where
-            // script-level `nusage-error` variants travel across the process boundary on
-            // stderr with `TYPED_ERROR_EXIT_CODE` (3).
-            for err in &mut errors {
-                if err.matcher.is_none() {
-                    err.matcher = Some(nusage_spec::ErrorMatcher::ExitCode {
-                        code: crate::script_contract::TYPED_ERROR_EXIT_CODE as u8,
-                        channel: nusage_spec::ErrorChannel::Stderr,
-                    });
-                }
-            }
             target.errors.insert(rebased, errors);
         }
     }
