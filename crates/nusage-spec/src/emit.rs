@@ -373,11 +373,10 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    // A name for a file that is already open, where `/dev/stdout` leads: whoever redirected it may write on.
+    let descriptor = path.starts_with("/proc") || path.starts_with("/dev/fd");
     let permissions = match std::fs::metadata(path) {
-        // Standard output is a regular file when it is redirected to one, and whoever redirected it may write on.
-        Ok(found) if !found.is_file() || path.starts_with("/dev") => {
-            return std::fs::write(path, bytes);
-        }
+        Ok(found) if descriptor || !found.is_file() => return std::fs::write(path, bytes),
         Ok(found) => {
             // A rename only asks for the folder, so a file that is protected from writing is found here.
             std::fs::OpenOptions::new().write(true).open(path)?;
@@ -543,6 +542,36 @@ mod tests {
         );
 
         replace_file(Path::new("/dev/null"), b"new").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_open_file_is_written_to_directly_whatever_link_names_it() {
+        use std::os::{fd::AsRawFd, unix::fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let link = dir.path().join("link");
+        let mut open = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        let descriptor = open.as_raw_fd();
+        symlink(format!("/dev/fd/{descriptor}"), &link).unwrap();
+        for path in [
+            format!("/proc/self/fd/{descriptor}").into(),
+            format!("/dev/fd/{descriptor}").into(),
+            link,
+        ] {
+            replace_file(&path, b"module\n").unwrap();
+            open.write_all(b"trailer\n").unwrap();
+            assert_eq!(
+                std::fs::read(&log).unwrap(),
+                b"module\ntrailer\n",
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
