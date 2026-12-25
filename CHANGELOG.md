@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `nus check` reports each missing module once per import.
+- `mise run` restores the dates, file sizes and durations a task declares in its output type.
 - `exec nu` works where a command wrapper runs `nus nu` in place of `nu`, at a prompt, in a script and in a Mise task.
   It stopped with "the `nu` on PATH leads back to `nus nu`".
 - `mise run` in a script returns the declared value on the first call in a folder that Mise doesn't trust yet, instead of text.

@@ -33,6 +33,9 @@ if $env.usage_format == "yaml" {
 usage = 'arg "<message>"'
 run = 'print $env.usage_message'
 
+[tasks.measure]
+file = "measure.nu"
+
 [tasks.report]
 usage = '''
 flag "--preview"
@@ -132,6 +135,20 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     }
     let dir = std::env::temp_dir().join(format!("nusage-mise-results-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
+    let measure = dir.join("measure.nu");
+    fs::write(
+        &measure,
+        r#"#!/usr/bin/env nus
+#USAGE output ("record<at: datetime, size: filesize, elapsed: duration>")"json" default=#true
+{at: 2024-01-01, size: 3kb, elapsed: 5sec}
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&measure, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     // The active alias has the same output declaration in inspection and execution.
     // Usage treats a presence-only switch as present even when spelled =false.
     let model = caller(&dir, PROJECT)
@@ -209,6 +226,7 @@ fn mise_owns_execution_and_only_declared_results_are_decoded() {
     }
 
     for (body, expected) in [
+        ("(mise run measure) == (./measure.nu)", "true"),
         ("mise run plain 'two words' | str trim", "two words"),
         ("mise run plain true | str trim", "true"),
         ("let n = 2; mise run plain $n | str trim", "2"),
