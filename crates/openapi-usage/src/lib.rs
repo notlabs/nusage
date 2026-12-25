@@ -87,26 +87,43 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
         let mut shown = reqwest::Url::parse(url).map_err(|_| "invalid OpenAPI URL")?;
         let mut req = client.get(shown.clone());
         let mut hidden: Vec<String> = shown.query_pairs().map(|(_, v)| v.into_owned()).collect();
-        hidden.push(shown.username().into());
-        hidden.extend(shown.password().map(str::to_owned));
-        hidden.extend(shown.fragment().map(str::to_owned));
+        for value in [Some(shown.username()), shown.password(), shown.fragment()]
+            .into_iter()
+            .flatten()
+        {
+            hidden.push(value.into());
+            hidden.push(percent_decode(value));
+        }
+        if let Some(query) = shown.query() {
+            hidden.extend(
+                query
+                    .split('&')
+                    .filter_map(|pair| pair.split_once('=').map(|(_, v)| v.to_owned())),
+            );
+        }
         let _ = shown.set_password(None);
         let _ = shown.set_username("");
         shown.set_query(None);
         shown.set_fragment(None);
         for raw in &args.header {
             let (k, v) = parse_header(raw).map_err(|_| "invalid --header (expected Key: Value)")?;
-            if k.eq_ignore_ascii_case("authorization")
-                && let Some((_, value)) = v.split_once(' ')
-            {
-                hidden.push(value.into());
-            }
-            hidden.push(v.clone());
             req = req.header(k, v);
         }
-        let resp = req
-            .send()
-            .map_err(|err| format!("fetch OpenAPI document {shown}: {}", err.without_url()))?;
+        let fetch_error =
+            |err: reqwest::Error| format!("fetch OpenAPI document {shown}: {}", err.without_url());
+        let req = req.build().map_err(fetch_error)?;
+        // Include Basic authentication that reqwest derived from the URL.
+        for (name, value) in req.headers() {
+            if let Ok(value) = value.to_str() {
+                if name == reqwest::header::AUTHORIZATION
+                    && let Some((_, credential)) = value.split_once(' ')
+                {
+                    hidden.push(credential.into());
+                }
+                hidden.push(value.into());
+            }
+        }
+        let resp = client.execute(req).map_err(fetch_error)?;
         let status = resp.status();
         if !status.is_success() {
             let mut message = resp.text().unwrap_or_default();
@@ -115,7 +132,7 @@ pub fn extract_from_args(args: &CliArgs) -> Result<Transformed, String> {
                 message = message.replace(value, "***");
             }
             return Err(format!(
-                "fetch OpenAPI document {shown}: HTTP {status} {message}"
+                "fetch OpenAPI document {shown}: HTTP {status}\n{message}"
             ));
         }
         let content_type = resp
