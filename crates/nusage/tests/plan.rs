@@ -310,6 +310,11 @@ mergiraf merge a.toml b.toml c.toml -o out.toml
         }
     });
     let mut findings_ctx = parse_context_json(&findings_json.to_string()).unwrap();
+    assert!(findings_ctx.active_profiles.is_empty());
+    let mut in_ci = findings_json.clone();
+    in_ci["mise_env"] = json!("ci,test");
+    let in_ci = parse_context_json(&in_ci.to_string()).unwrap();
+    assert_eq!(in_ci.active_profiles, ["ci", "test"]);
     findings_ctx.active_profiles = vec!["review.architecture".into()];
     findings_ctx
         .selected_tools
