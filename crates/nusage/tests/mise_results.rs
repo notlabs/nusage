@@ -33,20 +33,26 @@ if $env.usage_format == "yaml" {
 usage = 'arg "<message>"'
 run = 'print $env.usage_message'
 
+# On Windows, Mise runs a file by the shell of `task_config` unless the task has its own.
 [tasks.measure]
 file = "measure.nu"
+shell = "nus"
 
 [tasks.packet]
 file = "packet.nu"
+shell = "nus"
 
 [tasks.bytes]
 file = "bytes.nu"
+shell = "nus"
 
 [tasks.dates]
 file = "dates.nu"
+shell = "nus"
 
 [tasks.sale]
 file = "sale.nu"
+shell = "nus"
 
 [tasks.report]
 usage = '''
