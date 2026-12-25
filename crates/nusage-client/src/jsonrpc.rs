@@ -175,6 +175,28 @@ struct Outbound {
     written: Option<oneshot::Sender<()>>,
 }
 
+// The reader must not keep the writer (and the child's stdin) alive.
+struct Responder {
+    outbound: mpsc::WeakUnboundedSender<Outbound>,
+    omit_jsonrpc: bool,
+}
+
+impl Responder {
+    fn reject(&self, id: &Value) {
+        if let Some(tx) = self.outbound.upgrade() {
+            let mut message =
+                json!({"id": id, "error": {"code": -32601, "message": "Method not found"}});
+            if !self.omit_jsonrpc {
+                message["jsonrpc"] = json!("2.0");
+            }
+            let _ = tx.send(Outbound {
+                message,
+                written: None,
+            });
+        }
+    }
+}
+
 /// Shared full-duplex persistent JSON-RPC 2.0 / CDP connection (stdio or WebSocket).
 #[derive(Clone)]
 pub struct RpcConnection {
@@ -284,14 +306,25 @@ impl RpcConnection {
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
         let output = pipes.output.clone();
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc: false,
+        };
         tokio::spawn(async move {
             let _ended = output.drop_guard();
             let mut reader = BufReader::new(stdout);
             let close_reason = loop {
                 match read_stdio_frame(&mut reader, framing).await {
                     Ok(msg) => {
-                        dispatch_incoming(msg, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                            .await;
+                        dispatch_incoming(
+                            msg,
+                            &pending_r,
+                            &events_r,
+                            &next_seq_r,
+                            &event_tx_r,
+                            &responder,
+                        )
+                        .await;
                     }
                     Err(err) => break err.to_string(),
                 }
@@ -398,20 +431,39 @@ impl RpcConnection {
         let next_seq_r = next_seq.clone();
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
+        let omit_jsonrpc = omit_jsonrpc || is_cdp_ws_url(url);
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc,
+        };
         tokio::spawn(async move {
             let mut close_reason = "WebSocket stream ended".to_string();
             while let Some(frame) = source.next().await {
                 match frame {
                     Ok(Message::Text(txt)) => {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                                .await;
+                            dispatch_incoming(
+                                val,
+                                &pending_r,
+                                &events_r,
+                                &next_seq_r,
+                                &event_tx_r,
+                                &responder,
+                            )
+                            .await;
                         }
                     }
                     Ok(Message::Binary(bin)) => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&bin) {
-                            dispatch_incoming(val, &pending_r, &events_r, &next_seq_r, &event_tx_r)
-                                .await;
+                            dispatch_incoming(
+                                val,
+                                &pending_r,
+                                &events_r,
+                                &next_seq_r,
+                                &event_tx_r,
+                                &responder,
+                            )
+                            .await;
                         }
                     }
                     Ok(Message::Ping(p)) => {
@@ -442,7 +494,7 @@ impl RpcConnection {
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
             pipes: None,
-            omit_jsonrpc: omit_jsonrpc || is_cdp_ws_url(url),
+            omit_jsonrpc,
             request_timeout,
         })
     }
@@ -839,8 +891,12 @@ async fn dispatch_incoming(
     events: &Mutex<VecDeque<RpcEvent>>,
     next_seq: &AtomicU64,
     event_tx: &broadcast::Sender<RpcEvent>,
+    responder: &Responder,
 ) {
     if let Some(method) = msg.get("method").and_then(Value::as_str) {
+        if let Some(id) = msg.get("id") {
+            responder.reject(id);
+        }
         let event = RpcEvent {
             seq: next_seq.fetch_add(1, Ordering::SeqCst),
             method: method.to_string(),
@@ -1638,6 +1694,10 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_incoming_ignores_string_id_errors_without_corrupting_numeric_request() {
+        let responder = Responder {
+            outbound: mpsc::unbounded_channel().0.downgrade(),
+            omit_jsonrpc: false,
+        };
         let pending = Pending::default();
         let events = Mutex::new(VecDeque::new());
         let next_seq = AtomicU64::new(1);
@@ -1657,6 +1717,7 @@ mod tests {
                 &events,
                 &next_seq,
                 &event_tx,
+                &responder,
             )
             .await;
             assert!(
@@ -1676,6 +1737,7 @@ mod tests {
             &events,
             &next_seq,
             &event_tx,
+            &responder,
         )
         .await;
 
@@ -1689,6 +1751,10 @@ mod tests {
     #[tokio::test]
     async fn request_streaming_channel_propagates_broadcast_lag_as_error() {
         let (outbound, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
+        let responder = Responder {
+            outbound: outbound.downgrade(),
+            omit_jsonrpc: false,
+        };
         let pending: PendingMap = Arc::default();
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let next_seq = Arc::new(AtomicU64::new(1));
@@ -1724,6 +1790,7 @@ mod tests {
                 &events,
                 &next_seq,
                 &event_tx,
+                &responder,
             )
             .await;
         }
@@ -1733,6 +1800,7 @@ mod tests {
             &events,
             &next_seq,
             &event_tx,
+            &responder,
         )
         .await;
 

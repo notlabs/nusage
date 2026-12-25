@@ -1375,6 +1375,46 @@ fn bridge_detects_upstream_disconnect_and_exits_cleanly() {
 }
 
 #[test]
+fn rpc_rejects_server_requests_and_keeps_the_event() {
+    let pool = ClientPool::new().unwrap();
+    pool.block_on(async {
+        for omit_jsonrpc in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let _ = ws.next().await.unwrap().unwrap();
+                ws.send(WsMessage::Text(r#"{"method":"ask","id":"server"}"#.into()))
+                    .await
+                    .unwrap();
+                let reply = ws.next().await.unwrap().unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(&reply.into_data()).unwrap();
+                assert_eq!(reply["id"], "server");
+                assert_eq!(reply["error"]["code"], -32601);
+                assert_eq!(reply.get("jsonrpc").is_none(), omit_jsonrpc);
+                ws.send(WsMessage::Text(r#"{"id":1,"result":42}"#.into()))
+                    .await
+                    .unwrap();
+            });
+            let target = RpcTarget::Ws {
+                url: format!("ws://{addr}"),
+                headers: BTreeMap::new(),
+                omit_jsonrpc,
+            };
+            let conn = pool.rpc.connect(&target).await.unwrap();
+            let value = conn
+                .request_with_timeout("start", json!({}), None, Some(Duration::from_secs(2)))
+                .await
+                .unwrap();
+            assert_eq!(value, 42);
+            assert_eq!(conn.events_since(0, None, None, 1).await[0].method, "ask");
+            server.await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn rpc_cdp_omits_jsonrpc_and_idless_error_does_not_hang() {
     let pool = ClientPool::new().unwrap();
     let addr: SocketAddr = pool.block_on(async {
