@@ -8,14 +8,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
-use nusage_plugin::nu_protocol::{LabeledError, PipelineData, Span, Type, Value};
+use nusage_plugin::nu_protocol::{LabeledError, PipelineData, Type, Value};
 use nusage_plugin::{Adapter, Args, CommandTree, Context, Declared, Run, value};
 
 use crate::validate::{SchemaEmit, resolve_schema, validate_json_text, validate_nu_value};
 
-fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
-    LabeledError::new(msg.into()).with_label("this call", span)
-}
+use super::err_at;
 
 /// Convert the plugin caller's Nushell environment into stringified process env pairs, preserving `PATH` list joining.
 pub(super) fn env_map(cx: &dyn Context) -> Result<BTreeMap<String, String>, LabeledError> {

@@ -6,13 +6,6 @@ use std::process::Command;
 
 use nu_protocol::Span;
 
-fn nu_available() -> bool {
-    Command::new("nu")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 #[cfg(unix)]
 fn write_fake_bin(dir: &Path, name: &str) {
     use std::os::unix::fs::PermissionsExt;
@@ -56,7 +49,7 @@ fn run_module_cmd(
 
 #[test]
 fn generated_pipelines_execute_soundly_in_nushell() {
-    if !nu_available() || !cfg!(unix) {
+    if !cfg!(unix) {
         return;
     }
 

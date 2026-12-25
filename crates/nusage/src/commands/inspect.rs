@@ -6,12 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
-use nusage_plugin::nu_protocol::{LabeledError, PipelineData, Span, Value};
+use nusage_plugin::nu_protocol::{LabeledError, PipelineData, Value};
 use nusage_plugin::{Adapter, Args, CommandTree, Context, Declared, Run, value};
 
-fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {
-    LabeledError::new(msg.into()).with_label("this call", span)
-}
+use super::err_at;
 
 fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);

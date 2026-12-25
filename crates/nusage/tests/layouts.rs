@@ -23,14 +23,10 @@ fn record(stdout: &str) -> serde_json::Value {
 
 #[test]
 fn moving_an_aliased_handler_preserves_its_binding_without_mise() {
-    let Ok(shell) = Command::new("nu")
+    let shell = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
         .output()
-    else {
-        assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "CI requires nu");
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    };
+        .unwrap();
     assert!(shell.status.success(), "{shell:?}");
     let dir = std::env::temp_dir().join(format!("nusage-layouts-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

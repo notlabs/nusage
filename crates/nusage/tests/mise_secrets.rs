@@ -16,12 +16,8 @@ const FLAG: &str = "#!/usr/bin/env nus\n#USAGE flag \"--key <key>\" env=\"DEPLOY
 struct Project(tempfile::TempDir);
 
 impl Project {
-    /// A trusted Mise project of `files`, or `None` where Mise is not installed, which it is in CI.
-    fn new(files: &[(&str, &str)]) -> Option<Self> {
-        if Command::new("mise").arg("--version").output().is_err() {
-            assert_ne!(std::env::var("CI").as_deref(), Ok("true"), "missing mise");
-            return None;
-        }
+    /// A trusted Mise project of `files`.
+    fn new(files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for (file, text) in files {
             let path = dir.path().join(file);
@@ -29,7 +25,7 @@ impl Project {
             std::fs::write(&path, text).unwrap();
             executable(&path);
         }
-        Some(Self(dir))
+        Self(dir)
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -114,7 +110,7 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn a_plan_of_a_task_counts_its_secrets_and_a_plan_of_its_script_does_not() {
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             r#"
@@ -154,9 +150,7 @@ file = "header.nu"
         ),
         ("outer.nu", "#!/usr/bin/env nus\n./middle.nu\n"),
         ("middle.nu", "#!/usr/bin/env nus\n./need.nu\n"),
-    ]) else {
-        return;
-    };
+    ]);
     let none: [&str; 0] = [];
 
     for task in [
@@ -209,7 +203,7 @@ fn a_grant_supplies_no_other_variable_of_the_same_capability() {
             "#!/usr/bin/env nus\n#NUSAGE nusage-require \"credential:fleet\" env=\"{key}\" secret=#true\n1\n"
         )
     };
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             "[tasks.both]\nfile = \"both.nu\"\nsecrets = [\"DEPLOY_KEY\"]\n",
@@ -217,9 +211,7 @@ fn a_grant_supplies_no_other_variable_of_the_same_capability() {
         ("deploy.nu", &need("DEPLOY_KEY")),
         ("audit.nu", &need("AUDIT_KEY")),
         ("both.nu", "#!/usr/bin/env nus\n./deploy.nu\n./audit.nu\n"),
-    ]) else {
-        return;
-    };
+    ]);
     let plan = project.plan(&["--mise", "both"]);
     let missing = plan["analysis"]["still_requires"].as_array().unwrap();
     assert_eq!(missing.len(), 1, "{missing:?}");
@@ -229,7 +221,7 @@ fn a_grant_supplies_no_other_variable_of_the_same_capability() {
 /// For `env = { DB = "{{ secrets.PASSWORD }}" }` Mise lists `PASSWORD`, and gives the task `DB`.
 #[test]
 fn a_task_gets_the_variable_composed_from_a_secret() {
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             r#"
@@ -246,9 +238,7 @@ env = { DB = "postgres://app:{{ secrets.PASSWORD }}@db" }
             "flag.nu",
             "#!/usr/bin/env nus\n#USAGE flag \"--db <url>\" env=\"DB\"\n$usage.flags.db? | default \"\" | str length\n",
         ),
-    ]) else {
-        return;
-    };
+    ]);
     let plan = project.plan(&["--mise", "composed"]);
     let missing = plan["analysis"]["still_requires"].as_array().unwrap();
     assert_eq!(missing.len(), 1, "{missing:?}");
@@ -274,7 +264,7 @@ env = { DB = "postgres://app:{{ secrets.PASSWORD }}@db" }
 
 #[test]
 fn a_check_refuses_a_parameter_with_a_secret_from_mise_toml() {
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             r#"
@@ -302,9 +292,7 @@ secrets = ["OTHER_KEY"]
         ("other.nu", FLAG),
         ("free.nu", FLAG),
         ("reads.nu", DEPLOY),
-    ]) else {
-        return;
-    };
+    ]);
     project.refuses(
         "deploy.nu",
         &[
@@ -337,14 +325,12 @@ fn a_grant_reaches_the_commands_the_script_runs() {
     let config = |file: &str, key: &str| {
         format!("[tasks.tool]\nfile = \"tool/{file}\"\nsecrets = [\"{key}\"]\n")
     };
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         ("mise.toml", &config("mod.nu", "DEPLOY_KEY")),
         ("tool/mod.nu", group),
         ("tool/up.nu", leaf),
         ("tool/down.nu", "#!/usr/bin/env nus\n1\n"),
-    ]) else {
-        return;
-    };
+    ]);
     let grant = |file: &str, key: &str| {
         std::fs::write(project.0.path().join("mise.toml"), config(file, key)).unwrap();
     };
@@ -366,16 +352,14 @@ fn a_grant_reaches_the_commands_the_script_runs() {
 
 #[test]
 fn a_check_does_not_need_mise() {
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             "[tasks.deploy]\nfile = \"deploy.nu\"\nsecrets = [\"DEPLOY_KEY\"]\n",
         ),
         ("deploy.nu", FLAG),
         ("reads.nu", DEPLOY),
-    ]) else {
-        return;
-    };
+    ]);
     let nowhere: PathBuf = project.0.path().join("no-tools");
     let out = project
         .command(&["check", "deploy.nu"])
@@ -408,7 +392,7 @@ fn a_check_does_not_need_mise() {
 
 #[test]
 fn a_check_refuses_a_secret_parameter_inherited_from_a_template() {
-    let Some(project) = Project::new(&[
+    let project = Project::new(&[
         (
             "mise.toml",
             r#"
@@ -433,9 +417,7 @@ extends = "base"
             "plain_task.nu",
             "#!/usr/bin/env nus\n#MISE extends=\"base\"\n$usage.flags.token? | default \"\" | str length\n",
         ),
-    ]) else {
-        return;
-    };
+    ]);
     let dir = project.0.path();
     let home = dir.join(".home");
     std::fs::create_dir_all(&home).unwrap();

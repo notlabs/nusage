@@ -427,19 +427,6 @@ export def search [prefix: string]: nothing -> table<id: string, label: string> 
 #[cfg(unix)]
 #[test]
 fn binary_plugin_serves_hotpaths_and_helpers_without_nus_on_path() {
-    if std::process::Command::new("nu")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        assert!(
-            std::env::var("CI").as_deref() != Ok("true"),
-            "nu is not on PATH"
-        );
-        eprintln!("skipped: nu is not on PATH");
-        return;
-    }
-
     let dir = scratch("binary-helpers");
     let plugin = env!("CARGO_BIN_EXE_nu_plugin_nus");
     let spec_path = dir.join("svc.usage.kdl");
@@ -694,14 +681,6 @@ fi
 #[test]
 fn mise_run_wrapper_preserves_glob_expansion_with_plugin() {
     use std::os::unix::fs::PermissionsExt;
-
-    if std::process::Command::new("nu")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
 
     let dir = scratch("mise-run-glob");
     let bin = dir.join("bin");
