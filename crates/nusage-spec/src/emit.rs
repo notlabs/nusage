@@ -369,31 +369,41 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let existing = match std::fs::metadata(path) {
-        Ok(found) if !found.is_file() => return std::fs::write(path, bytes),
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let permissions = match std::fs::metadata(path) {
+        // Standard output is a regular file when it is redirected to one, and whoever redirected it may write on.
+        Ok(found) if !found.is_file() || path.starts_with("/dev") => {
+            return std::fs::write(path, bytes);
+        }
         Ok(found) => {
             // A rename only asks for the folder, so a file that is protected from writing is found here.
             std::fs::OpenOptions::new().write(true).open(path)?;
-            Some((path.canonicalize()?, found.permissions()))
+            Some(found.permissions())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err),
     };
-    let target = existing.as_ref().map_or(path, |(target, _)| target);
-    let folder = target
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    if let Ok(target) = std::fs::read_link(path) {
+        return replace(&folder.join(target), bytes);
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix(".nusage-").suffix(".partial");
+    // From the start no more open than the file it replaces, or as any new file.
     #[cfg(unix)]
-    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    builder.permissions(
+        permissions
+            .clone()
+            .unwrap_or_else(|| std::os::unix::fs::PermissionsExt::from_mode(0o666)),
+    );
     let mut partial = builder.tempfile_in(folder)?;
     partial.write_all(bytes)?;
-    if let Some((_, permissions)) = &existing {
-        partial.as_file().set_permissions(permissions.clone())?;
+    if let Some(permissions) = permissions {
+        partial.as_file().set_permissions(permissions)?;
     }
-    partial.persist(target)?;
+    partial.persist(path)?;
     Ok(())
 }
 
@@ -522,6 +532,16 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("mod.nu"));
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(mode(&file), 0o750);
+
+        let ahead = dir.path().join("ahead.nu");
+        symlink("later.nu", &ahead).unwrap();
+        replace_file(&ahead, b"first").unwrap();
+        assert_eq!(std::fs::read_link(&ahead).unwrap(), Path::new("later.nu"));
+        assert_eq!(
+            std::fs::read(dir.path().join("later.nu")).unwrap(),
+            b"first"
+        );
+
         replace_file(Path::new("/dev/null"), b"new").unwrap();
     }
 
