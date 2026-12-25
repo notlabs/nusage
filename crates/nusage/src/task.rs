@@ -173,6 +173,9 @@ pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
             .entry(k.clone())
             .or_insert_with(|| MiseTool::version(v.clone()));
     }
+    if task.mise_env.is_some() {
+        context.active_profiles = task.profiles();
+    }
     context.task = Some(task);
 }
 
