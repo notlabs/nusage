@@ -3,6 +3,7 @@ use crate::emit::parse_header;
 use reqwest::{
     Url,
     blocking::{RequestBuilder, Response},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
 };
 
 /// Send a document request without exposing URL or header credentials in diagnostics.
@@ -42,8 +43,12 @@ pub fn fetch(
     let req = req.map_err(fetch_error)?;
     // Include Basic authentication that reqwest derived from the URL.
     for (name, value) in req.headers() {
+        // The server's message may name a media type, which is no secret.
+        if [CONTENT_TYPE, ACCEPT].contains(name) {
+            continue;
+        }
         if let Ok(value) = value.to_str() {
-            if name == reqwest::header::AUTHORIZATION
+            if name == AUTHORIZATION
                 && let Some((_, credential)) = value.split_once(' ')
             {
                 hidden.push(credential.into());
