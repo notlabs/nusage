@@ -1836,23 +1836,28 @@ fn a_checked_body_is_sent_as_it_was() {
     }
 }
 
-/// Nushell's `http` writes a record or list as JSON for `application/json` only, so the client does it for the `+json` types.
+/// Nushell's `http` writes a record or list as JSON for `application/json` only, and drops the parameters of that type.
 #[test]
 fn a_record_or_list_is_sent_as_json_for_every_json_type() {
     let bodies = [
         "{at: 2026-10-28T21:31:02+02:00, wait: 5sec, ratio: 1.0, tag: null, ids: [1 2], name: Zoë}",
         "[[a b]; [1 2]]",
         "[1 two]",
-        r#"'{"already": "text"}'"#,
+        "[]",
     ];
     let mut sent = Vec::new();
-    for media in [
-        "application/json",
-        "application/merge-patch+json",
-        "application/vnd.example+JSON; version=1",
+    for (method, media) in [
+        ("patch", "application/json"),
+        ("patch", "application/merge-patch+json"),
+        ("post", "application/json; version=1"),
+        ("put", "application/vnd.example+JSON; version=1"),
+        ("delete", "application/merge-patch+json"),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (_, import) = example(dir.path(), &patch_plain(serde_json::json!({ media: {} })));
+        let mut doc = patch_plain(serde_json::json!({ media: {} }));
+        let operation = doc["paths"]["/plain/{id}"]["patch"].take();
+        doc["paths"]["/plain/{id}"] = serde_json::json!({ method: operation });
+        let (_, import) = example(dir.path(), &doc);
         let (url, server) = serve(vec![(200, ""); bodies.len()]);
         let calls = bodies.map(|body| format!("{body} | example patch-plain 1"));
         let Some(output) = run_alone(&url, &format!("{import}; {}", calls.join("; "))) else {
@@ -1862,9 +1867,14 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
         assert!(output.status.success(), "{media}: {stderr}");
         let seen = server.join().unwrap();
         for request in &seen {
-            // Nushell adds a charset to `application/json`.
-            let sent = request.header("content-type").unwrap();
-            assert!(sent.starts_with(media), "{sent}");
+            assert!(request.line.starts_with(&method.to_uppercase()));
+            let types: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "content-type")
+                .map(|(_, value)| value.trim_end_matches("; charset=utf-8"))
+                .collect();
+            assert_eq!(types, [media]);
         }
         sent.push(
             seen.into_iter()
@@ -1878,7 +1888,7 @@ fn a_record_or_list_is_sent_as_json_for_every_json_type() {
         [
             serde_json::json!([{"a": 1, "b": 2}]),
             serde_json::json!([1, "two"]),
-            serde_json::json!({"already": "text"}),
+            serde_json::json!([]),
         ]
     );
 }

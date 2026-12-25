@@ -360,14 +360,19 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
                 _ => (nus unsent $request.method)
             }
         } else {
-            let media = $request.media
-            # `http` itself writes a record or list as JSON for `application/json` only.
-            let data = if (
-                $media =~ '(?i)^[^;]*\+json\s*(;|$)' and ($body | describe) =~ '^(record|table|list)'
-            ) {
-                $body | to json --raw
+            let data = $body
+            # `http` writes a record or list as JSON for `application/json` only, so it is told
+            # that type for the others too, and a header names the operation's own.
+            let as_json = (
+                $request.media != "application/json"
+                and $request.media =~ '(?i)^(application/json|[^;]*\+json)\s*(;|$)'
+                and ($data | describe) =~ '^(record|table|list)'
+            )
+            let media = if $as_json { "application/json" } else { $request.media }
+            let headers = if $as_json {
+                $headers | merge {Content-Type: $request.media}
             } else {
-                $body
+                $headers
             }
             match $request.method {
                 "delete" => (
