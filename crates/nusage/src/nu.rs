@@ -18,7 +18,7 @@ pub const SERVING: &str = "NUS_LSP";
 /// A `nu` that Nushell starts in turn is a process of its own, and a script nusage runs has the mark hidden.
 pub(crate) const RAN: &str = "NUS_NU_PID";
 
-/// A process that has come back to `nus nu` this often goes round in a loop, which takes about a second.
+/// A process that has come back to `nus nu` this often goes round in a loop.
 /// `exec nu` typed at a prompt, and commands that `exec` one another, also come back, but not that often.
 const ROUNDS: u32 = 100;
 
