@@ -157,7 +157,7 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-/// The pipes to and from a server that this process runs.
+/// Signals for the end of each direction of a persistent connection.
 #[derive(Clone, Default)]
 struct Pipes {
     /// Cancelled to end the input of the server, once every message sent so far is written.
@@ -208,7 +208,7 @@ pub struct RpcConnection {
     event_tx: broadcast::Sender<RpcEvent>,
     alive: Arc<AtomicBool>,
     killer: CloseHook,
-    pipes: Option<Pipes>,
+    pipes: Pipes,
     omit_jsonrpc: bool,
     request_timeout: Option<Duration>,
 }
@@ -345,7 +345,7 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
-            pipes: Some(pipes),
+            pipes,
             omit_jsonrpc: false,
             request_timeout,
         })
@@ -432,11 +432,14 @@ impl RpcConnection {
         let event_tx_r = event_tx.clone();
         let alive_r = alive.clone();
         let omit_jsonrpc = omit_jsonrpc || is_cdp_ws_url(url);
+        let pipes = Pipes::default();
+        let ended = pipes.output.clone().drop_guard();
         let responder = Responder {
             outbound: outbound.downgrade(),
             omit_jsonrpc,
         };
         tokio::spawn(async move {
+            let _ended = ended;
             let mut close_reason = "WebSocket stream ended".to_string();
             while let Some(frame) = source.next().await {
                 match frame {
@@ -493,7 +496,7 @@ impl RpcConnection {
             event_tx,
             alive,
             killer: Arc::new(Mutex::new(Some(killer))),
-            pipes: None,
+            pipes,
             omit_jsonrpc,
             request_timeout,
         })
@@ -787,7 +790,12 @@ impl RpcConnection {
         }
         let fut = async {
             loop {
-                match rx.recv().await {
+                let next = tokio::select! {
+                    biased;
+                    event = rx.recv() => event,
+                    () = self.pipes.output.cancelled() => Err(broadcast::error::RecvError::Closed),
+                };
+                match next {
                     Ok(ev) => {
                         if ev.seq > min_seq
                             && event_method_matches(&ev.method, method)
@@ -1329,8 +1337,9 @@ impl RpcPool {
         let pipes: Vec<Pipes> = {
             let conns = self.conns.lock().await;
             conns
-                .values()
-                .filter_map(|conn| conn.pipes.clone())
+                .iter()
+                .filter(|((target, _), _)| matches!(target, Target::Stdio { .. }))
+                .map(|(_, conn)| conn.pipes.clone())
                 .collect()
         };
         for pipes in &pipes {
@@ -1768,7 +1777,7 @@ mod tests {
             event_tx: event_tx.clone(),
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
-            pipes: None,
+            pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };
@@ -1819,6 +1828,35 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn wait_event_checks_buffered_events_before_reporting_eof() {
+        let conn = RpcConnection::spawn_stdio(
+            "sh",
+            &["-c".into(), r#"echo '{"method":"last"}'"#.into()],
+            Framing::Ndjson,
+            None,
+            None,
+        )
+        .unwrap();
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(limit, conn.pipes.output.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(
+            conn.wait_event("last", Some(0), None, limit)
+                .await
+                .unwrap()
+                .method,
+            "last"
+        );
+        let error = conn
+            .wait_event("missing", None, None, limit)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof));
+    }
+
+    #[tokio::test]
     async fn cancelling_an_unlimited_request_removes_its_sender() {
         let (outbound, mut out_rx) = mpsc::unbounded_channel();
         let conn = RpcConnection {
@@ -1830,7 +1868,7 @@ mod tests {
             event_tx: broadcast::channel(4).0,
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
-            pipes: None,
+            pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: None,
         };
@@ -1854,7 +1892,7 @@ mod tests {
             event_tx,
             alive: Arc::new(AtomicBool::new(true)),
             killer: Arc::new(Mutex::new(None)),
-            pipes: None,
+            pipes: Pipes::default(),
             omit_jsonrpc: false,
             request_timeout: Some(Duration::from_secs(5)),
         };
