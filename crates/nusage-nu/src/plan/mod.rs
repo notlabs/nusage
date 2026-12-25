@@ -1129,7 +1129,7 @@ fn check_program_syntax(
     extra_usage: &crate::UsageCheckFields,
 ) -> Vec<crate::ScriptCheckError> {
     use nu_protocol::Type;
-    use nu_protocol::ast::{CellPath, Expr, Expression, PathMember, Traverse};
+    use nu_protocol::ast::{Expr, PathMember};
 
     let working_set = &prog.working_set;
     let content_start = prog.base_offset + prog.preamble_len;
@@ -1203,93 +1203,10 @@ fn check_program_syntax(
         }
     }
 
-    fn alias_path(
-        ws: &StateWorkingSet<'_>,
-        expr: &Expression,
-        aliases: &BTreeMap<VarId, CellPath>,
-    ) -> Option<CellPath> {
-        match &expr.expr {
-            Expr::Block(id) | Expr::Subexpression(id) => {
-                let [pipe] = ws.get_block(*id).pipelines.as_slice() else {
-                    return None;
-                };
-                let [element] = pipe.elements.as_slice() else {
-                    return None;
-                };
-                alias_path(ws, &element.expr, aliases)
-            }
-            Expr::Collect(_, expr) => alias_path(ws, expr, aliases),
-            Expr::Var(id) => aliases.get(id).cloned(),
-            Expr::FullCellPath(path) => {
-                let mut base = alias_path(ws, &path.head, aliases)?;
-                base.members.extend_from_slice(&path.tail);
-                Some(base)
-            }
-            _ => None,
-        }
-    }
-
-    fn declaration_path(path: &mut CellPath) {
-        let names = match path.members.first() {
-            Some(PathMember::String { val, .. }) if val == "clauses" => 4,
-            Some(PathMember::String { val, .. }) if matches!(val.as_str(), "args" | "flags") => 2,
-            _ => 1,
-        };
-        if let Some((index, _)) = path
-            .members
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| matches!(part, PathMember::String { .. }))
-            .nth(names - 1)
-        {
-            path.members.truncate(index + 1);
-        }
-    }
-
-    fn collect_reads(
-        ws: &StateWorkingSet<'_>,
-        body: &Block,
-        usage: VarId,
-    ) -> Vec<(CellPath, Span)> {
-        let mut aliases = BTreeMap::from([(usage, CellPath::empty())]);
-        let mut nodes = Vec::new();
-        body.flat_map(
-            ws,
-            &|expr| match &expr.expr {
-                Expr::Call(call) if ws.get_decl(call.decl_id).name() == "let" => vec![&expr.expr],
-                Expr::FullCellPath(_) => vec![&expr.expr],
-                _ => Vec::new(),
-            },
-            &mut nodes,
-        );
-        let mut reads = Vec::new();
-        for expr in nodes {
-            if let Expr::Call(call) = expr {
-                let mut args = call.positional_iter();
-                if let Some(id) = args.next().and_then(Expression::as_var)
-                    && let Some(path) = args.next().and_then(|expr| alias_path(ws, expr, &aliases))
-                {
-                    aliases.insert(id, path);
-                }
-            } else if let Expr::FullCellPath(path) = expr
-                && let Some(mut parts) = alias_path(ws, &path.head, &aliases)
-            {
-                let base_len = parts.members.len();
-                parts.members.extend_from_slice(&path.tail);
-                declaration_path(&mut parts);
-                if parts.members.len() > base_len {
-                    let span = parts.members.last().unwrap().span();
-                    reads.push((parts, span));
-                }
-            }
-        }
-        reads
-    }
-
     if let Some((usage_vid, usage_ty)) = usage_binding {
         let mut user_block = Block::new();
         user_block.pipelines = user_pipelines;
-        let mut reads = collect_reads(working_set, &user_block, usage_vid);
+        let mut reads = crate::check::handler_reads(working_set, &user_block, usage_vid);
 
         if let Some(main_id) = working_set.find_decl(b"main") {
             let decl = working_set.get_decl(main_id);
@@ -1307,7 +1224,11 @@ fn check_program_syntax(
                     .span
                     .is_some_and(|s| s.start >= content_start && prog.line_of(s) > 1)
                 {
-                    reads.extend(collect_reads(working_set, main_block, param_vid));
+                    reads.extend(crate::check::handler_reads(
+                        working_set,
+                        main_block,
+                        param_vid,
+                    ));
                 }
             }
         }
