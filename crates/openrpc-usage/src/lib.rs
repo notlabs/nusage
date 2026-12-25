@@ -14,6 +14,7 @@ use nusage_spec::emit::{
     Node, OutputBundle, auth_requirements, kebab_case, one_line, parse_header, render_nodes,
     unique_name as unique_flag_name,
 };
+use nusage_spec::schema_flag::{resolve_ref, schema_flag, schema_primary_type};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use usage_rs::{Args, Run};
@@ -588,26 +589,9 @@ fn build_method_nodes(
     Ok((s_cmd, r_cmd, Some(o_cmd), e_cmd))
 }
 
-fn resolve_local_def<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
-    let mut cur = schema;
-    for _ in 0..16 {
-        let Some(reference) = cur.get("$ref").and_then(Value::as_str) else {
-            break;
-        };
-        let Some(def_key) = reference.strip_prefix("#/$defs/") else {
-            break;
-        };
-        let Some(next) = root.get("$defs").and_then(|d| d.get(def_key)) else {
-            break;
-        };
-        cur = next;
-    }
-    cur
-}
-
 fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
-    let effective = resolve_local_def(schema, schema);
-    let kind = if schema_primary_type(effective, schema) == Some("array") {
+    let effective = resolve_ref(schema, schema, 0);
+    let kind = if schema_primary_type(effective, schema, 0) == Some("array") {
         "JSON array"
     } else {
         "JSON object"
@@ -632,106 +616,13 @@ fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -
 }
 
 fn schema_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
-    let effective = resolve_local_def(schema, schema);
-    let ty_str = schema_primary_type(effective, schema);
-    let is_array = ty_str == Some("array");
-
-    let placeholder = flag_name.replace('-', "_");
-    let item_ty = if is_array {
-        effective
-            .get("items")
-            .map(|it| resolve_local_def(it, schema))
-            .and_then(|it| schema_primary_type(it, schema))
-    } else {
-        ty_str
-    };
-    let ty_annot = match item_ty {
-        Some("integer") => Some("int"),
-        Some("number") => Some("float"),
-        Some("boolean") => Some("bool"),
-        Some("string")
-            if !is_array
-                && effective.get("format").and_then(Value::as_str) == Some("date-time") =>
-        {
-            Some("datetime")
-        }
-        _ => None,
-    };
-
-    let mut f = Node::new("flag").arg(format!("--{flag_name} <{placeholder}>"));
-    if let Some(t) = ty_annot {
-        f = f.ty(t);
-    }
-    if cd.required {
-        f = f.prop_bool("required", true);
-    }
-    if is_array {
-        f = f.prop_bool("var", true);
-    }
-    if let Some(h) = cd
+    let help = cd
         .summary
         .as_deref()
         .or(cd.description.as_deref())
         .map(one_line)
-        .filter(|s| !s.is_empty())
-    {
-        f = f.prop("help", h);
-    }
-    let enum_holder = if is_array {
-        effective
-            .get("items")
-            .map(|it| resolve_local_def(it, schema))
-            .unwrap_or(effective)
-    } else {
-        effective
-    };
-    if let Some(arr) = enum_holder.get("enum").and_then(Value::as_array) {
-        let vals: Vec<String> = arr
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect();
-        if !vals.is_empty() {
-            let mut c = Node::new("choices");
-            for v in vals {
-                c = c.arg(v);
-            }
-            f.push(c);
-        }
-    }
-    f
-}
-
-fn schema_primary_type<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a str> {
-    schema_primary_type_depth(schema, root, 0)
-}
-
-fn schema_primary_type_depth<'a>(
-    schema: &'a Value,
-    root: &'a Value,
-    depth: usize,
-) -> Option<&'a str> {
-    if depth >= 16 {
-        return None;
-    }
-    let schema = resolve_local_def(schema, root);
-    match schema.get("type") {
-        Some(Value::String(s)) if s != "null" => Some(s.as_str()),
-        Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).find(|t| *t != "null"),
-        _ => schema
-            .get("anyOf")
-            .or_else(|| schema.get("oneOf"))
-            .or_else(|| schema.get("allOf"))
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .filter_map(|s| schema_primary_type_depth(s, root, depth + 1))
-                    .find(|t| *t != "null")
-            }),
-    }
+        .filter(|s| !s.is_empty());
+    schema_flag(schema, schema, flag_name, cd.required, false, help)
 }
 
 fn is_complex_schema(schema: &Value) -> bool {
@@ -742,7 +633,7 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
     if depth >= 16 {
         return false;
     }
-    let effective = resolve_local_def(schema, root);
+    let effective = resolve_ref(schema, root, 0);
     if effective.get("properties").is_some() {
         return true;
     }
@@ -758,7 +649,7 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
             let non_null: Vec<&Value> = branches
                 .iter()
                 .filter(|b| {
-                    let b = resolve_local_def(b, root);
+                    let b = resolve_ref(b, root, 0);
                     !matches!(b.get("type"), Some(Value::String(s)) if s == "null")
                 })
                 .collect();
@@ -773,13 +664,13 @@ fn is_complex_schema_depth(schema: &Value, root: &Value, depth: usize) -> bool {
             }
         }
     }
-    match schema_primary_type(effective, root) {
+    match schema_primary_type(effective, root, 0) {
         Some("object") => true,
         Some("array") => effective
             .get("items")
-            .map(|it| resolve_local_def(it, root))
+            .map(|it| resolve_ref(it, root, 0))
             .is_some_and(|it| {
-                matches!(schema_primary_type(it, root), Some("object" | "array"))
+                matches!(schema_primary_type(it, root, 0), Some("object" | "array"))
                     || is_complex_schema_depth(it, root, depth + 1)
             }),
         _ => false,
@@ -860,35 +751,10 @@ fn default_schema() -> Value {
 }
 
 fn resolve_pointer<'a>(root: &'a Value, reference: &str, at: &str) -> Result<&'a Value, Error> {
-    let Some(pointer) = reference.strip_prefix('#') else {
-        return Err(Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        });
-    };
-    if pointer.is_empty() {
-        return Ok(root);
-    }
-    let Some(rest) = pointer.strip_prefix('/') else {
-        return Err(Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        });
-    };
-    let mut cur = root;
-    for raw_seg in rest.split('/') {
-        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
-        cur = match cur {
-            Value::Object(map) => map.get(&seg),
-            Value::Array(arr) => seg.parse::<usize>().ok().and_then(|i| arr.get(i)),
-            _ => None,
-        }
-        .ok_or_else(|| Error::Reference {
-            at: at.to_string(),
-            reference: reference.to_string(),
-        })?;
-    }
-    Ok(cur)
+    nusage_spec::schema_flag::resolve_pointer(root, reference).ok_or_else(|| Error::Reference {
+        at: at.to_string(),
+        reference: reference.to_string(),
+    })
 }
 
 fn resolve_method(root: &Value, raw: &Value) -> Result<MethodObj, Error> {
@@ -1509,7 +1375,7 @@ mod tests {
             },
             "$ref": "#/$defs/Node"
         });
-        assert_eq!(schema_primary_type(&recursive, &recursive), None);
+        assert_eq!(schema_primary_type(&recursive, &recursive, 0), None);
 
         let doc = json!({
             "openrpc": "1.3.2",

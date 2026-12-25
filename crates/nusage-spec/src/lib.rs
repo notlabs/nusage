@@ -20,6 +20,7 @@ pub mod mise;
 mod overlay;
 pub mod protocol;
 pub mod require;
+pub mod schema_flag;
 mod secret;
 mod tree;
 
