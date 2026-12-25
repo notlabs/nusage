@@ -366,12 +366,15 @@ A dependencies-only task can bind successfully while its execution graph remains
 In a `nus` script or a shell with `nus activate nu`, a single `mise run` can return structured data directly.
 For a catalog declaring a selectable YAML output, use `mise run catalog | where kind == setting`.
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
-Untyped tasks, text outputs and multi-task invocations pass through. Use `^mise run` for raw output.
+Untyped tasks, text outputs, paths of scripts and multi-task invocations pass through. Use `^mise run` for raw output.
+Like Mise itself, `mise run` trusts the project it runs a task of, except in paranoid mode.
+Commands that run no task, such as `nus check` and `nus plan`, never do.
 
 When a call gives no result, it fails and `$err.details.code` says why:
 
 | Code | Meaning |
 | --- | --- |
+| `nus::mise::lookup` | Mise did not say what the task declares, so nothing ran. `$err.msg` is its message, for example that there is no such task |
 | `nus::exit::23` | The run failed with exit code 23. `$err.msg` is what it printed to stderr, which also shows while it runs |
 | `nus::mise::skipped` | Mise skipped the task, for example because its outputs are up to date |
 | `nus::mise::no_output` | The task printed nothing |

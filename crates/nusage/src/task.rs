@@ -29,6 +29,72 @@ pub(crate) fn task_name(target: &Path) -> Result<&str, Diagnostic> {
     Ok(name)
 }
 
+/// Whether `mise run` takes this word for the path of a script instead of a task's name.
+/// It does for a word that starts like a path, if there is a file.
+pub(crate) fn is_script_path(word: &str, dir: &Path) -> bool {
+    // Mise reads `//` as `/` here, before it looks for a task of a monorepo.
+    let word = match word.strip_prefix("//") {
+        Some(rest) => format!("/{rest}"),
+        None => word.to_owned(),
+    };
+    let mut chars = word.chars();
+    let drive = chars
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        && chars.as_str().starts_with(":\\");
+    let below = word
+        .strip_prefix('~')
+        .unwrap_or_else(|| word.trim_start_matches('.'));
+    (drive || below.starts_with(['/', '\\'])) && dir.join(&word).exists()
+}
+
+/// Whether a name says which project the task is in, as `//web:build` and `npm:web#build` do.
+pub(crate) fn names_project(name: &str) -> bool {
+    name.starts_with("//") || workspace_project(name).is_some()
+}
+
+/// The project of a workspace task, `npm:web` in `npm:web#build`.
+fn workspace_project(name: &str) -> Option<&str> {
+    let (project, task) = name.split_once('#')?;
+    (!project.starts_with(['/', ':']) && project.contains(':') && !task.is_empty())
+        .then_some(project)
+}
+
+/// The full name of a dependency, which Mise reads from the task that declares it.
+/// In `//web:all`, `build`, `:build` and `./:build` are all `//web:build`.
+/// `mise tasks info` reads them from the current directory instead, which can be in another project.
+pub(crate) fn dependency_name(name: &str, parent: &str) -> String {
+    let below = name.strip_prefix("./");
+    let sibling = name.starts_with(':') && !name.starts_with("::");
+    let bare = below.is_none() && !name.starts_with(':') && !names_project(name);
+    if let Some(project) = workspace_project(parent) {
+        if sibling || bare {
+            return format!("{project}#{}", name.strip_prefix(':').unwrap_or(name));
+        }
+    } else if let Some((project, _)) = parent
+        .strip_prefix("//")
+        .and_then(|parent| parent.split_once(':'))
+    {
+        if let Some(below) = below {
+            let slash = if project.is_empty() || below.starts_with(':') {
+                ""
+            } else {
+                "/"
+            };
+            return format!("//{project}{slash}{below}");
+        }
+        if sibling {
+            return format!("//{project}{name}");
+        }
+        if bare {
+            return format!("//{project}:{name}");
+        }
+    } else if sibling && let Some((group, _)) = parent.rsplit_once(':') {
+        return format!("{group}{name}");
+    }
+    name.to_owned()
+}
+
 /// Preserve the task's checked argv through the separate `mise run` parser.
 pub(crate) fn for_observed_run(
     mut args: Vec<String>,
@@ -97,7 +163,19 @@ pub(crate) fn resolve_in_env(
         }
         return Ok(task.clone());
     }
-    query_in(target, dir, &[], env).map(|found| found.task)
+    query_in(name, dir, &[], env, Lookup::Inspect)
+        .map(|found| found.task)
+        .map_err(|why| {
+            Diagnostic::new(
+                target,
+                match why {
+                    Failed::Refused(said) => {
+                        format!("not an existing script file or active mise task ({said})")
+                    }
+                    Failed::Unanswered(why) => why,
+                },
+            )
+        })
 }
 
 /// A task as Mise resolves it, with what `mise run` needs to know beyond its context.
@@ -109,55 +187,90 @@ pub(crate) struct Resolved {
     pub cached: bool,
 }
 
+/// What follows a lookup, which decides whether it may trust a project that Mise doesn't trust yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// Nothing runs, so the project stays untrusted and the lookup fails.
+    Inspect,
+    /// `mise run` of the task, which trusts the project by itself, so the lookup does too.
+    Run,
+}
+
+impl Lookup {
+    pub(crate) fn trusting(trust: bool) -> Self {
+        if trust { Self::Run } else { Self::Inspect }
+    }
+
+    /// `--yes` answers Mise's question about trust the way `mise run` does.
+    /// Neither trusts a project in paranoid mode or one that is ignored.
+    fn options(self) -> &'static [&'static str] {
+        match self {
+            Self::Inspect => &[],
+            Self::Run => &["--yes"],
+        }
+    }
+}
+
+/// Why a lookup gave no task.
+#[derive(Debug)]
+pub(crate) enum Failed {
+    /// What Mise printed, for example that it doesn't know the task or doesn't trust the project.
+    Refused(String),
+    /// Mise didn't start, or nusage can't read its answer.
+    Unanswered(String),
+}
+
+impl From<Failed> for String {
+    fn from(why: Failed) -> Self {
+        match why {
+            Failed::Refused(why) | Failed::Unanswered(why) => why,
+        }
+    }
+}
+
+/// Ask Mise for a task by a name that [`task_name`] accepts.
 pub(crate) fn query_in(
-    target: &Path,
+    name: &str,
     dir: &Path,
     context: &[&str],
     env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<Resolved, Diagnostic> {
-    let name = task_name(target)?;
+    lookup: Lookup,
+) -> Result<Resolved, Failed> {
     let mut cmd = std::process::Command::new("mise");
     cmd.args(context)
-        .args(["tasks", "info", "--json", "--", name])
+        .args(["tasks", "info", "--json"])
+        .args(lookup.options())
+        .args(["--", name])
         .current_dir(dir);
     if let Some(vars) = env {
         cmd.env_clear().envs(vars);
     }
     let output = cmd.output().map_err(|e| {
-        Diagnostic::new(
-            target,
-            format!(
-                "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
-            ),
-        )
+        Failed::Unanswered(format!(
+            "cannot resolve Mise task `{name}`: `mise` is not available on PATH or could not start ({e})"
+        ))
     })?;
     if !output.status.success() {
-        return Err(Diagnostic::new(
-            target,
-            format!(
-                "not an existing script file or active mise task ({})",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(match said.trim() {
+            "" => Failed::Unanswered(format!(
+                "cannot resolve Mise task `{name}`: `mise tasks info` ended with {}",
+                output.status
+            )),
+            said => Failed::Refused(said.to_owned()),
+        });
     }
-    let raw: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| {
-        Diagnostic::new(
-            target,
-            format!("invalid `mise tasks info --json` output: {e}"),
-        )
-    })?;
+    let unreadable = |e: serde_json::Error| {
+        Failed::Unanswered(format!("invalid `mise tasks info --json` output: {e}"))
+    };
+    let raw: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(unreadable)?;
     let usage = raw
         .get("usage")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .map(str::to_owned);
     let cached = raw["cache"]["enabled"] == true;
-    let task: MiseTaskContext = serde_json::from_value(raw).map_err(|e| {
-        Diagnostic::new(
-            target,
-            format!("invalid `mise tasks info --json` output: {e}"),
-        )
-    })?;
+    let task: MiseTaskContext = serde_json::from_value(raw).map_err(unreadable)?;
     Ok(Resolved {
         task,
         usage,
@@ -1125,4 +1238,45 @@ fn default_if_vec(val: Option<&JVal>, field: &str) -> Result<Vec<SpecDefaultIf>,
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dependency_has_the_project_of_the_task_that_names_it() {
+        for (name, parent, full) in [
+            ("build", "//web:all", "//web:build"),
+            (":build", "//web:ci:all", "//web:build"),
+            ("./:build", "//web:all", "//web:build"),
+            ("./ui:build", "//web:all", "//web/ui:build"),
+            ("./ui:build", "//:all", "//ui:build"),
+            ("//ui:build", "//web:all", "//ui:build"),
+            ("build", "npm:web#all", "npm:web#build"),
+            (":build", "npm:web#all", "npm:web#build"),
+            ("npm:ui#build", "//web:all", "npm:ui#build"),
+            (":build", "web:all", "web:build"),
+            ("build", "web:all", "build"),
+            (":build", "all", ":build"),
+        ] {
+            assert_eq!(dependency_name(name, parent), full, "{name} in {parent}");
+        }
+    }
+
+    #[test]
+    fn a_task_can_have_tools_with_options_and_parallel_scripts() {
+        let task: MiseTaskContext = serde_json::from_value(serde_json::json!({
+            "name": "build",
+            "tools": {"jq": "latest", "node": {"version": "26", "postinstall": "corepack enable"}},
+            "run": ["echo first", {"parallel": ["echo one", "echo two"]}],
+            "depends": [{"task": "lint", "optional": true}, "test"],
+        }))
+        .unwrap();
+        assert_eq!(task.tools["jq"], "latest");
+        assert_eq!(task.tools["node"], "26");
+        assert_eq!(task.run.len(), 2);
+        assert!(task.depends[0].is_optional());
+        assert!(!task.depends[1].is_optional());
+    }
 }

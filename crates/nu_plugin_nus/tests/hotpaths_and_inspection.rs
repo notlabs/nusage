@@ -658,10 +658,12 @@ fi
         "PWD".into(),
         Value::string(dir.to_string_lossy(), Span::test_data()),
     );
-    let no_path = value(&mut empty_test, "nus mise-output -- facade").unwrap();
+    let no_path = value(&mut empty_test, "nus mise-output -- facade").unwrap_err();
     assert!(
-        no_path.is_nothing(),
-        "expected null when caller PATH is absent, got {no_path:?}"
+        no_path
+            .to_string()
+            .contains("`mise` is not available on PATH"),
+        "expected no `mise` when caller PATH is absent, got {no_path:?}"
     );
 
     // 2. With caller PATH + DEMO_FMT=json, facade resolution evaluates leaf's env-backed flag via caller env.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 use crate::SpecContext;
-use crate::task::{self, TaskUsage};
+use crate::task::{self, Lookup, TaskUsage};
 use nusage_model::{Command, CommandPath, Decoder, Structured, identifier};
 use nusage_nu::plan::MiseTaskContext;
 use serde::Serialize;
@@ -239,8 +239,8 @@ struct Contract {
 
 /// Negotiate output for a single task.
 /// Pass through runner modes with different output or discovery rules and leave syntax diagnostics to Mise.
-pub(crate) fn select(words: Vec<String>) -> Result<Option<MiseOutputPlan>, String> {
-    select_in(words, Path::new("."), None)
+pub(crate) fn select(words: Vec<String>, lookup: Lookup) -> Result<Option<MiseOutputPlan>, String> {
+    select_in(words, Path::new("."), None, lookup)
 }
 
 /// [`select`], executing `mise` in `cwd` with optional explicit environment variables (for plugin callers).
@@ -248,6 +248,7 @@ pub(crate) fn select_in(
     words: Vec<String>,
     cwd: &Path,
     env: Option<&std::collections::BTreeMap<String, String>>,
+    lookup: Lookup,
 ) -> Result<Option<MiseOutputPlan>, String> {
     if words.iter().any(|w| w == ":::") {
         return Ok(None);
@@ -268,12 +269,8 @@ pub(crate) fn select_in(
             return Ok(None);
         };
         match word.as_str() {
-            "--" => {
-                let Some((task_idx, _)) = iter.next() else {
-                    return Ok(None);
-                };
-                break task_idx;
-            }
+            // What follows are arguments of the default task, not the name of one.
+            "--" => return Ok(None),
             "-q" | "--quiet" => quiet = true,
             "-n" | "--dry-run" | "-S" | "--silent" => return Ok(None),
             "-C" | "--cd" => {
@@ -383,9 +380,18 @@ pub(crate) fn select_in(
         None => cwd.to_path_buf(),
     };
     let root = root_buf.as_path();
-    let Ok(found) = task::query_in(Path::new(&words[index]), cwd, &context_refs, env) else {
+    let word = words[index].as_str();
+    // Mise runs all tasks that a pattern matches, or the script at a path, so there is no single task to ask for.
+    if task::task_name(Path::new(word)).is_err() || task::is_script_path(word, root) {
         return Ok(None);
-    };
+    }
+    // Mise doesn't trust a project for the help of its task.
+    let asks_help = words[index + 1..]
+        .iter()
+        .take_while(|word| *word != "--")
+        .any(|word| word == "-h" || word == "--help");
+    let lookup = if asks_help { Lookup::Inspect } else { lookup };
+    let found = task::query_in(word, cwd, &context_refs, env, lookup)?;
     let task = &found.task;
     let Some(resolved) =
         ResolvedTask::resolve(task, found.usage.as_deref(), &words[index + 1..], root, env)?
@@ -409,6 +415,7 @@ pub(crate) fn select_in(
                 cwd,
                 root,
                 env,
+                lookup,
             )? {
                 Contract {
                     typed_errors: resolved.typed_errors || end.typed_errors,
@@ -640,6 +647,7 @@ fn resolve_depends_facade(
     cwd: &Path,
     root: &Path,
     env: Option<&std::collections::BTreeMap<String, String>>,
+    lookup: Lookup,
 ) -> Result<Option<Contract>, String> {
     let mut visited = BTreeSet::new();
     visited.insert(initial.name.clone());
@@ -664,16 +672,31 @@ fn resolve_depends_facade(
                 raw_dep_name.contains("{{") || raw_dep_name.contains("{%"),
             ),
         };
-        if name_has_tera || !visited.insert(dep_name.clone()) {
+        if name_has_tera || task::task_name(Path::new(&dep_name)).is_err() {
             return Ok(None);
         }
-        let Ok(task::Resolved {
+        let full_name = task::dependency_name(&dep_name, &current.name);
+        if !visited.insert(full_name.clone()) {
+            return Ok(None);
+        }
+        let task::Resolved {
             task: dep_task,
             usage: dep_raw_usage,
             cached,
-        }) = task::query_in(Path::new(&dep_name), cwd, context, env)
-        else {
-            return Ok(None);
+        } = match task::query_in(&full_name, cwd, context, env, lookup) {
+            Ok(found) => found,
+            // Mise runs the facade without an optional task that doesn't exist.
+            Err(_) if current.depends[0].is_optional() => return Ok(None),
+            // A name without a project is also that of a global task if the project has none.
+            Err(why) if full_name != dep_name && !dep_name.starts_with([':', '.']) => {
+                match task::query_in(&dep_name, cwd, context, env, lookup) {
+                    Ok(global) if !task::names_project(&global.task.name) => global,
+                    // Mise answers with a task of the current directory, and has no way to ask for the global one.
+                    Ok(_) => return Ok(None),
+                    Err(_) => return Err(why.into()),
+                }
+            }
+            Err(why) => return Err(why.into()),
         };
         let contract = |output, typed_errors| Contract {
             output,
@@ -681,7 +704,7 @@ fn resolve_depends_facade(
             task: dep_task.name.clone(),
             cached,
         };
-        if dep_task.name != dep_name && !visited.insert(dep_task.name.clone()) {
+        if dep_task.name != full_name && !visited.insert(dep_task.name.clone()) {
             return Ok(None);
         }
         let mut dep_args = Vec::with_capacity(raw_dep_args.len());
@@ -842,9 +865,9 @@ pub(crate) fn decode_value(input: Value) -> Result<nu_protocol::Value, String> {
     }
 }
 
-pub(crate) fn run(decode: bool, words: Vec<String>) -> Result<(), String> {
+pub(crate) fn run(decode: bool, words: Vec<String>, lookup: Lookup) -> Result<(), String> {
     if !decode {
-        let plan = select(words)?;
+        let plan = select(words, lookup)?;
         println!(
             "{}",
             serde_json::to_string(&plan).map_err(|e| e.to_string())?

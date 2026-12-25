@@ -48,6 +48,10 @@ pub enum MiseRunEntry {
     Group {
         tasks: Vec<String>,
     },
+    /// Scripts that Mise runs at the same time.
+    Parallel {
+        parallel: Vec<String>,
+    },
 }
 
 /// Mise freshness metadata. The task's output formats live in `usage_spec`.
@@ -68,6 +72,8 @@ pub enum MiseTaskDep {
         task: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
     },
     Other(serde_json::Value),
 }
@@ -78,9 +84,14 @@ impl MiseTaskDep {
         match self {
             Self::Name(name) => Some((name.as_str(), &[])),
             Self::WithArgs(words) => words.split_first().map(|(h, t)| (h.as_str(), t)),
-            Self::Object { task, args } => Some((task.as_str(), args.as_slice())),
+            Self::Object { task, args, .. } => Some((task.as_str(), args.as_slice())),
             Self::Other(_) => None,
         }
+    }
+
+    /// Whether Mise goes on when there is no such task.
+    pub fn is_optional(&self) -> bool {
+        matches!(self, Self::Object { optional: true, .. })
     }
 }
 
@@ -122,7 +133,12 @@ pub struct MiseTaskContext {
     pub sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outputs: Option<MiseTaskOutputs>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// The version of each tool, without the options that Mise prints beside some.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_task_tools"
+    )]
     pub tools: BTreeMap<String, String>,
     /// The keys that Mise resolves for the task, see [`Self::task_secrets`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +219,26 @@ impl From<&str> for MiseTool {
     fn from(version: &str) -> Self {
         Self::version(version)
     }
+}
+
+fn deserialize_task_tools<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum TaskTool {
+        Version(String),
+        WithOptions { version: String },
+    }
+
+    let tools: BTreeMap<String, TaskTool> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(tools
+        .into_iter()
+        .map(|(name, tool)| match tool {
+            TaskTool::Version(version) | TaskTool::WithOptions { version } => (name, version),
+        })
+        .collect())
 }
 
 fn deserialize_selected_tools<'de, D>(

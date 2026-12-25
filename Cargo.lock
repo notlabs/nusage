@@ -3832,6 +3832,7 @@ dependencies = [
  "prost",
  "prost-types",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

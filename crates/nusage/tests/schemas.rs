@@ -276,10 +276,10 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "description": "Build demo",
             "source": "/repo/mise.toml",
             "config_sources": ["/repo/mise.toml"],
-            "depends": ["lint", {"task": "gen", "args": ["--fast"]}],
+            "depends": ["lint", {"task": "gen", "args": ["--fast"], "optional": true}],
             "outputs": {"auto": true},
             "tools": {"rust": "1.85.0"},
-            "run": ["cargo build", {"task": "check", "args": ["--all"]}],
+            "run": ["cargo build", {"task": "check", "args": ["--all"]}, {"parallel": ["one", "two"]}],
             "usage_spec": {"name": "demo:build", "cmd": {"name": "demo:build"}}
         }),
         // 2. Native Mise Tera template context with execution env

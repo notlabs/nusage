@@ -29,6 +29,14 @@
           "properties": {
             "tasks": { "type": "array", "items": { "type": "string" } }
           }
+        },
+        {
+          "type": "object",
+          "required": ["parallel"],
+          "additionalProperties": false,
+          "properties": {
+            "parallel": { "type": "array", "items": { "type": "string" } }
+          }
         }
       ]
     },
@@ -41,7 +49,8 @@
           "required": ["task"],
           "properties": {
             "task": { "type": "string" },
-            "args": { "type": "array", "items": { "type": "string" } }
+            "args": { "type": "array", "items": { "type": "string" } },
+            "optional": { "type": "boolean" }
           }
         }
       ]

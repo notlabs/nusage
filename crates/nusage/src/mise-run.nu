@@ -52,11 +52,11 @@ def __nus_mise_pipeline [code: string]: string -> string {
     ^$nu.current-exe -n --stdin -c $code | complete | __nus_mise_printed
 }
 
-# What a decoder printed. When it fails, the error is what it said.
+# What a decoder or `nus` printed. When it fails, the error is what it said, without the name that `nus` puts first.
 def __nus_mise_printed []: record -> string {
     let ran = $in
     if $ran.exit_code != 0 {
-        error make --unspanned {msg: ($ran.stderr | ansi strip | str trim)}
+        error make --unspanned {msg: ($ran.stderr | ansi strip | str trim | str replace --regex "^nus: " "")}
     }
     $ran.stdout
 }
@@ -107,7 +107,21 @@ export def --wrapped "mise run" [...words] {
 }
 
 # How to call a task and read its result, or null when there is nothing to decode.
+# The task doesn't run when Mise can't say what it declares.
 def __nus_mise_plan [words: list<any>] {
+    # Nushell shows the caught error too when another is made inside `catch`.
+    let looked_up = try {
+        {plan: (__nus_mise_lookup $words)}
+    } catch {|err|
+        {failed: ($err.msg | ansi strip)}
+    }
+    if $looked_up.failed? != null {
+        error make --unspanned {msg: $looked_up.failed, code: "nus::mise::lookup"}
+    }
+    $looked_up.plan
+}
+
+def __nus_mise_lookup [words: list<any>] {
     # Let Nu apply external argument quoting and glob expansion just as it does for ^mise.
     if (plugin list --engine | any {|p| "nus mise-output" in $p.commands.name }) {
         let expanded = ($words | each {|w|
@@ -122,9 +136,9 @@ def __nus_mise_plan [words: list<any>] {
                 [($w | into string)]
             }
         } | flatten)
-        nus mise-output -- ...$expanded
+        nus mise-output --trust -- ...$expanded
     } else if (($__nus_reader | path type) == "file") or (which --all $__nus_reader | where type == external | is-not-empty) {
-        ^$__nus_reader mise-output -- ...$words | from json --strict
+        ^$__nus_reader mise-output --trust -- ...$words | complete | __nus_mise_printed | from json --strict
     } else {
         null
     }
