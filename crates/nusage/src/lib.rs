@@ -304,7 +304,7 @@ fn check_script_file(
 
     let mut findings: Vec<String> = Vec::new();
     // A shebang chooses the interpreter. Without one, follow `nus nu`'s standalone routing.
-    let standalone = calls::is_standalone(abs, &source);
+    let standalone = calls::is_standalone(abs, &source, &nusage_spec::Texts::new());
     let error_diags = if calls::names_nusage(&source)
         || (standalone && interpret::asks_for_nusage(abs, &source))
     {
@@ -461,7 +461,7 @@ pub(crate) fn declare_with_mise(
     loop {
         let assembled = if texts
             .get(root)
-            .is_some_and(|source| calls::is_standalone(root, source))
+            .is_some_and(|source| calls::is_standalone(root, source, texts))
         {
             nusage_spec::declare_script(root, texts, &facts)?
         } else {

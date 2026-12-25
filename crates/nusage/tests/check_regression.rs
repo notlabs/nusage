@@ -639,6 +639,13 @@ fn script_beside_or_below_plain_mod_nu_runs_and_checks() {
     );
     assert_eq!(String::from_utf8_lossy(&ran_leaf.stdout).trim(), "true");
 
+    // A command of the tree needs no shebang when it has a sidecar, and gets the tree's flags too.
+    let side = sidecar_dir.join("side.nu");
+    fs::write(&side, "def main [usage] { $usage.flags.loud }\n").unwrap();
+    fs::write(sidecar_dir.join(".side.nu.usage.kdl"), "arg \"<name>\"\n").unwrap();
+    let checked_side = Command::new(nus).arg("check").arg(&side).output().unwrap();
+    assert!(checked_side.status.success(), "{checked_side:?}");
+
     // 4. A `mod.nu` that declares `#USAGE` without a shebang still fails with the shebang error.
     let broken = dir.join("broken-mod");
     fs::create_dir_all(&broken).unwrap();

@@ -520,9 +520,12 @@ pub(crate) use nusage_spec::is_command_tree_in;
 pub use nusage_spec::names_nusage;
 
 /// Whether a script has no shebang and therefore runs on its own, as `nus nu` runs it.
-/// A `mod.nu` never does, because it is the root of the commands beside it.
-pub(crate) fn is_standalone(path: &Path, source: &str) -> bool {
-    !source.starts_with("#!") && path.file_name().is_none_or(|name| name != "mod.nu")
+/// One in the folder of a command tree is a command of that tree instead, or its root.
+pub(crate) fn is_standalone(path: &Path, source: &str, texts: &Texts) -> bool {
+    !source.starts_with("#!")
+        && !path
+            .parent()
+            .is_some_and(|dir| is_command_tree_in(dir, texts))
 }
 
 /// Whether the file is a script run by nusage: its shebang names it.

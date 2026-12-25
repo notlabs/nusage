@@ -488,7 +488,7 @@ fn analyze_with_cache_in_env_and_host(
             error_catalog.set_errors(&words, &tags);
         }
     }
-    let standalone = calls::is_standalone(script, source);
+    let standalone = calls::is_standalone(script, source, &texts);
     let body = if standalone {
         source
     } else {
@@ -674,7 +674,7 @@ fn command_of(
 ) -> Result<(Command, bool, Vec<Command>), Diagnostic> {
     let (root, path) = if texts
         .get(script)
-        .is_some_and(|source| calls::is_standalone(script, source))
+        .is_some_and(|source| calls::is_standalone(script, source, texts))
     {
         (script.to_path_buf(), nusage_model::CommandPath::root())
     } else {
