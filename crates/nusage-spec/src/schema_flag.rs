@@ -248,6 +248,7 @@ impl FlagType {
             return;
         }
         let fmt = schema_format(schema, root, depth);
+        let mut scalar = false;
         let mut add = |ty: &str| {
             let name = match ty {
                 "integer" => "int",
@@ -257,6 +258,7 @@ impl FlagType {
                 "string" => "string",
                 _ => return,
             };
+            scalar = true;
             if !self.types.contains(&name) {
                 self.types.push(name);
             }
@@ -268,12 +270,21 @@ impl FlagType {
         } else {
             add(schema_primary_type(resolved, root, depth).unwrap_or("string"));
         }
-        if resolved.get("enum").is_none()
+        // A list or an object doesn't fit in this flag, so its choices stay complete.
+        if scalar
+            && resolved.get("enum").is_none()
             && resolved.get("const").is_none()
             && resolved.get("allOf").is_none()
         {
             self.open = true;
         }
+    }
+
+    /// Whether the flag takes any text, so that its type says nothing about the value.
+    pub fn is_text(&self) -> bool {
+        !self.repeated
+            && self.choices.is_empty()
+            && matches!(self.types.as_slice(), [] | ["string"])
     }
 
     /// Annotate a Usage argument or flag and attach its choices.

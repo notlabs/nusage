@@ -36,17 +36,22 @@ fn a_parameter_that_takes_one_text_or_a_list_stays_a_list() {
         "paths":{"/items":{"get":{"parameters":[
             {"name":"tags","in":"query","schema":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"integer"}},{"type":"null"}]}},
             {"name":"shared","in":"query","schema":{"oneOf":[{"type":"string"},{"$ref":"#/components/schemas/Tags"}]}},
-            {"name":"count","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}}]}}
+            {"name":"count","in":"query","schema":{"anyOf":[{"type":"integer"},{"type":"array","items":{"type":"integer"}}]}},
+            {"name":"sort","in":"query","schema":{"anyOf":[{"type":"string","enum":["asc","desc"]},{"type":"array","items":{"type":"string"}}]}},
+            {"name":"since","in":"query","schema":{"anyOf":[{"type":"string","format":"date-time"},{"type":"array","items":{"type":"string"}}]}}
         ]}}}
     });
-    let spec: usage::Spec = transform(&doc, &Options::default())
-        .unwrap()
-        .spec
-        .parse()
-        .unwrap();
+    let out = transform(&doc, &Options::default()).unwrap().spec;
+    let spec: usage::Spec = out.parse().unwrap();
     let flags = &spec.cmd.subcommands.values().next().unwrap().flags;
     let list = |name: &str| flags.iter().find(|flag| flag.name == name).unwrap().var;
-    assert!(list("tags") && list("shared") && !list("count"));
+    assert!(list("tags") && list("shared"), "{out}");
+    assert!(!list("count") && !list("sort") && !list("since"), "{out}");
+    assert!(
+        out.contains(r#"choices "asc" "desc""#) && !out.contains("strict"),
+        "{out}"
+    );
+    assert!(out.contains(r#"arg (datetime)"<SINCE>""#), "{out}");
 }
 
 #[test]

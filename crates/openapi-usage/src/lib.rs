@@ -14,7 +14,7 @@ use nusage_spec::emit::{
     Node, OutputBundle, auth_nodes, auth_requirements, first_paragraph_line as line, json_output,
     kebab_case as word, render_nodes as document_text, set_dialect,
 };
-use nusage_spec::schema_flag::{FlagType, resolve_ref, schema_primary_type};
+use nusage_spec::schema_flag::{FlagType, resolve_ref};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use usage_rs::{Args, Run};
@@ -858,7 +858,7 @@ impl Command {
                     // A flag doesn't show the inside of an object, so a missing reference in there doesn't matter.
                     Err(_) => resolver.deref_chain(param_file.as_deref(), schema, at)?.0,
                 };
-                FlagType::from_schema(list_branch(&schema), &schema)
+                param_type(&schema)
             } else {
                 FlagType::default()
             };
@@ -1574,17 +1574,17 @@ fn has_uri_scheme(s: &str) -> bool {
 // Parameter Typing, Media Selection, Server Variables, Auth & Overlays
 // ============================================================================
 
-/// The list in a parameter that takes one text or a list of them, because a list can also hold just one.
-fn list_branch(schema: &Value) -> &Value {
+/// The type of a parameter. One that takes any text or a list is a list, because a list can also hold just one.
+fn param_type(schema: &Value) -> FlagType {
     let resolved = resolve_ref(schema, schema, 0);
     ["anyOf", "oneOf"]
         .iter()
         .filter_map(|keyword| resolved[*keyword].as_array())
         .flatten()
-        .map(|branch| (branch, schema_primary_type(branch, schema, 0)))
-        .find(|(_, ty)| !matches!(ty, None | Some("string")))
-        .filter(|(_, ty)| *ty == Some("array"))
-        .map_or(schema, |(branch, _)| branch)
+        .map(|branch| FlagType::from_schema(branch, schema))
+        .find(|ty| !ty.is_text())
+        .filter(|ty| ty.repeated)
+        .unwrap_or_else(|| FlagType::from_schema(schema, schema))
 }
 
 fn expand_server_url(server: &Server) -> String {
