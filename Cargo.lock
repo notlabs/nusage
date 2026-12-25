@@ -3959,6 +3959,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tungstenite",
  "usage-lib",
  "usage-rs",
  "win32job",
