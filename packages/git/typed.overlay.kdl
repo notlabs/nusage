@@ -404,8 +404,3 @@ cmd "stash" {
         }
     }
 }
-
-// Its table calls it a string, and it starts the path of every file that is written.
-cmd "checkout-index" {
-    flag --prefix var=#true { arg (path)"<string>" }
-}

@@ -72,15 +72,15 @@ assert equal (script 'git ls-remote --tags upstream "none*"') []
 # An address stays as it is, quoted or not.
 assert equal (script $"git ls-remote --tags --refs file://($remote) | get name") [light v1.0.0]
 
-# `~` is the home directory in an option's value too, unless it is quoted.
-"From a file" | save ($dir | path join message)
-assert equal (script 'git tag noted --file ~/message; git tag --list noted | get subject') ["From a file"]
-^git tag --delete noted | ignore
-
-# A pattern goes on as it is written, unless it is an operand of its own, and `true` is a word too.
+# An option's value goes on as it is written, and an operand is what `^git` makes of it. `true` is a word too.
 assert equal (script 'git config set test.on true; ^git config get test.on') "true"
-^git checkout-index --all $"--prefix=($dir)/plain/"
-assert equal (script 'git checkout-index --all --prefix ~/typed/; ls ~/typed | get name | path basename') (ls ($dir | path join plain) | get name | path basename)
+mkdir ($dir | path join far deep)
+"The right one" | save ($dir | path join far message)
+^ln --symbolic ($dir | path join far deep) link
+"The wrong one" | save message
+assert equal (script 'git tag noted --file link/../message; git tag --list noted | get subject') ["The right one"]
+^git tag --delete noted | ignore
+rm link message
 "" | save x.log
 "" | save y.log
 "" | save z.txt

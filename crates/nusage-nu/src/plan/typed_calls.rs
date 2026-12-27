@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use nu_protocol::ast::{Argument, Call, Expr, Expression, Traverse};
+use nu_protocol::ast::{Argument, Call, Expr, Expression, ListItem, Traverse};
 use nu_protocol::engine::Command;
 use nu_protocol::{DeclId, Span, SyntaxShape, Value, did_you_mean};
 use nusage_spec::forward::Forward;
@@ -33,6 +33,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
                 next_word_taken(prog, call),
                 dropped_dashes(prog, expr, call),
                 interpolated_pattern(prog, call),
+                unexpanded_home(prog, call),
             ]
             .into_iter()
             .flatten()
@@ -234,31 +235,93 @@ fn next_word_taken(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
     })
 }
 
+/// The words of an argument: itself, or those of a list that is written out.
+fn words(value: &Expression) -> Vec<&Expression> {
+    match &value.expr {
+        Expr::FullCellPath(path) if path.tail.is_empty() => words(&path.head),
+        Expr::List(items) => items.iter().map(ListItem::expr).collect(),
+        _ => vec![value],
+    }
+}
+
 /// A pattern in an interpolated operand, `$"($dir)/*.md"`: one word to `^git`, and to Nushell a glob that a command's parameter gets expanded.
 fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
+    let value = call
+        .arguments
+        .iter()
+        .filter_map(|arg| match arg {
+            Argument::Positional(value) | Argument::Spread(value) => Some(words(value)),
+            _ => None,
+        })
+        .flatten()
+        .find(|value| match &value.expr {
+            Expr::GlobInterpolation(parts, _) => parts.iter().any(
+                |part| matches!(&part.expr, Expr::String(text) if text.contains(['*', '?', '['])),
+            ),
+            _ => false,
+        })?;
+    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+        return None;
+    }
+    let word = prog.span_text(value.span);
+    let text = if word.starts_with('$') {
+        word.clone()
+    } else {
+        format!("$\"{word}\"")
+    };
+    Some((
+        "interpolated_pattern",
+        format!(
+            "Nushell expands the pattern in `{word}` for `{}`; write `({text})` to pass it as it is",
+            decl.name()
+        ),
+    ))
+}
+
+/// An unquoted `~` in an option's value, which Nushell expands for `^git` and leaves alone in a string of a command.
+fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+        return None;
+    }
+    let signature = decl.signature();
     call.arguments.iter().find_map(|arg| {
-        let Argument::Positional(value) = arg else {
+        let Argument::Named((long, short, Some(value))) = arg else {
             return None;
         };
-        let Expr::GlobInterpolation(parts, _) = &value.expr else {
+        let short = short.as_ref().map(|short| short.item.as_str());
+        let key = if long.item.is_empty() { short? } else { &long.item };
+        // A `path` is expanded.
+        if signature.get_long_flag(&long.item)
+            .and_then(|flag| flag.arg)
+            .is_some_and(|shape| expands_home(&shape))
+        {
             return None;
-        };
-        let word = prog.span_text(value.span);
-        let pattern = parts
-            .iter()
-            .any(|part| matches!(&part.expr, Expr::String(text) if text.contains(['*', '?', '['])));
-        (word.starts_with('$') && pattern && !declared(decl, "arg", "double_dash=preserve").is_empty())
-            .then(|| {
-                (
-                    "interpolated_pattern",
-                    format!(
-                        "Nushell expands the pattern in `{word}` for `{}`; write `({word})` to pass it as it is",
-                        decl.name()
-                    ),
-                )
-            })
+        }
+        let word = words(value)
+            .into_iter()
+            .map(|value| prog.span_text(value.span))
+            .find(|word| word == "~" || word.starts_with("~/"))?;
+        Some((
+            "unexpanded_home",
+            format!(
+                "`{}` gets the `~` of `{} {word}` as it is written; write `$\"($nu.home-dir){}\"` for the home directory, or quote it",
+                decl.name(),
+                spelled(key),
+                &word[1..]
+            ),
+        ))
     })
+}
+
+fn expands_home(shape: &SyntaxShape) -> bool {
+    match shape {
+        SyntaxShape::Filepath | SyntaxShape::Directory | SyntaxShape::GlobPattern => true,
+        SyntaxShape::List(shape) => expands_home(shape),
+        SyntaxShape::OneOf(shapes) => shapes.iter().any(expands_home),
+        _ => false,
+    }
 }
 
 /// A bare `--`, which a binary can need to tell a path from a revision: `git checkout -- main`.

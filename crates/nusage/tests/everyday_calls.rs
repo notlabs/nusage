@@ -123,6 +123,7 @@ fn check_reports_what_nushell_would_change() {
         "vcs push --force-with-lease null origin",
         // Named in the help of a flag with an optional value.
         "vcs push --port 5 origin",
+        "vcs push --port \"~/a\" ~/a ~",
         "let dir = 'a'; vcs push $\"($dir)/b\" ($\"($dir)/*\") *.md \"*.md\" true",
         // The binary takes the next word too.
         "vcs push --sign key origin",
@@ -148,6 +149,18 @@ fn check_reports_what_nushell_would_change() {
         (
             "let dir = 'a'; vcs push $\"($dir)/*\"",
             "Nushell expands the pattern in `$\"($dir)/*\"` for `vcs push`; write `($\"($dir)/*\")` to pass it as it is",
+        ),
+        (
+            "let dir = 'a'; vcs push ...[b $\"($dir)/*\"]",
+            "Nushell expands the pattern in `$\"($dir)/*\"` for `vcs push`",
+        ),
+        (
+            "let dir = 'a'; vcs push ($dir)/*.md",
+            "Nushell expands the pattern in `($dir)/*.md` for `vcs push`; write `($\"($dir)/*.md\")` to pass it as it is",
+        ),
+        (
+            "vcs push --port ~/a origin",
+            "`vcs push` gets the `~` of `--port ~/a` as it is written; write `$\"($nu.home-dir)/a\"` for the home directory, or quote it",
         ),
         (
             "vcs push origin -- main",

@@ -13,8 +13,6 @@ const PARTIAL = [
 const ASKED = {config: [config --get], diff: [diff --no-index]}
 # Values that are a number, for `--depth 1` as well as `--depth $depth`.
 const NUMBERS = [n number num depth count]
-# Values that name something on this machine, where Nushell expands `~` as in a call of `^git`.
-const PATHS = [file path dir directory template-directory gitdir]
 # A similarity such as `50%` is not, though the table says `<n>`.
 const SIMILARITY = [break-rewrites find-copies find-renames]
 
@@ -70,7 +68,8 @@ def flags [option: record, names: list<string>]: nothing -> list<record> {
         return [(node flag [$spelling] (if $negation != null { {negate: $negation} } else { {} } | merge $help))]
     }
     let word = $option.value | str replace --all --regex '[^A-Za-z0-9]+' "-" | str trim --char "-" | default --empty value
-    let type = if $word in $NUMBERS and $option.long not-in $SIMILARITY { "oneof<int, string>" } else if $word in $PATHS { "path" } else { "string" }
+    # A file is no `path`, which makes `b` of `a/../b`.
+    let type = if $word in $NUMBERS and $option.long not-in $SIMILARITY { "oneof<int, string>" } else { "string" }
     let flag = if $option.value starts-with "[=" {
         node flag [$spelling] ({value_optional: true, require_equals: true} | merge $help) [(node arg [{value: $"[($word)]", type: $type}])]
     } else {
