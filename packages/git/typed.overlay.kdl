@@ -131,7 +131,7 @@ cmd "tag" {
 // The commits themselves. What a commit changed, and a graph, are text: `^git log --patch`.
 cmd "log" {
     output ("table<oid: string, parents: list<string>, author: record<name: string, email: string, date: oneof<datetime, nothing>>, committer: record<name: string, email: string, date: oneof<datetime, nothing>>, refs: list<string>, subject: string, body: string>")"commits" {
-        nusage-args "--no-show-signature" "--decorate=full" "-z" "--format=tformat:%H%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%D%x00%s%x00%b"
+        nusage-args "--no-show-signature" "--decorate=full" "--encoding=UTF-8" "-z" "--format=tformat:%H%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%D%x00%s%x00%b"
         nusage-decode #"""
             into binary | decode utf-8
             | split row "\u{0}" | drop 1 | chunks 11 | each {|field| {
@@ -396,7 +396,7 @@ cmd "worktree" {
 cmd "stash" {
     cmd "list" {
         output ("table<name: string, oid: string, date: datetime, subject: string>")"stashes" {
-            nusage-args "-z" "--format=tformat:%gd%x00%H%x00%cI%x00%gs"
+            nusage-args "--encoding=UTF-8" "-z" "--format=tformat:%gd%x00%H%x00%cI%x00%gs"
             nusage-decode #"""
                 into binary | decode utf-8
                 | split row "\u{0}" | drop 1 | chunks 4 | each {|field| {name: $field.0, oid: $field.1, date: $field.2, subject: $field.3} }

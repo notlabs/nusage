@@ -1,0 +1,6 @@
+# A glob is a word or a list, and what is quoted stays as it is.
+{
+    cmd: [push],
+    invoke: "vcs push --file ['~/a' '*.b'] \"*.c\"",
+    argv: [push, --file, "~/a", --file, "*.b", "*.c"],
+}

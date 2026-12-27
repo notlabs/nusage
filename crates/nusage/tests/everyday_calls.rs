@@ -119,7 +119,10 @@ fn check_reports_what_nushell_would_change() {
     for call in [
         "vcs push --force-with-lease=main origin",
         "vcs push --force-with-lease true origin",
-        "let lease = 'main'; vcs push --force-with-lease $lease origin",
+        "let lease = 'main'; vcs push --force-with-lease=$lease origin",
+        "vcs push --force-with-lease null origin",
+        // Named in the help of a flag with an optional value.
+        "vcs push --port 5 origin",
         // The binary takes the next word too.
         "vcs push --sign key origin",
         "vcs push origin \"--\" main",
@@ -132,6 +135,14 @@ fn check_reports_what_nushell_would_change() {
         (
             "vcs push --force-with-lease origin",
             "`vcs push` takes `origin` for the value of `--force-with-lease`; write `--force-with-lease=origin` if it is, and `--force-with-lease true origin` if not",
+        ),
+        (
+            "let fork = 'fork'; vcs push --force-with-lease $fork",
+            "write `--force-with-lease=$fork` if it is, and `--force-with-lease true $fork` if not",
+        ),
+        (
+            "vcs push --force-with-lease=a --force-with-lease=b origin",
+            "`vcs push` has `--force-with-lease` more than once, and Nushell keeps only the last; call the binary: `^vcs push`",
         ),
         (
             "vcs push origin -- main",

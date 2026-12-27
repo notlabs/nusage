@@ -72,6 +72,11 @@ assert equal (script 'git ls-remote --tags upstream "none*"') []
 # An address stays as it is, quoted or not.
 assert equal (script $"git ls-remote --tags --refs file://($remote) | get name") [light v1.0.0]
 
+# `~` is the home directory in an option's value too, unless it is quoted.
+"From a file" | save ($dir | path join message)
+assert equal (script 'git tag noted --file ~/message; git tag --list noted | get subject') ["From a file"]
+^git tag --delete noted | ignore
+
 # A side branch, merged.
 assert equal (script 'git branch side; git branch | select name current') [[name current]; [main true] [side false]]
 ^git switch --quiet side

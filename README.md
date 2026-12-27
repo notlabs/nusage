@@ -466,7 +466,7 @@ Call them as you would call the CLI:
 - Give a repeatable flag one list.
   Nushell keeps only the last value of a flag given twice, which `nus check` reports.
 - A flag whose value is optional takes `true` for no value: `git push --force-with-lease true origin`.
-  Without it, Nushell takes `origin` for the value. `nus check` reports that when the CLI itself needs a `=`.
+  Without it, Nushell takes `origin` for the value. `nus check` reports that when the CLI itself needs a `=`, and such a flag given twice.
 - When several commands claim an alias, Usage's rule decides: a command's name first, then the first command that declares the alias.
 - Only a CLI with subcommands passes unknown words on. Its text output isn't decoded.
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
@@ -522,6 +522,7 @@ Other commands return their text, and most still have their options checked.
 - An option before the command, as in `git -C dir status`, gets you the text. Use `cd` first to get the table.
 - Nushell drops a bare `--`, so quote it: `git log "--" README.md`. Without the quotes, `git checkout -- main` switches to a branch named `main`.
 - Nushell counts a switch once, so `git clean -ff` needs `^git`.
+- Options reach Git before the operands, in the order that Git lists them. Where another order matters, as in `git grep --not -e a`, use `^git`.
 - A name or message that isn't UTF-8 has `�` for the bytes that aren't.
 
 `nus check` reports the unquoted `--` and the repeated switch. Run it on a script before you use it.

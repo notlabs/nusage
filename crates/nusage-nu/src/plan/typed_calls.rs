@@ -170,13 +170,34 @@ fn repeated_flag(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             });
         }
         let shape = signature.get_long_flag(&long.item)?.arg?;
-        takes_list(&shape).then(|| {
-            (
-                "repeated_flag",
-                format!("`{name}` has `--{key}` more than once, and Nushell keeps only the last; write `--{key} [a b]`"),
-            )
-        })
+        let advice = if takes_list(&shape) {
+            format!("write `--{key} [a b]`")
+        } else if value_optional(decl, key).is_some() {
+            format!("call the binary: `^{name}`")
+        } else {
+            return None;
+        };
+        Some((
+            "repeated_flag",
+            format!("`{name}` has `--{key}` more than once, and Nushell keeps only the last; {advice}"),
+        ))
     })
+}
+
+/// The declaration of a generated command's flag whose value is optional.
+fn value_optional(decl: &dyn Command, long: &str) -> Option<String> {
+    let flag = format!("--{long}");
+    declared(decl, "flag", "value_optional=#true")
+        .into_iter()
+        .find(|text| {
+            // Its names are the first word, quoted when there are several or a value.
+            let names = text["flag ".len()..].trim_start();
+            let names = match names.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next(),
+                None => names.split(' ').next(),
+            };
+            names.is_some_and(|names| names.split(' ').any(|name| name == flag))
+        })
 }
 
 fn spelled(name: &str) -> String {
@@ -187,24 +208,18 @@ fn spelled(name: &str) -> String {
 /// The word after a flag whose value is optional and only ever attached, as in `git push --force-with-lease origin`: an operand to the binary, and the flag's value to Nushell.
 fn next_word_taken(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    let attached: Vec<String> = declared(decl, "flag", "value_optional=#true")
-        .into_iter()
-        .filter(|text| text.contains(" require_equals=#true"))
-        .collect();
     call.arguments.iter().find_map(|arg| {
         let Argument::Named((long, _, Some(value))) = arg else {
             return None;
         };
-        let flag = format!("--{}", long.item);
-        // `true` is the flag without a value, and what a variable holds is known only when it runs.
-        if matches!(value.expr, Expr::Bool(_))
-            || !attached.iter().any(|text| {
-                text.split([' ', '"']).any(|word| word == flag)
-            })
+        // `true` is the flag without a value, and `null` is no flag.
+        if matches!(value.expr, Expr::Bool(_) | Expr::Nothing)
+            || !value_optional(decl, &long.item)?.contains(" require_equals=#true")
         {
             return None;
         }
-        let word = static_literal_string(value)?;
+        let flag = format!("--{}", long.item);
+        let word = prog.span_text(value.span);
         let between = prog.span_text(Span::new(long.span.start, value.span.start));
         (!between.ends_with('=')).then(|| {
             (

@@ -73,6 +73,8 @@ def flags [option: record, names: list<string>]: nothing -> list<record> {
         node flag [$spelling] ({value_optional: true, require_equals: true} | merge $help) [(node arg [{value: $"[($word)]", type: $type}])]
     } else {
         # The table doesn't say whether several add up or the last one counts, so that is left to Git.
+        # A word of its own is a glob, as an operand is.
+        let type = if $type == string { "glob" } else { $type }
         node flag [$spelling] ({var: true} | merge $help) [(node arg [{value: $"<($word)>", type: $type}])]
     }
     [$flag] | append (if $negation != null { node flag [$negation] {help: $"Undo ($long)"} })
