@@ -114,22 +114,33 @@ fn syntax_and_type_errors_are_data_and_match_check() {
             let found = format!("line {} [{}]: ", err["line"], err["code"].as_str().unwrap());
             assert!(stderr.contains(&found), "{found} is not in {stderr}");
         }
+        assert_eq!(stderr.matches("[nu_parse_error]").count(), errors.len());
     }
 
     std::fs::write(&script, "#!/usr/bin/env nus\nprint ok\n").unwrap();
     assert_eq!(inspected(&script)["syntax_errors"], serde_json::json!([]));
 
-    // What a broken header does to the generated first line is no error of the script.
+    // A broken header hides no other error, such as one in a file the script imports.
+    std::fs::write(
+        dir.join("library.nu"),
+        "export def a [] {\n  let count: int = 'text'\n}\n",
+    )
+    .unwrap();
     std::fs::write(
         &script,
-        "#!/usr/bin/env nus\n#USAGE not-valid-kdl {\nlet count: int = 'text'\n",
+        "#!/usr/bin/env nus\n#USAGE not-valid-kdl {\nuse ./library.nu\nlet count: int = 'text'\n",
     )
     .unwrap();
     let report = inspected(&script);
     assert!(report["header"]["message"].is_string());
     let errors = report["syntax_errors"].as_array().unwrap();
-    assert!(!errors.is_empty());
-    assert!(errors.iter().all(|err| err["line"] == 3), "{errors:?}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[0]["line"], 1);
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("library.nu:2: "), "{message}");
+    assert_eq!(errors[1]["line"], 4);
+    let (_, stderr) = check();
+    assert!(stderr.contains(message), "{message} is not in {stderr}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

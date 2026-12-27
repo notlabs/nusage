@@ -115,7 +115,7 @@
     },
     "syntax_errors": {
       "type": "array",
-      "description": "What the Nushell parser reports in the script, such as syntax and type errors. Errors that only follow from `header` or `module_error` are left out.",
+      "description": "What the Nushell parser reports in the script, such as syntax and type errors. When `header` or `module_error` is set, the analysis is incomplete and can miss some.",
       "items": {
         "type": "object",
         "required": [
@@ -134,7 +134,7 @@
           "line": {
             "type": "integer",
             "minimum": 1,
-            "description": "One-based line in the script."
+            "description": "One-based line in the script. An error in a file that the script imports has line 1, and its message starts with the file and line."
           }
         }
       }
