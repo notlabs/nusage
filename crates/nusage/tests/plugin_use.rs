@@ -6,8 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// Resolve `nu` on `PATH` to its real executable (including through Mise shims and symlinks)
-/// and locate the `nu_plugin_query` binary shipped beside it.
+/// Resolve `nu` on `PATH` to its real executable (including through Mise shims and symlinks) and locate the `nu_plugin_query` binary shipped beside it.
 fn nu_and_query_plugin() -> (PathBuf, PathBuf) {
     let out = Command::new("nu")
         .args(["--no-config-file", "--commands", "$nu.current-exe"])
