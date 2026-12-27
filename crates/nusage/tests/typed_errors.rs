@@ -1837,3 +1837,28 @@ fn large_schema_exceeding_argv_limit_validates_without_argument_list_too_long() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `nu` knows `$nu` when it reads a script, so an import can depend on it.
+#[test]
+fn check_finds_an_unhandled_error_of_a_module_whose_path_needs_nu() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("lib.nu"),
+        "@usage \"nusage-error \\\"NotFound\\\"\"\nexport def \"tool check\" [] { {_tag: Err, error: {_tag: NotFound, data: null}} }\n",
+    )
+    .unwrap();
+    let script = dir.path().join("script.nu");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env nus\nconst lib = if $nu.pid > 0 { 'lib.nu' } else { 'other.nu' }\nuse $lib *\nlet r = tool check\nprint a\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(said.contains("line 4 [unhandled_expected_error]"), "{said}");
+}

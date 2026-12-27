@@ -128,7 +128,7 @@ pub(crate) fn check_program_errors_with_header(
     for _ in 0..max_iters {
         let mut changed = false;
         for &decl_id in &prog.local_decls {
-            if checker.is_prelude_decl(decl_id) {
+            if prog.is_prelude_decl(decl_id) {
                 continue;
             }
             let decl = prog.working_set.get_decl(decl_id);
@@ -165,7 +165,7 @@ pub(crate) fn check_program_errors_with_header(
     // per-subcommand `#NUSAGE nusage-error` propagation contract; private helpers may return
     // `Result` to callers without declaring `#NUSAGE`.
     for &decl_id in &prog.local_decls {
-        if checker.is_prelude_decl(decl_id) || Some(decl_id) == prog.entrypoint_decl {
+        if prog.is_prelude_decl(decl_id) || Some(decl_id) == prog.entrypoint_decl {
             continue;
         }
         let decl = prog.working_set.get_decl(decl_id);
@@ -200,7 +200,7 @@ pub(crate) fn check_program_errors_with_header(
     // enforcing `#NUSAGE nusage-error` propagation rules for any escaping `Result`.
     let mut entry_scope = Scope::default();
     if let Some(entry_id) = prog.entrypoint_decl {
-        if !checker.is_prelude_decl(entry_id)
+        if !prog.is_prelude_decl(entry_id)
             && let Some(bid) = prog.working_set.get_decl(entry_id).block_id()
         {
             let entry_name = prog.working_set.get_decl(entry_id).name().to_string();
@@ -757,28 +757,9 @@ fn mentioned_tags(scrutinee: &Scrutinee, pattern: &Pattern) -> BTreeSet<String> 
 }
 
 impl ErrorChecker<'_> {
-    fn is_prelude_decl(&self, decl_id: DeclId) -> bool {
-        if self.prog.is_prelude_decl(decl_id) {
-            return true;
-        }
-        self.has_synthetic_prelude
-            && self
-                .prog
-                .working_set
-                .get_decl(decl_id)
-                .block_id()
-                .is_some_and(|bid| {
-                    self.prog
-                        .working_set
-                        .get_block(bid)
-                        .span
-                        .is_some_and(|s| self.prog.line_of(s) == 1)
-                })
-    }
-
     fn is_helper_def(&self, decl_id: DeclId) -> bool {
         let decl = self.prog.working_set.get_decl(decl_id);
-        if decl.block_id().is_none() || self.is_prelude_decl(decl_id) {
+        if decl.block_id().is_none() || self.prog.is_prelude_decl(decl_id) {
             return false;
         }
         if self.prog.local_decls.contains(&decl_id) {
@@ -2568,7 +2549,8 @@ impl ErrorChecker<'_> {
 
         // A non-prelude local `def` shadowing a catalog binary name MUST NOT fall through to the
         // shadowed binary's error contract.
-        if self.prog.local_decls.contains(&call.decl_id) && !self.is_prelude_decl(call.decl_id) {
+        if self.prog.local_decls.contains(&call.decl_id) && !self.prog.is_prelude_decl(call.decl_id)
+        {
             return None;
         }
 
@@ -2595,7 +2577,7 @@ impl ErrorChecker<'_> {
                     return None;
                 }
                 None => {
-                    if self.is_prelude_decl(call.decl_id)
+                    if self.prog.is_prelude_decl(call.decl_id)
                         && let Some((cmd_label, script_tags)) =
                             self.resolve_sibling_script_errors(bin, &arg_strings)
                     {

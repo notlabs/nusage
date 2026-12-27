@@ -740,6 +740,46 @@ fn a_script_with_its_own_first_leaves_the_module_nushells() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The line that nusage puts before a script uses Nushell's commands, whatever the script defines.
+#[test]
+fn a_script_can_define_commands_that_the_prelude_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    for own in [
+        "def \"do\" [a: string] { $a }",
+        "def default [a: string, b: string] { $a }",
+        "def \"into string\" [a: int] { $a }",
+    ] {
+        let text = format!("#!/usr/bin/env nus\n{own}\nwith-span step {{ print hi }}\n");
+        std::fs::write(&script, text).unwrap();
+        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{own} {args:?}: {out:?}");
+        }
+    }
+}
+
+/// An error at the end of a script is where the module that it imports begins, but not the module's.
+#[test]
+fn an_error_at_the_end_of_a_script_is_not_its_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    std::fs::write(dir.path().join("good.nu"), "export def one [] { 1 }\n").unwrap();
+    std::fs::write(&script, "#!/usr/bin/env nus\nuse good.nu\nprint (").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("line 3 [nu_parse_error]"), "{said}");
+    assert!(!said.contains("good.nu"), "{said}");
+}
+
 #[test]
 fn the_editor_checks_modules_used_only_by_a_called_script() {
     let root = package("nested");

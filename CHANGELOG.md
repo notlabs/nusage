@@ -149,8 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The URL in the errors of a generated HTTP client hides the values in the query, which include the token of a service with `query` authentication, and a user and password in `<SERVICE>_URL`.
 - When Nushell is configured in Mise with `[wrappers.nu]` but not yet installed, `nus nu` and `#!/usr/bin/env nus` scripts now pass through to Mise's shim so Mise installs Nushell and runs it instead of failing with a loop error.
 - `nus plan` reports the syntax errors that `nus check` does, and `--strict` fails on them. It used to call a script with an unclosed quote pure.
-- `nus check` no longer finds errors in the module of a package when the script defines a command that the module calls, such as `first`. Such a script always ran.
+- `nus check` no longer finds errors in the module of a package, or on the first line, when the script defines a command that nusage or the module calls, such as `first` or `default`. Such a script always ran.
   An editor still shows them, as they come from `nu --lsp`.
+- `nus check` no longer blames an unclosed bracket at the end of a script on a module that the script imports.
 - `nus check` accepts a constant that uses `$nu`, such as `const home = $nu.home-dir`, and with that `use std *`.
   `nus plan` doesn't support a script with such a constant, default or import, and says so. It used to take the value for `null`.
 - A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
