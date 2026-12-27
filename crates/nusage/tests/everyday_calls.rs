@@ -132,6 +132,10 @@ fn check_reports_what_nushell_would_change() {
         "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\" \"a\"\"b\"]",
         "let dir = 'a'; vcs push --port=$\"it's \\\"($dir | str replace \"a\" \"b\")\\\"\"",
         "vcs push --port=$'a \"b\"'",
+        // The only quotes are in the code.
+        "'a' | each { vcs push --port b($in | str replace \"a\" \"b\") c/($in | str join \",\") }",
+        "'a' | each { vcs push --port ($in)\" b\" }",
+        "let dir = 'a'; vcs push --port b:($dir | split row ')' | str join '')",
         "vcs push --port=r#'a \"b\"'#",
         "vcs push origin -f # -- not a word of the call",
     ] {
@@ -225,6 +229,23 @@ fn check_reports_what_nushell_would_change() {
         (
             "let n = 2; vcs push --port ~/($n..5 | length)",
             "write `$\"($nu.home-dir)/($n..5 | length)\"` for the home directory",
+        ),
+        (
+            "'a' | each { vcs push --port b:($in)\" c\" }",
+            "write `$\"b:($in) c\"`",
+        ),
+        ("'a' | each { vcs push \"b\"($in) }", "write `$\"b($in)\"`"),
+        (
+            "let dir = 'a'; vcs push --port x($dir | split row ')' | str join '')' y'",
+            "write `$\"x($dir | split row ')' | str join '') y\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push ...[?($dir)\"b c\"]",
+            "write `($\"?($dir)\\\"b c\\\"\")` to pass it as it is",
+        ),
+        (
+            "vcs push --port ~/x\"\\d\"",
+            "gets the `~` of `--port ~/x\"\\d\"` as it is written; quote all of it",
         ),
         // `^vcs` would not run with that escape.
         (

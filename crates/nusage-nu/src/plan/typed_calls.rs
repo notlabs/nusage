@@ -249,30 +249,37 @@ fn words(value: &Expression) -> Vec<&Expression> {
 /// A pattern in an interpolated operand, `$"($dir)/*.md"`: one word to `^git`, and to Nushell a glob that a command's parameter gets expanded.
 fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    let value = call
-        .arguments
-        .iter()
-        .filter_map(|arg| match arg {
-            Argument::Positional(value) | Argument::Spread(value) => Some(words(value)),
-            _ => None,
-        })
-        .flatten()
-        .find(|value| match &value.expr {
-            Expr::GlobInterpolation(parts, _) => parts.iter().any(
-                |part| matches!(&part.expr, Expr::String(text) if text.contains(['*', '?', '['])),
-            ),
-            _ => false,
-        })?;
     if declared(decl, "arg", "double_dash=preserve").is_empty() {
         return None;
     }
+    let pattern = |value: &&Expression| match &value.expr {
+        Expr::GlobInterpolation(parts, _) => parts
+            .iter()
+            .any(|part| matches!(&part.expr, Expr::String(text) if text.contains(['*', '?', '[']))),
+        _ => false,
+    };
+    let (value, text) = call.arguments.iter().find_map(|arg| {
+        let (Argument::Positional(value) | Argument::Spread(value)) = arg else {
+            return None;
+        };
+        let value = words(value).into_iter().find(pattern)?;
+        let word = Word::new(prog, value)?;
+        // `^git` too leaves the quotes in the words of a list.
+        let text = match arg {
+            Argument::Spread(_) => Some(quoted(word.parts)),
+            _ => rewritten(prog, value),
+        };
+        Some((value, text))
+    })?;
+    let advice = text.map_or(QUOTE_ALL.to_string(), |text| {
+        format!("write `({text})` to pass it as it is")
+    });
     Some((
         "interpolated_pattern",
         format!(
-            "Nushell expands the pattern in `{}` for `{}`; write `({})` to pass it as it is",
+            "Nushell expands the pattern in `{}` for `{}`; {advice}",
             prog.span_text(value.span),
             decl.name(),
-            rewritten(prog, value)
         ),
     ))
 }
@@ -289,9 +296,14 @@ fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
             return None;
         };
         let short = short.as_ref().map(|short| short.item.as_str());
-        let key = if long.item.is_empty() { short? } else { &long.item };
+        let key = if long.item.is_empty() {
+            short?
+        } else {
+            &long.item
+        };
         // A `path` is expanded.
-        if signature.get_long_flag(&long.item)
+        if signature
+            .get_long_flag(&long.item)
             .and_then(|flag| flag.arg)
             .is_some_and(|shape| expands_home(&shape))
         {
@@ -303,14 +315,16 @@ fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
             let word = word.trim_matches('`');
             word == "~" || word.starts_with("~/")
         })?;
+        let advice = rewritten(prog, value).map_or(QUOTE_ALL.to_string(), |text| {
+            format!("write `{text}` for the home directory, or quote it")
+        });
         Some((
             "unexpanded_home",
             format!(
-                "`{}` gets the `~` of `{} {}` as it is written; write `{}` for the home directory, or quote it",
+                "`{}` gets the `~` of `{} {}` as it is written; {advice}",
                 decl.name(),
                 spelled(key),
                 prog.span_text(value.span),
-                rewritten(prog, value)
             ),
         ))
     })
@@ -336,23 +350,22 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             Argument::Unknown(_) | Argument::Named(_) => return None,
         };
         words(value).into_iter().find_map(|value| {
-            let word = prog.span_text(value.span);
-            let read = parts(value, |span| prog.span_text(span))?;
-            if !word.contains(['"', '\'', '`']) || is_quoted(&word, &read) {
+            let word = Word::new(prog, value)?;
+            if !word.has_quotes() || word.is_quoted() {
                 return None;
             }
             // `^git` leaves them in the words of a list too, except that `"a"b` is an error.
             if matches!(arg, Argument::Spread(_))
                 && !['"', '\'']
                     .iter()
-                    .any(|quote| word.starts_with(*quote) && !word.ends_with(*quote))
+                    .any(|quote| word.text.starts_with(*quote) && !word.text.ends_with(*quote))
             {
                 return None;
             }
-            let Some(meant) = external(prog, before, &word) else {
-                return Some((value, "quote all of it".to_string()));
+            let Some(meant) = word.external(prog, before) else {
+                return Some((value, QUOTE_ALL.to_string()));
             };
-            if interpolation(&read) == interpolation(&meant) {
+            if interpolation(&word.parts) == interpolation(&meant) {
                 return None;
             }
             let text = quoted(meant);
@@ -375,33 +388,118 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
     ))
 }
 
-/// Whether a word is a single raw or interpolated string, which `^git` would not take for one after `--flag=`.
-fn is_quoted(word: &str, parts: &[Part]) -> bool {
-    if word.starts_with("r#") {
-        return true;
-    }
-    let Some(quote) = word
-        .strip_prefix('$')
-        .and_then(|rest| rest.chars().next())
-        .filter(|quote| ['"', '\''].contains(quote))
-    else {
-        return false;
-    };
-    let mut text = word.to_string();
-    for part in parts {
-        if let Part::Code(code) = part {
-            text = text.replacen(code, "", 1);
-        }
-    }
-    if quote == '"' {
-        text = text.replace(r"\\", "").replace("\\\"", "");
-    }
-    text.matches(quote).count() == 2
+const QUOTE_ALL: &str = "quote all of it";
+
+/// A word of a call as Nushell reads it for a command.
+struct Word {
+    parts: Vec<Part>,
+    /// The word as it is written, with a number for the code in each `(…)`.
+    text: String,
+    code: Vec<String>,
 }
 
 enum Part {
     Text(String),
     Code(String),
+}
+
+impl Word {
+    /// Nothing for a variable, a list and other values that are no word.
+    fn new(prog: &ParsedProgram<'_>, value: &Expression) -> Option<Self> {
+        let spans = RefCell::new(Vec::new());
+        let parts = parts(value, |span| {
+            spans.borrow_mut().push(span);
+            prog.span_text(span)
+        })?;
+        let mut text = String::new();
+        let mut code = Vec::new();
+        let mut from = value.span.start;
+        for span in spans.into_inner() {
+            text += &prog.span_text(Span::new(from, span.start));
+            text += &Self::number(code.len());
+            code.push(prog.span_text(span));
+            from = span.end;
+        }
+        text += &prog.span_text(Span::new(from, value.span.end));
+        Some(Self { parts, text, code })
+    }
+
+    /// A number that no script has, so that it can be found again.
+    fn number(index: usize) -> String {
+        format!("({})", 7_350_917_000_000 + index)
+    }
+
+    /// Whether it has quotes, other than those in its code.
+    fn has_quotes(&self) -> bool {
+        self.text.contains(['"', '\'', '`'])
+    }
+
+    /// Whether it is a single raw or interpolated string, which `^git` would not take for one after `--flag=`.
+    fn is_quoted(&self) -> bool {
+        if self.text.starts_with("r#") {
+            return true;
+        }
+        let quote = self
+            .text
+            .strip_prefix('$')
+            .and_then(|text| text.chars().next());
+        match quote {
+            Some('"') => {
+                let text = self.text.replace(r"\\", "").replace("\\\"", "");
+                text.matches('"').count() == 2
+            }
+            Some('\'') => self.text.matches('\'').count() == 2,
+            _ => false,
+        }
+    }
+
+    /// What Nushell makes of it for an external command, where `before` is written directly before it, or nothing when that is an error.
+    fn external(&self, prog: &ParsedProgram<'_>, before: &str) -> Option<Vec<Part>> {
+        let mut ws = StateWorkingSet::new(prog.working_set.permanent_state);
+        let call = format!("^x {before}{}", self.text);
+        let block = nu_parser::parse(&mut ws, None, call.as_bytes(), false);
+        let mut call = &block.pipelines.first()?.elements.first()?.expr;
+        let args = loop {
+            call = match &call.expr {
+                Expr::ExternalCall(_, args) => break args,
+                // Nushell wraps a call that has `$in`.
+                Expr::Collect(_, inner) => inner,
+                Expr::Subexpression(id) => {
+                    let block = ws.get_block(*id);
+                    &block.pipelines.first()?.elements.first()?.expr
+                }
+                _ => return None,
+            };
+        };
+        let [ExternalArgument::Regular(value)] = args.as_ref() else {
+            return None;
+        };
+        let spans = RefCell::new(Vec::new());
+        let mut parts = parts(value, |span| {
+            spans.borrow_mut().push(span);
+            String::from_utf8_lossy(ws.get_span_contents(span)).into_owned()
+        })?;
+        // `"a"($b)` is all text to a command, so its code is still in it.
+        // The script's variables and commands are unknown here, and only a quote without its end is an error of the word.
+        let spans = spans.into_inner();
+        let of_code = |error: &ParseError| {
+            !matches!(error, ParseError::Unclosed(..))
+                && spans.iter().any(|code| code.contains_span(error.span()))
+        };
+        if !ws.parse_errors.iter().all(of_code) {
+            return None;
+        }
+        if let Some(Part::Text(text)) = parts.first_mut() {
+            *text = text.strip_prefix(before)?.to_string();
+        }
+        for part in &mut parts {
+            let (Part::Text(text) | Part::Code(text)) = part;
+            for (index, code) in self.code.iter().enumerate() {
+                *text = text.replace(&Self::number(index), code);
+            }
+        }
+        Some(parts)
+    }
 }
 
 /// The text of a word and the code in it, or nothing for what is no word.
@@ -421,45 +519,13 @@ fn parts(value: &Expression, source: impl Fn(Span) -> String) -> Option<Vec<Part
     }
 }
 
-/// What Nushell makes of a word for an external command, where `before` is written directly before it, or nothing when that is an error.
-/// The script's variables and commands are unknown here, so an error in the word's code is none.
-fn external(prog: &ParsedProgram<'_>, before: &str, word: &str) -> Option<Vec<Part>> {
-    let mut ws = StateWorkingSet::new(prog.working_set.permanent_state);
-    let call = format!("^x {before}{word}");
-    let block = nu_parser::parse(&mut ws, None, call.as_bytes(), false);
-    let Expr::ExternalCall(_, args) = &block.pipelines.first()?.elements.first()?.expr.expr else {
-        return None;
-    };
-    let [ExternalArgument::Regular(value)] = args.as_ref() else {
-        return None;
-    };
-    let code = RefCell::new(Vec::new());
-    let mut parts = parts(value, |span| {
-        code.borrow_mut().push(span);
-        String::from_utf8_lossy(ws.get_span_contents(span)).into_owned()
-    })?;
-    let code = code.into_inner();
-    if ws
-        .parse_errors
-        .iter()
-        .any(|error| !code.iter().any(|code| code.contains_span(error.span())))
-    {
-        return None;
+/// A word as one quoted string, with the value that `^git` would get of it, or nothing when that is an error.
+fn rewritten(prog: &ParsedProgram<'_>, value: &Expression) -> Option<String> {
+    let word = Word::new(prog, value)?;
+    if word.is_quoted() {
+        return Some(prog.span_text(value.span));
     }
-    if let Some(Part::Text(text)) = parts.first_mut() {
-        *text = text.strip_prefix(before)?.to_string();
-    }
-    Some(parts)
-}
-
-/// A word as one quoted string, with the value that `^git` would get of it.
-fn rewritten(prog: &ParsedProgram<'_>, value: &Expression) -> String {
-    let word = prog.span_text(value.span);
-    if word.starts_with('$') {
-        return word;
-    }
-    let parts = external(prog, "", &word).or_else(|| parts(value, |span| prog.span_text(span)));
-    quoted(parts.unwrap_or_else(|| vec![Part::Text(word)]))
+    word.external(prog, "").map(quoted)
 }
 
 fn quoted(mut parts: Vec<Part>) -> String {
