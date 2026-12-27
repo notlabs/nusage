@@ -760,6 +760,9 @@ pub(crate) struct ParsedProgram<'a> {
     pub mise_header: MiseHeader,
     /// What has another value in another run or on another machine: see [`host_consts`].
     pub host_consts: BTreeSet<VarId>,
+    /// Whether there is an error other than a constant or a default without a value.
+    /// In a script that parses with `$nu`, that is an import or a name that depends on it.
+    pub depends_on_host: bool,
     /// See [`open_defaults`].
     pub open_defaults: BTreeMap<VarId, String>,
 }
@@ -1005,37 +1008,43 @@ fn open_defaults(working_set: &StateWorkingSet) -> BTreeMap<VarId, String> {
     found
 }
 
-/// `$nu` and the constants that get their value from it, directly or through another constant.
-fn host_consts(working_set: &StateWorkingSet) -> BTreeSet<VarId> {
-    use nu_protocol::ast::{Argument, Expr, Expression, Traverse};
+/// `$nu` and the constants that get their value from it, directly or through another constant, and where these are declared.
+/// Where `$nu` has no value, they are the constants without one.
+fn host_consts(
+    working_set: &StateWorkingSet,
+    root: &Block,
+) -> (BTreeSet<VarId>, Vec<(Span, Span)>) {
+    use nu_protocol::ast::{Expr, Traverse};
     let mut constants: Vec<(VarId, Vec<VarId>)> = Vec::new();
+    let mut found = BTreeSet::from([nu_protocol::NU_VARIABLE_ID]);
+    let mut without_value = Vec::new();
     let elements = working_set
         .delta
         .blocks
         .iter()
+        .map(|block| block.as_ref())
+        .chain([root])
         .flat_map(|block| &block.pipelines)
         .flat_map(|pipeline| &pipeline.elements);
     for element in elements {
         let Expr::Call(call) = &element.expr.expr else {
             continue;
         };
-        let mut positional = call.arguments.iter().filter_map(|arg| match arg {
-            Argument::Positional(expr) => Some(expr),
-            _ => None,
-        });
-        let (
-            Some(Expression {
-                expr: Expr::VarDecl(id),
-                ..
-            }),
-            Some(value),
-        ) = (positional.next(), positional.next())
-        else {
-            continue;
-        };
-        if working_set.get_constant(*id).is_err() {
+        if !matches!(
+            working_set.get_decl(call.decl_id).name(),
+            "const" | "export const"
+        ) {
             continue;
         }
+        let mut positional = call.positional_iter();
+        let (Some(name), Some(value)) = (positional.next(), positional.next()) else {
+            continue;
+        };
+        let ids = match &name.expr {
+            Expr::VarDecl(id) => vec![*id],
+            Expr::Pattern(pattern) => pattern.variables(),
+            _ => continue,
+        };
         let mut used = Vec::new();
         value.flat_map(
             working_set,
@@ -1045,9 +1054,17 @@ fn host_consts(working_set: &StateWorkingSet) -> BTreeSet<VarId> {
             },
             &mut used,
         );
-        constants.push((*id, used));
+        for id in ids {
+            if working_set.get_constant(id).is_err() {
+                found.insert(id);
+                without_value.push((
+                    element.expr.span,
+                    working_set.get_variable(id).declaration_span,
+                ));
+            }
+            constants.push((id, used.clone()));
+        }
     }
-    let mut found = BTreeSet::from([nu_protocol::NU_VARIABLE_ID]);
     loop {
         let before = found.len();
         for (id, used) in &constants {
@@ -1056,7 +1073,7 @@ fn host_consts(working_set: &StateWorkingSet) -> BTreeSet<VarId> {
             }
         }
         if found.len() == before {
-            return found;
+            return (found, without_value);
         }
     }
 }
@@ -1168,8 +1185,24 @@ fn parse_program_inner<'a>(
         "<script>".to_string()
     };
 
+    let (host_consts, without_value) = host_consts(&working_set, &root_block);
+    let text = |span| {
+        let text = String::from_utf8_lossy(working_set.get_span_contents(span));
+        text.trim_matches(['"', '\'', '`']).to_string()
+    };
+    let depends_on_host = working_set.parse_errors.iter().any(|error| match error {
+        nu_protocol::ParseError::NonConstantDefaultValue(_) => false,
+        // `use module.nu name` doesn't find a constant without a value.
+        nu_protocol::ParseError::ExportNotFound(span) => !without_value
+            .iter()
+            .any(|(_, name)| text(*name) == text(*span)),
+        error => !without_value
+            .iter()
+            .any(|(constant, _)| constant.contains_span(error.span())),
+    });
     ParsedProgram {
-        host_consts: host_consts(&working_set),
+        host_consts,
+        depends_on_host,
         open_defaults: open_defaults(&working_set),
         working_set,
         usage_id,
@@ -1543,7 +1576,6 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
 
     // The parser recovers from an error, so what it made of the script is not what the author wrote.
     let mut syntax_errors = Vec::new();
-    let mut loads_by_host = false;
     if !program.working_set.parse_errors.is_empty() {
         // Without the errors that only come from `$nu` having no value in a plan.
         let engine = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
@@ -1555,8 +1587,6 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             false,
             &crate::UsageCheckFields::default(),
         );
-        let files = |program: &ParsedProgram| program.working_set.files().count();
-        loads_by_host = files(&parsed) != files(&program);
     }
     let has_syntax_errors = !syntax_errors.is_empty();
     diagnostics.extend(syntax_errors.into_iter().map(|error| PlanDiagnostic {
@@ -1653,8 +1683,10 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     if has_syntax_errors {
         push_unsupported("the script does not parse".into());
     }
-    if loads_by_host {
-        push_unsupported("the script imports a file whose path comes from `$nu`".into());
+    if program.depends_on_host && !has_syntax_errors {
+        push_unsupported(
+            "what the script imports depends on `$nu`, which a plan doesn't know".into(),
+        );
     }
     if program.entrypoint_decl.is_none()
         && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())
