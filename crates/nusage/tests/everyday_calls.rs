@@ -284,6 +284,7 @@ fn check_reports_what_nushell_would_change() {
     // A word without its end takes in the next one, so only that is reported.
     for call in [
         "let dir = 'a'; print (vcs push b/($dir)[ c)",
+        "print (vcs push --port ~/x[ c)",
         "vcs push it's",
     ] {
         let out = check_with(&module, &dir, call);
