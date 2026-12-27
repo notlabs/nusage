@@ -1086,11 +1086,12 @@ fn read_source(
         Diagnostic::new(spec_path_ref, format!("header is not valid KDL: {err}"))
             .at_line(first_line)
     })?;
+    let kdl_line_of = crate::lines::line_of(&kdl);
     let merged_line_of = |offset: usize| {
         if inlined_own == own_kdl && offset >= template_prefix_len {
             line_of(offset - template_prefix_len)
         } else {
-            kdl[..offset.min(kdl.len())].matches('\n').count() + 1
+            kdl_line_of(offset)
         }
     };
     let mut output_args = crate::args::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;

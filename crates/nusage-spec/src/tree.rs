@@ -663,12 +663,7 @@ fn assemble_spec_text(
                 format!("expanded includes produced invalid KDL: {err}"),
             )
         })?;
-        let exp_line_of = |offset: usize| {
-            expanded_text[..offset.min(expanded_text.len())]
-                .matches('\n')
-                .count()
-                + 1
-        };
+        let exp_line_of = crate::lines::line_of(&expanded_text);
         let output_args = crate::args::lift(&mut expanded_doc, path, &exp_line_of)?;
         let effects = crate::effect::lift(&mut expanded_doc, path, &exp_line_of)?;
         let requirements = crate::require::lift(&mut expanded_doc, path, &exp_line_of)?;
@@ -679,8 +674,7 @@ fn assemble_spec_text(
         let usage_text = for_usage.to_string();
 
         // Strip `nusage-args` / `nusage-*` from `doc` so `header.nodes` mirrors the spec's own nodes cleanly while preserving `include` and `nusage-decode`.
-        let doc_line_of =
-            |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
+        let doc_line_of = crate::lines::line_of(&doc_text);
         let own_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
         let own_eff = crate::effect::lift(&mut doc, path, &doc_line_of)?;
         let own_req = crate::require::lift(&mut doc, path, &doc_line_of)?;
@@ -712,8 +706,7 @@ fn assemble_spec_text(
             usage_text,
         )
     } else {
-        let doc_line_of =
-            |offset: usize| doc_text[..offset.min(doc_text.len())].matches('\n').count() + 1;
+        let doc_line_of = crate::lines::line_of(&doc_text);
         let output_args = crate::args::lift(&mut doc, path, &doc_line_of)?;
         let effects = crate::effect::lift(&mut doc, path, &doc_line_of)?;
         let requirements = crate::require::lift(&mut doc, path, &doc_line_of)?;
@@ -761,12 +754,7 @@ fn assemble_spec_text(
     }
     spec.cmd.name = spec.bin.clone();
     spec.restamp();
-    let line_of = |offset: usize| {
-        header_text[..offset.min(header_text.len())]
-            .matches('\n')
-            .count()
-            + 1
-    };
+    let line_of = crate::lines::line_of(&header_text);
     let mut headers = BTreeMap::new();
     let root_nodes: Vec<_> = header_doc
         .nodes()
@@ -774,7 +762,7 @@ fn assemble_spec_text(
         .filter(|node| {
             node.name().value() != "cmd" && !is_nusage_extension_node(node.name().value())
         })
-        .map(|node| header_node(node, &header_text, line_of))
+        .map(|node| header_node(node, &header_text, &line_of))
         .collect();
     headers.insert(
         CommandPath::root(),
@@ -799,12 +787,7 @@ fn assemble_spec_text(
     )?;
     set_command_spans(original.nodes(), &CommandPath::root(), &|i| i, &mut headers);
     if let Some((expanded_text, expanded_doc)) = expanded_for_headers {
-        let exp_line_of = |offset: usize| {
-            expanded_text[..offset.min(expanded_text.len())]
-                .matches('\n')
-                .count()
-                + 1
-        };
+        let exp_line_of = crate::lines::line_of(&expanded_text);
         collect_extra_headers(
             expanded_doc.nodes(),
             &CommandPath::root(),
@@ -1420,12 +1403,7 @@ impl Assembled {
                     about: mount_cmd.help.clone(),
                     about_long: mount_cmd.help_long.clone(),
                 });
-            let line_of = |offset: usize| {
-                parsed.raw_text[..offset.min(parsed.raw_text.len())]
-                    .matches('\n')
-                    .count()
-                    + 1
-            };
+            let line_of = crate::lines::line_of(&parsed.raw_text);
             collect_extra_headers(
                 parsed.doc.nodes(),
                 mount_path,
@@ -1622,7 +1600,7 @@ fn parse_mounted_kdl(file: &Path, run: &str, raw_kdl: &str) -> Result<ParsedMoun
     let mut doc: KdlDocument = raw_kdl
         .parse()
         .map_err(|err| Diagnostic::new(file, format!("mount `{run}` gave invalid KDL: {err}")))?;
-    let line_of = |offset: usize| raw_kdl[..offset.min(raw_kdl.len())].matches('\n').count() + 1;
+    let line_of = crate::lines::line_of(raw_kdl);
     let mut nested_mounts = Vec::new();
     kdl_mount_sites(doc.nodes(), &CommandPath::root(), &mut nested_mounts);
     let original_doc = doc.clone();

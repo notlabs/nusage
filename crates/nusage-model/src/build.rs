@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use nu_protocol::engine::{EngineState, StateWorkingSet};
-use nu_protocol::{CompareTypes, Span, Type};
+use nu_protocol::{CompareTypes, Span, SyntaxShape, Type};
 use nusage_spec::{
     Assembled, CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, ErrorSpec, Header, HeaderNode,
     InputSpec, ProviderKind, Source, SpecContext,
@@ -2886,7 +2886,22 @@ fn parse_type(ty: &NuType) -> Result<Type, String> {
 
 /// The type as Nushell's parser reads it where a parameter declares it: the syntax shape of `p: <ty>`, which is what a signature built outside Nushell, a plugin's, declares.
 /// A `path` keeps its shape here, where [`nu_type`] reads it as the `string` it carries.
-pub fn nu_shape(ty: &NuType) -> Result<nu_protocol::SyntaxShape, String> {
+pub fn nu_shape(ty: &NuType) -> Result<SyntaxShape, String> {
+    // A spec has a few types and hundreds of parameters.
+    static SHAPES: LazyLock<Mutex<HashMap<String, Result<SyntaxShape, String>>>> =
+        LazyLock::new(Mutex::default);
+    if let Some(shape) = SHAPES.lock().unwrap().get(ty.as_str()) {
+        return shape.clone();
+    }
+    let shape = parse_shape(ty);
+    let mut shapes = SHAPES.lock().unwrap();
+    shapes
+        .entry(ty.as_str().to_owned())
+        .or_insert(shape)
+        .clone()
+}
+
+fn parse_shape(ty: &NuType) -> Result<SyntaxShape, String> {
     let mut working_set = StateWorkingSet::new(&ENGINE);
     let source = format!("def __nusage_type [p: {}] {{}}", ty.as_str());
     nu_parser::parse(&mut working_set, None, source.as_bytes(), false);

@@ -175,13 +175,14 @@ pub fn flag_word(word: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-        move |offset| text[..offset.min(text.len())].matches('\n').count() + 1
-    }
-
     fn lifted(text: &str) -> (OutputArgs, String) {
         let mut doc: KdlDocument = text.parse().unwrap();
-        let found = lift(&mut doc, Path::new("spec.kdl"), &line_of(text)).unwrap();
+        let found = lift(
+            &mut doc,
+            Path::new("spec.kdl"),
+            &crate::lines::line_of(text),
+        )
+        .unwrap();
         (found, doc.to_string())
     }
 
@@ -228,13 +229,23 @@ output "text" default=#true {
             ),
         ] {
             let mut doc: KdlDocument = text.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(text)).unwrap_err();
+            let err = lift(
+                &mut doc,
+                Path::new("spec.kdl"),
+                &crate::lines::line_of(text),
+            )
+            .unwrap_err();
             assert!(err.to_string().contains(why), "{text}: {err}");
             assert_eq!(err.line, Some(1), "{text}: {err:?}");
         }
         let multiline = "output \"j\" {\n    nusage-args \"-a\"\n    nusage-args \"-b\"\n}\n";
         let mut doc: KdlDocument = multiline.parse().unwrap();
-        let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(multiline)).unwrap_err();
+        let err = lift(
+            &mut doc,
+            Path::new("spec.kdl"),
+            &crate::lines::line_of(multiline),
+        )
+        .unwrap_err();
         assert_eq!(err.line, Some(3), "{err:?}");
     }
 
