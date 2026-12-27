@@ -1,7 +1,7 @@
 //! Every fixture under `fixtures/` generates byte for byte what its `expected/<bin>.nu` says.
 //!
 //! The fixtures are the design: a hand-written target module per script, tree or spec, with the cases `fixtures/verify.nu` runs against the pinned Nushell.
-//! This test keeps the generator honest to them; `mise run //crates/nusage:verify-fixtures` keeps them honest to Nushell.
+//! This test keeps the generator honest to them; `mise run //crates:verify-fixtures` keeps them honest to Nushell.
 
 use std::fs;
 use std::path::{Path, PathBuf};

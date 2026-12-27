@@ -6,7 +6,7 @@ include = ["share/nusage.toml"]
 experimental = true
 
 [monorepo]
-config_roots = ["actions", "crates/*", "crates/nusage/fixtures", "effect", "mergiraf", "packages", "packages/*"]
+config_roots = ["actions", "crates", "effect", "mergiraf", "packages", "packages/*"]
 # Only `//:check` reads these, and CI always runs it.
 affected_ignore = [
   "./*.md",
@@ -38,9 +38,10 @@ root = "actions"
 root = "effect"
 depends_add = ["cargo:nusage"]
 
-[monorepo.projects."nu:fixtures"]
-root = "crates/nusage/fixtures"
-depends_add = ["cargo:nusage"]
+[monorepo.projects."nu:crates"]
+root = "crates"
+# Everything released: all other crates are dependencies of these.
+depends_add = ["cargo:nu_plugin_nus", "cargo:clap-usage"]
 
 [monorepo.projects."nu:mergiraf"]
 root = "mergiraf"
@@ -141,17 +142,6 @@ for plugin in (glob ("{{ config_root }}/target/install/bin/nu_plugin_*" | path e
 }
 '''
 
-# The native Cargo projects own the checks; these select them by path.
-[tasks."test:crates"]
-description = "Test the workspace's discovered Cargo crates"
-depends = ["./crates/...:test"]
-
-[tasks.clippy]
-depends = ["./crates/...:clippy"]
-
-[tasks.doc]
-depends = ["./crates/...:doc"]
-
 [tasks.lint]
 file = ".mise/tasks/lint.nu"
 cache = { enabled = true }
@@ -168,8 +158,3 @@ sources = [
   "!.ryl_cache/**",
 ]
 outputs = []
-
-# CI runs `check` once, on Linux, and this on each platform.
-[tasks."check:platform"]
-description = "The checks of nusage that each platform runs"
-depends = ["./crates/...:check:platform"]

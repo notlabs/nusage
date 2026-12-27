@@ -144,8 +144,3 @@ for patch in (glob "{{ config_root }}/patches/*.patch" | sort) {
 }
 rm -rf ($work | path dirname)
 '''
-
-# Patch application uses platform tools, so both CI platforms exercise it.
-[tasks."check:platform"]
-description = "Check that the Mergiraf patches apply on this platform"
-depends = [":check"]

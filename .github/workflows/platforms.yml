@@ -58,7 +58,7 @@ jobs:
       - shell: bash
         run: echo "::add-matcher::.github/matchers/rust.json"
       # A test runs `nu` in a directory of its own, where Mise's shims have no version for it, so
-      # the tools themselves go first on PATH. The corpus is as in `crates/nusage/mise.toml`.
+      # the tools themselves go first on PATH. The corpus is as in `crates/mise.toml`.
       - shell: bash
         run: |
           mise bin-paths >> "$GITHUB_PATH"
