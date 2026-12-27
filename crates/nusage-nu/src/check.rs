@@ -19,17 +19,23 @@ pub(crate) static ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
 });
 
 /// [`ENGINE`] with the standard library, which `nu` loads before it runs a script: without it, `use std/…` is a parse error here and not there.
-pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+/// `$nu` has no value here, so nothing that a plan says can come from this machine or process.
+pub(crate) static PLAN_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
     let mut engine_state = ENGINE.clone();
-    // `nu` knows `$nu` when it parses a script, and a constant can use it, as one in `std/util` does.
+    nu_std::load_standard_library(&mut engine_state)
+        .expect("Nushell's own standard library parses");
+    engine_state
+});
+
+/// [`PLAN_ENGINE`] with `$nu`, which `nu` knows when it parses a script: a constant can use it, as one in `std/util` does.
+pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    let mut engine_state = PLAN_ENGINE.clone();
     if let Ok((dirs, _)) =
         nu_config::resolve_paths(&nu_config::SystemEnv, &nu_config::CliOverrides::default())
     {
         engine_state.config_dirs = dirs;
     }
     engine_state.generate_nu_constant();
-    nu_std::load_standard_library(&mut engine_state)
-        .expect("Nushell's own standard library parses");
     engine_state
 });
 

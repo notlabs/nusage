@@ -21,8 +21,8 @@ use super::catalog::{
 };
 use super::{
     CalleeSource, ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic,
-    RequirementEntry, build_engine, called_script_requirements, lookup_callee_source,
-    parse_program_with_header, push_requirement, resolve_run_script,
+    RequirementEntry, build_engine, build_plan_engine, called_script_requirements,
+    lookup_callee_source, parse_program_with_header, push_requirement, resolve_run_script,
 };
 
 #[derive(Debug, Clone)]
@@ -251,6 +251,9 @@ struct PevalState {
     pruned_branches: usize,
     folded_const_calls: usize,
     statements: Vec<String>,
+    /// The variable that each name stands for after `statements`.
+    declared: HashMap<String, VarId>,
+    declared_ids: HashSet<VarId>,
     diagnostics: Vec<PlanDiagnostic>,
     flow: ControlFlow,
     /// Set when an unknown conditional branch exited early (`return`/`break`/`continue`/`error make`), so subsequent statements in the enclosing block are conditionally executed (`may`).
@@ -260,6 +263,32 @@ struct PevalState {
 }
 
 impl PevalState {
+    /// Take the statements since `start` for a block of their own, whose variables end with it.
+    fn split_block(&mut self, start: usize, outside: HashMap<String, VarId>) -> Vec<String> {
+        self.declared = outside;
+        self.statements.split_off(start)
+    }
+
+    /// A residual has the statements of a block that always runs without the block, so a variable declared in it still hides one of the same name after it.
+    fn check_hidden(&mut self, id: VarId, val: &AbsVal) {
+        if let AbsVal::Unknown(Some(text)) = val
+            && let Some(name) = text.strip_prefix('$')
+            && self.declared.get(name).is_some_and(|last| *last != id)
+            && self.declared_ids.contains(&id)
+        {
+            self.push_unsupported(format!(
+                "`${name}` is read after a block that declares another `${name}`"
+            ));
+        }
+    }
+
+    fn declare(&mut self, id: Option<VarId>, name: &str) {
+        if let Some(id) = id {
+            self.declared.insert(name.to_string(), id);
+            self.declared_ids.insert(id);
+        }
+    }
+
     fn push_unsupported(&mut self, reason: String) {
         if !reason.is_empty() && !self.unsupported_reasons.contains(&reason) {
             self.unsupported_reasons.push(reason);
@@ -397,7 +426,7 @@ pub(crate) fn partial_eval(
         {
             scope.set(param.var_id, AbsVal::Known(usage_record.clone()));
         } else {
-            bind_signature_params(&sig, args, &mut scope);
+            bind_signature_params(prog, &sig, args, &mut scope);
         }
     }
 
@@ -596,6 +625,7 @@ pub(crate) fn partial_eval(
 }
 
 fn bind_signature_params(
+    prog: &ParsedProgram<'_>,
     sig: &nu_protocol::Signature,
     args: &serde_json::Map<String, JVal>,
     scope: &mut EnvScope,
@@ -611,9 +641,11 @@ fn bind_signature_params(
             .get(key)
             .or_else(|| args.get(&alt))
             .map(jval_to_nu_value)
-            .or_else(|| p.default_value.clone())
-            .unwrap_or_else(|| Value::nothing(Span::unknown()));
-        scope.set_named(p.var_id, Some(key), AbsVal::Known(val));
+            .map_or_else(
+                || default_of(prog, p.var_id, &p.default_value, false),
+                AbsVal::Known,
+            );
+        scope.set_named(p.var_id, Some(key), val);
     }
     if let Some(rest) = &sig.rest_positional {
         let key = rest.name.as_str();
@@ -638,16 +670,29 @@ fn bind_signature_params(
             .get(key)
             .or_else(|| args.get(&alt))
             .map(jval_to_nu_value)
-            .or_else(|| f.default_value.clone())
-            .unwrap_or_else(|| {
-                if f.arg.is_none() {
-                    Value::bool(false, Span::unknown())
-                } else {
-                    Value::nothing(Span::unknown())
-                }
-            });
-        scope.set_named(f.var_id, Some(key), AbsVal::Known(val));
+            .map_or_else(
+                || default_of(prog, f.var_id, &f.default_value, f.arg.is_none()),
+                AbsVal::Known,
+            );
+        scope.set_named(f.var_id, Some(key), val);
     }
+}
+
+/// What a parameter is when a call leaves it out.
+fn default_of(
+    prog: &ParsedProgram<'_>,
+    id: Option<VarId>,
+    default: &Option<Value>,
+    switch: bool,
+) -> AbsVal {
+    if let Some(text) = id.and_then(|id| prog.open_defaults.get(&id)) {
+        return AbsVal::Unknown(Some(text.clone()));
+    }
+    AbsVal::Known(match default {
+        Some(value) => value.clone(),
+        None if switch => Value::bool(false, Span::unknown()),
+        None => Value::nothing(Span::unknown()),
+    })
 }
 
 /// Evaluate a custom `def` body block, unwrapping the `Expr::Collect` around a body that reads `$in` and binding incoming pipeline input (`$in`) into `scope`.
@@ -775,6 +820,7 @@ fn eval_block_with_input(
     // scope. Keep their order, including fallible calls with no declared effects.
     let local = !emit_stmt && block.pipelines.len() > 1;
     let start = state.statements.len();
+    let outside = state.declared.clone();
     let saved_may_exit = state.may_exit_guard.clone();
 
     for (index, pipeline) in block.pipelines.iter().enumerate() {
@@ -878,7 +924,7 @@ fn eval_block_with_input(
     }
     state.may_exit_guard = saved_may_exit;
     if local && state.statements.len() > start && state.flow.is_next() {
-        let mut pipelines = state.statements.split_off(start);
+        let mut pipelines = state.split_block(start, outside);
         if !last_emitted {
             if matches!(last, AbsVal::Unknown(None)) {
                 state.push_unsupported("the final expression has no replayable value".into());
@@ -1055,6 +1101,7 @@ fn eval_pipeline(
                             state
                                 .statements
                                 .push(format!("{name} {vn} = {}", format_binding_rhs(s)));
+                            state.declare(vid, vn);
                             emitted_binding = true;
                         }
                         if emit_stmt && had_effects && !emitted_binding && !emitted_prereq {
@@ -1395,6 +1442,7 @@ fn eval_expr(
         }
         Expr::Var(vid) => {
             if let Some(val) = scope.get(*vid) {
+                state.check_hidden(*vid, val);
                 match val {
                     AbsVal::UnboundIn => {
                         state.record_top_level_in(ctx.prog.line_of(expr.span));
@@ -1868,6 +1916,7 @@ fn materialize_mut_var(vid: VarId, scope: &mut EnvScope, state: &mut PevalState)
                 format_binding_rhs(&init.to_nu_expr())
             ));
             info.materialized = true;
+            state.declare(Some(vid), &name);
         }
         scope
             .by_id
@@ -2642,11 +2691,7 @@ fn eval_call(
                 match pos_args.get(p_idx) {
                     Some(CallPosArg::Regular(v)) => v.clone(),
                     Some(CallPosArg::Spread(_)) => AbsVal::Unknown(Some(format!("${}", p.name))),
-                    None => p
-                        .default_value
-                        .clone()
-                        .map(AbsVal::Known)
-                        .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
+                    None => default_of(ctx.prog, p.var_id, &p.default_value, false),
                 }
             };
             fn_scope.set_named(p.var_id, Some(&p.name), val);
@@ -2684,17 +2729,7 @@ fn eval_call(
             {
                 Some(Some(v)) => v.clone(),
                 Some(None) => AbsVal::Known(Value::bool(true, Span::unknown())),
-                None => f
-                    .default_value
-                    .clone()
-                    .map(AbsVal::Known)
-                    .unwrap_or_else(|| {
-                        if f.arg.is_none() {
-                            AbsVal::Known(Value::bool(false, Span::unknown()))
-                        } else {
-                            AbsVal::Known(Value::nothing(Span::unknown()))
-                        }
-                    }),
+                None => default_of(ctx.prog, f.var_id, &f.default_value, f.arg.is_none()),
             };
             fn_scope.set_named(f.var_id, Some(&f.long), val);
         }
@@ -3117,11 +3152,7 @@ fn eval_do_closure(
         } else {
             match extra_args.get(idx) {
                 Some(CallPosArg::Regular(v)) => v.clone(),
-                _ => p
-                    .default_value
-                    .clone()
-                    .map(AbsVal::Known)
-                    .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
+                _ => default_of(ctx.prog, p.var_id, &p.default_value, false),
             }
         };
         closure_scope.set_named(p.var_id, Some(&p.name), val);
@@ -3161,6 +3192,7 @@ fn eval_do_closure(
     let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
     let prev_may_exit = state.may_exit_guard.take();
     let start = state.statements.len();
+    let outside = state.declared.clone();
     let do_guard = if ignores_errors {
         Some(join_guard(guard, "do"))
     } else {
@@ -3183,7 +3215,7 @@ fn eval_do_closure(
     );
     state.may_exit_guard = prev_may_exit;
     let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-    let mut stmts = state.statements.split_off(start);
+    let mut stmts = state.split_block(start, outside);
     let produced_calls = state.calls.len() > calls_before;
 
     let final_val = match body_flow {
@@ -3330,10 +3362,11 @@ fn eval_block_id_to_text(
     let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
     let prev_may_exit = state.may_exit_guard.take();
     let start = state.statements.len();
+    let outside = state.declared.clone();
     let (val, val_emitted) = eval_block_ref(ctx, &blk, scope, pipe_in, guard, state, false, true);
     state.may_exit_guard = prev_may_exit;
     let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-    let mut stmts = state.statements.split_off(start);
+    let mut stmts = state.split_block(start, outside);
     append_block_tail(&mut stmts, val, val_emitted, &body_flow, state);
     let text = if stmts.is_empty() {
         "null".to_string()
@@ -3358,9 +3391,10 @@ fn eval_expr_to_block_text(
         _ => {
             let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
             let start = state.statements.len();
+            let outside = state.declared.clone();
             let val = eval_expr(ctx, expr, None, scope, guard, state, false);
             let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-            let mut stmts = state.statements.split_off(start);
+            let mut stmts = state.split_block(start, outside);
             append_block_tail(&mut stmts, val, false, &body_flow, state);
             let text = if stmts.is_empty() {
                 "null".to_string()
@@ -3718,6 +3752,9 @@ fn eval_destructuring(
             format_binding_rhs(&val.to_nu_expr())
         ));
         bind_residual_pattern(ctx, pat, scope);
+        for vid in pat.variables() {
+            state.declare(Some(vid), &declared_name(ctx, vid));
+        }
     }
     if keyword == "mut" {
         for vid in pat.variables() {
@@ -4557,7 +4594,7 @@ fn eval_run_child(
     emit_stmt: bool,
     state: &mut PevalState,
 ) -> RunChildOutcome {
-    let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
+    let child_engine = build_plan_engine(Some(child_path), ctx.nu_lib_dirs);
     let child_prog =
         parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_scope = EnvScope {
@@ -4588,7 +4625,7 @@ fn eval_run_child(
                 AbsVal::Known(child_usage.clone()),
             );
         } else {
-            bind_signature_params(&sig, &serde_json::Map::new(), &mut child_scope);
+            bind_signature_params(&child_prog, &sig, &serde_json::Map::new(), &mut child_scope);
         }
         if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
             child_ctx.inlining.insert(main_id);

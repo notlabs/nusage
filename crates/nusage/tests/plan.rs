@@ -767,42 +767,99 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `nu` knows `$nu` when it parses a script, so a constant can use it, as `std/util` does.
+/// `nu` knows `$nu` when it parses a script, so a constant and a default can use it, as `std/util` does.
+/// A plan has none of its values, which are those of this machine and of `nus`, and not of the run.
 #[test]
-fn a_constant_from_nu_parses_and_stays_unknown() {
+fn a_plan_keeps_what_comes_from_nu_open() {
     let dir = std::env::temp_dir().join(format!("nusage-plan-nu-const-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("host.nu"),
+        "export const exe = $nu.current-exe\nexport def show [--exe = $nu.current-exe] { print $exe }\n",
+    )
+    .unwrap();
     let script = dir.join("script.nu");
-    for (source, residual) in [
-        ("use std *\nprint ok", "print ok"),
-        // The residual can't name a constant of a module.
-        (
-            "use std/util [null_device]\n'x' | save -f $null_device",
-            "\"x\" | save --force",
-        ),
-        (
-            "const home = $nu.home-dir\nconst file = ($home | path join x)\nif $file == '/x' { rm a } else { rm b }",
-            "const file = ($home | path join \"x\")",
-        ),
-    ] {
+    let report = |source: &str| {
         std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
-        let report = plan(&script, &PlanOptions::default()).unwrap();
-        assert_eq!(
-            report.analysis.kind,
-            AnalysisKind::Closed,
-            "{source}: {:?}",
-            report.diagnostics
-        );
-        let text = &report.partial_eval.residual_script;
-        assert!(text.contains(residual), "{source}: {text}");
-        assert!(!text.contains("null_device"), "{source}: {text}");
         let out = Command::new(env!("CARGO_BIN_EXE_nus"))
             .arg("check")
             .arg(&script)
             .output()
             .unwrap();
         assert!(out.status.success(), "{source}: {out:?}");
+        plan(&script, &PlanOptions::default()).unwrap()
+    };
+    for (source, residual) in [
+        ("use std *\nprint ok", "print ok"),
+        // `nu` has this one with its `sqlite` feature.
+        ("use std-rfc/kv *\nprint ok", "print ok"),
+        (
+            "const home = $nu.home-dir\nconst file = ($home | path join x)\nif $file == '/x' { rm a } else { rm b }",
+            "const home = $nu.home-dir\nconst file = ($home | path join \"x\")\nif ($file == '/x') { rm \"a\" } else { rm \"b\" }",
+        ),
+        (
+            "def main [--exe = $nu.current-exe] { if $exe =~ 'nus$' { print is-nus } else { print is-nu } }",
+            "if (($nu.current-exe) =~ 'nus$') { print is-nus } else { print is-nu }",
+        ),
+        ("use host.nu *\nshow", "print $nu.current-exe"),
+    ] {
+        let report = report(source);
+        let text = &report.partial_eval.residual_script;
+        assert_eq!(
+            report.analysis.kind,
+            AnalysisKind::Closed,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert!(text.contains(residual), "{source}: {text}");
+    }
+    // The residual has no constant of a module, and a file that `$nu` names isn't read.
+    std::fs::write(dir.join("temp.nu"), "export def loaded [] { 1 }\n").unwrap();
+    let temp = dir.strip_prefix(std::env::temp_dir()).unwrap();
+    let by_host = format!(
+        "use ($nu.temp-dir | path join {:?}) *\nloaded",
+        temp.join("temp.nu")
+    );
+    for source in ["use host.nu [exe]\nprint $exe", by_host.as_str()] {
+        let report = report(source);
+        assert_eq!(
+            report.analysis.kind,
+            AnalysisKind::Unsupported,
+            "{source}: {}",
+            report.partial_eval.residual_script
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A residual has what `if true { … }` holds without the block, so a variable of the block would hide the one outside it.
+#[test]
+fn a_variable_hidden_by_one_of_a_block_is_not_read() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.nu");
+    let block = "let at = $nu.home-dir\nif true { let at = $nu.pid; print $at }";
+    for (source, kind) in [
+        (format!("{block}\nprint $at"), AnalysisKind::Unsupported),
+        (format!("{block}\nprint done"), AnalysisKind::Closed),
+        (
+            "let at = $nu.home-dir\nlet at = $nu.pid\nprint $at".into(),
+            AnalysisKind::Closed,
+        ),
+        (
+            "let at = $nu.home-dir\nif $at == a { let at = $nu.pid; print $at }\nprint $at".into(),
+            AnalysisKind::Closed,
+        ),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
+        let report = plan(&script, &PlanOptions::default()).unwrap();
+        assert_eq!(
+            report.analysis.kind, kind,
+            "{source}: {:?}",
+            report.analysis.unsupported_reasons
+        );
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

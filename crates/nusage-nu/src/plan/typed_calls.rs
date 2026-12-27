@@ -461,13 +461,22 @@ fn text_list<'a>(
     list.then_some(value)
 }
 
-/// Whether what is in brackets is meant as a list: it has several words, a variable, or with `literals` a word such as `true`.
-/// The rest is a pattern, as `[ab]`, `[^$]` and `[a|b]`.
+/// Whether what is in brackets is meant as a list: it has several words, a variable, a spread, or with `literals` a word such as `true`.
+/// The rest is a pattern, as `[ab]`, `[^$]`, `[$_]`, `[$a-z]` and `[a|b]`.
 fn is_list(inside: &str, literals: bool) -> bool {
     let (tokens, _) = nu_parser::lex(inside.as_bytes(), 0, b"\n\r,", &[], true);
     let variable = |word: &str| {
-        word.strip_prefix('$')
-            .is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+        // A name has no `-`.
+        word.strip_prefix('$').is_some_and(|word| {
+            let name = word
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next();
+            name.is_some_and(|name| {
+                name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                    && !name.trim_matches('_').is_empty()
+                    && !word[name.len()..].starts_with('-')
+            })
+        })
     };
     let several = tokens
         .windows(2)
@@ -475,7 +484,11 @@ fn is_list(inside: &str, literals: bool) -> bool {
     several
         || tokens.iter().any(|token| {
             let word = &inside[token.span.start..token.span.end];
-            variable(word) || (literals && matches!(word, "true" | "false" | "null"))
+            let spread = word.strip_prefix("...");
+            variable(spread.unwrap_or(word))
+                || spread.is_some_and(|list| list.starts_with('['))
+                || bracketed(word).is_some_and(|inside| is_list(inside, literals))
+                || (literals && matches!(word, "true" | "false" | "null"))
         })
 }
 

@@ -127,7 +127,10 @@ fn check_reports_a_list_that_is_text() {
         (&repo, "repo describe -m [a]b"),
         (&repo, "repo describe -m [$]"),
         (&repo, "repo describe -m [^$]"),
-        (&vcs, "vcs push [ab] [a-z][0-9] [5$] [a|b] [a,b] ...[a b]"),
+        (
+            &vcs,
+            "vcs push [ab] [a-z][0-9] [5$] [$_] [$a-z] [[:alpha:]] [a|b] [a,b] ...[a b]",
+        ),
     ] {
         let out = check_with(module, &dir, call);
         assert!(out.status.success(), "{call}: {out:?}");
@@ -147,6 +150,16 @@ fn check_reports_a_list_that_is_text() {
             &repo,
             "repo describe -m [true \"*.log\"]",
             "`repo describe` gets `[true \"*.log\"]` as one text",
+        ),
+        (
+            &repo,
+            "repo describe -m [...$typo]",
+            "`repo describe` gets `[...$typo]` as one text",
+        ),
+        (
+            &vcs,
+            "let more = [a]; vcs push [...$more]",
+            "`vcs push` gets `[...$more]` as one text",
         ),
         (
             &repo,

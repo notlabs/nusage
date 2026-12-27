@@ -16,7 +16,7 @@ use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{DeclId, Span, Value, VarId};
 use nusage_spec::EffectKind;
 
-use crate::check::{ENGINE, STD_ENGINE, host_record};
+use crate::check::{ENGINE, PLAN_ENGINE, STD_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
 
@@ -760,10 +760,12 @@ pub(crate) struct ParsedProgram<'a> {
     pub mise_header: MiseHeader,
     /// What has another value in another run or on another machine: see [`host_consts`].
     pub host_consts: BTreeSet<VarId>,
+    /// See [`open_defaults`].
+    pub open_defaults: BTreeMap<VarId, String>,
 }
 
 impl<'a> ParsedProgram<'a> {
-    /// The value of a constant, unless the script gets it from `$nu`.
+    /// The value of a constant, unless it comes from `$nu`.
     pub fn constant(&self, id: VarId) -> Option<&Value> {
         if self.host_consts.contains(&id) {
             return None;
@@ -826,8 +828,19 @@ impl<'a> ParsedProgram<'a> {
 }
 
 /// Build an `EngineState` configured with `PWD` and `NU_LIB_DIRS` for native `use` resolution.
+/// It parses as `nu` does, with the value of `$nu`.
 pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
-    let mut engine_state = STD_ENGINE.clone();
+    engine_from(&STD_ENGINE, file, nu_lib_dirs)
+}
+
+/// [`build_engine`] for evaluating a script in a plan, where `$nu` has no value: see [`PLAN_ENGINE`].
+/// A constant or a default that uses `$nu` is a parse error in it, which says nothing about the script.
+pub(crate) fn build_plan_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
+    engine_from(&PLAN_ENGINE, file, nu_lib_dirs)
+}
+
+fn engine_from(base: &EngineState, file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
+    let mut engine_state = base.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())
@@ -957,9 +970,43 @@ pub(crate) fn parse_program_with_header<'a>(
     parse_program_inner(engine_state, source, header_source, file, true)
 }
 
-/// `$nu` and the constants of the script that get their value from it, directly or through another constant.
-/// One of a module isn't in the residual script, which needs its value.
-fn host_consts(working_set: &StateWorkingSet, script: Span) -> BTreeSet<VarId> {
+/// The parameters whose default Nushell couldn't evaluate when it parsed them, with what is written there.
+/// In a plan that is a default that uses `$nu`, and the signature has none for it.
+fn open_defaults(working_set: &StateWorkingSet) -> BTreeMap<VarId, String> {
+    let mut found = BTreeMap::new();
+    for error in &working_set.parse_errors {
+        let nu_protocol::ParseError::NonConstantDefaultValue(span) = error else {
+            continue;
+        };
+        // A default follows the name and the type of its parameter, so no other variable is declared between them.
+        let declared = |id: usize| {
+            let variable = working_set.get_variable(VarId::new(id));
+            (variable.declaration_span.end <= span.start)
+                .then_some((variable.declaration_span.start, VarId::new(id)))
+        };
+        let permanent = working_set.permanent_state.num_vars();
+        let ids = permanent..permanent + working_set.delta.num_vars();
+        let Some(start) = ids
+            .clone()
+            .filter_map(declared)
+            .map(|(start, _)| start)
+            .max()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(working_set.get_span_contents(*span)).into_owned();
+        // Nushell reads a signature more than once, and each time declares its parameters.
+        for (at, id) in ids.filter_map(declared) {
+            if at == start {
+                found.insert(id, text.clone());
+            }
+        }
+    }
+    found
+}
+
+/// `$nu` and the constants that get their value from it, directly or through another constant.
+fn host_consts(working_set: &StateWorkingSet) -> BTreeSet<VarId> {
     use nu_protocol::ast::{Argument, Expr, Expression, Traverse};
     let mut constants: Vec<(VarId, Vec<VarId>)> = Vec::new();
     let elements = working_set
@@ -967,8 +1014,7 @@ fn host_consts(working_set: &StateWorkingSet, script: Span) -> BTreeSet<VarId> {
         .blocks
         .iter()
         .flat_map(|block| &block.pipelines)
-        .flat_map(|pipeline| &pipeline.elements)
-        .filter(|element| script.contains_span(element.expr.span));
+        .flat_map(|pipeline| &pipeline.elements);
     for element in elements {
         let Expr::Call(call) = &element.expr.expr else {
             continue;
@@ -1123,10 +1169,8 @@ fn parse_program_inner<'a>(
     };
 
     ParsedProgram {
-        host_consts: host_consts(
-            &working_set,
-            Span::new(base_offset, base_offset + full_source.len()),
-        ),
+        host_consts: host_consts(&working_set),
+        open_defaults: open_defaults(&working_set),
         working_set,
         usage_id,
         mise_id,
@@ -1432,7 +1476,7 @@ fn find_prelude_nus_mise_var(
 
 /// Run the full Phase A static audit + Phase B partial evaluation, tri-state `Analysis`, and residualization on a script.
 pub fn plan_script(input: &PlanInput) -> PlanReport {
-    let engine_state = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
+    let engine_state = build_plan_engine(input.file.as_deref(), &input.nu_lib_dirs);
     let header_source = input.header_source.as_deref().unwrap_or(&input.source);
     let mut program = parse_program_with_header(
         &engine_state,
@@ -1498,12 +1542,22 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     }
 
     // The parser recovers from an error, so what it made of the script is not what the author wrote.
-    let syntax_errors = check_program_syntax(
-        &program,
-        program.has_synthetic_prelude,
-        false,
-        &crate::UsageCheckFields::default(),
-    );
+    let mut syntax_errors = Vec::new();
+    let mut loads_by_host = false;
+    if !program.working_set.parse_errors.is_empty() {
+        // Without the errors that only come from `$nu` having no value in a plan.
+        let engine = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
+        let file = input.file.as_deref();
+        let parsed = parse_program_with_header(&engine, &input.source, header_source, file);
+        syntax_errors = check_program_syntax(
+            &parsed,
+            parsed.has_synthetic_prelude,
+            false,
+            &crate::UsageCheckFields::default(),
+        );
+        let files = |program: &ParsedProgram| program.working_set.files().count();
+        loads_by_host = files(&parsed) != files(&program);
+    }
     let has_syntax_errors = !syntax_errors.is_empty();
     diagnostics.extend(syntax_errors.into_iter().map(|error| PlanDiagnostic {
         level: "error".into(),
@@ -1598,6 +1652,9 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     };
     if has_syntax_errors {
         push_unsupported("the script does not parse".into());
+    }
+    if loads_by_host {
+        push_unsupported("the script imports a file whose path comes from `$nu`".into());
     }
     if program.entrypoint_decl.is_none()
         && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())

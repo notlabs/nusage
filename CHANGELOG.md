@@ -151,6 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nus plan` reports the syntax errors that `nus check` does, and `--strict` fails on them. It used to call a script with an unclosed quote pure.
 - `nus check` and `nus lsp` no longer find errors in the module of a package when the script defines a command that the module calls, such as `first`. Such a script always ran.
 - `nus check` accepts a constant that uses `$nu`, such as `const home = $nu.home-dir`, and with that `use std *`.
+- `nus plan` keeps a parameter default that uses `$nu`, instead of taking it for `null`.
+- `nus plan` no longer gives a wrong residual script when a block that always runs has a variable of the same name as one outside it. It says that the script is unsupported.
 - `nus check` reports a list that Nushell takes for text, such as `git commit --message [k $typo]` and `git add [a b]`.
 - A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
   Generate the client again to get this.

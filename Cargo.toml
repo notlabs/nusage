@@ -51,7 +51,8 @@ nu-parser = { version = "0.118.0", features = ["plugin"] }
 nu-cmd-lang = "0.118.0"
 nu-command = "0.118.0"
 nu-cmd-extra = "0.118.0"
-nu-std = "0.118.0"
+# `nu` has `std-rfc/kv`, which needs `sqlite`.
+nu-std = { version = "0.118.0", features = ["sqlite"] }
 nu-cmd-plugin = "0.118.0"
 nu-plugin-engine = "0.118.0"
 nu-utils = { version = "0.118.0", default-features = false }
