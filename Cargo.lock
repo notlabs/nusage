@@ -4033,6 +4033,7 @@ dependencies = [
  "nu-cmd-lang",
  "nu-cmd-plugin",
  "nu-command",
+ "nu-config",
  "nu-json",
  "nu-parser",
  "nu-plugin-engine",

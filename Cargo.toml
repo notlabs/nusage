@@ -46,6 +46,7 @@ indexmap = "2"
 nuon = "0.118.0"
 nu-json = "0.118.0"
 nu-protocol = { version = "0.118.0", default-features = false }
+nu-config = "0.118.0"
 nu-parser = { version = "0.118.0", features = ["plugin"] }
 nu-cmd-lang = "0.118.0"
 nu-command = "0.118.0"

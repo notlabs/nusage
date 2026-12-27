@@ -1402,9 +1402,7 @@ fn eval_expr(
                     }
                     other => other.clone(),
                 }
-            } else if *vid != nu_protocol::NU_VARIABLE_ID
-                && let Ok(val) = ctx.prog.working_set.get_constant(*vid)
-            {
+            } else if let Some(val) = ctx.prog.constant(*vid) {
                 AbsVal::Known(val.clone())
             } else {
                 let text = ctx.prog.span_text(expr.span);

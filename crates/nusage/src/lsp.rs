@@ -1399,13 +1399,10 @@ fn only_in_the_editor(document: &Document, diagnostic: &Json, encoding: Encoding
     if diagnostic["severity"] != 1 || range["start"] != end || range["end"] != end {
         return false;
     }
-    let message = diagnostic["message"].as_str().unwrap_or_default();
-    // Nushell can add what the error's label says after a colon.
-    let headline = message.split(": ").next().unwrap_or_default();
     !analysis
         .syntax_errors
         .iter()
-        .any(|err| err.message.contains(headline))
+        .any(|err| err.at_end.as_deref() == diagnostic["message"].as_str())
 }
 
 fn doc_depends_on_path(doc: &Document, analysis: &Analysis, changed_abs: &Path) -> bool {

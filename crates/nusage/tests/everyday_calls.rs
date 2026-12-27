@@ -125,7 +125,9 @@ fn check_reports_a_list_that_is_text() {
         (&repo, "repo describe -m [a, \"b ] c\", 5]"),
         (&repo, "repo describe -m \"[a $id]\""),
         (&repo, "repo describe -m [a]b"),
-        (&vcs, "vcs push [ab] [a-z][0-9] ...[a b]"),
+        (&repo, "repo describe -m [$]"),
+        (&repo, "repo describe -m [^$]"),
+        (&vcs, "vcs push [ab] [a-z][0-9] [5$] [a|b] [a,b] ...[a b]"),
     ] {
         let out = check_with(module, &dir, call);
         assert!(out.status.success(), "{call}: {out:?}");
@@ -145,6 +147,16 @@ fn check_reports_a_list_that_is_text() {
             &repo,
             "repo describe -m [true \"*.log\"]",
             "`repo describe` gets `[true \"*.log\"]` as one text",
+        ),
+        (
+            &repo,
+            "repo describe -m [true]",
+            "`repo describe` gets `[true]` as one text",
+        ),
+        (
+            &vcs,
+            "let dir = 'a'; vcs push [$dir]",
+            "`vcs push` gets `[$dir]` as one text and not as a list; write `...[$dir]` for the words in it, or quote all of it",
         ),
         (
             &vcs,

@@ -767,6 +767,46 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `nu` knows `$nu` when it parses a script, so a constant can use it, as `std/util` does.
+#[test]
+fn a_constant_from_nu_parses_and_stays_unknown() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-nu-const-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.nu");
+    for (source, residual) in [
+        ("use std *\nprint ok", "print ok"),
+        // The residual can't name a constant of a module.
+        (
+            "use std/util [null_device]\n'x' | save -f $null_device",
+            "\"x\" | save --force",
+        ),
+        (
+            "const home = $nu.home-dir\nconst file = ($home | path join x)\nif $file == '/x' { rm a } else { rm b }",
+            "const file = ($home | path join \"x\")",
+        ),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
+        let report = plan(&script, &PlanOptions::default()).unwrap();
+        assert_eq!(
+            report.analysis.kind,
+            AnalysisKind::Closed,
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        let text = &report.partial_eval.residual_script;
+        assert!(text.contains(residual), "{source}: {text}");
+        assert!(!text.contains("null_device"), "{source}: {text}");
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{source}: {out:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nushell reads on after an error, so the commands it found aren't what the script does.
 #[test]
 fn a_script_that_does_not_parse_is_an_error() {

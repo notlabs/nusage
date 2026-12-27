@@ -455,17 +455,35 @@ fn text_list<'a>(
     };
     // A list that Nushell reads as one is no word.
     let word = Word::new(prog, value)?;
-    let words = list_words(&word.text)?;
-    // One word in brackets is a pattern, as `[ab]`.
-    let pattern = operand && words < 2 && word.code.is_empty() && !word.text.contains('$');
-    (!pattern).then_some(value)
+    let inside = bracketed(&word.text)?;
+    // An operand `[true]` is the pattern that it is for the binary.
+    let list = !word.code.is_empty() || is_list(inside, !operand);
+    list.then_some(value)
 }
 
-/// How many words are between the brackets of a list, or nothing for what isn't a single list, such as `[a-z][0-9]` and `"[a b]"`.
-fn list_words(text: &str) -> Option<usize> {
+/// Whether what is in brackets is meant as a list: it has several words, a variable, or with `literals` a word such as `true`.
+/// The rest is a pattern, as `[ab]`, `[^$]` and `[a|b]`.
+fn is_list(inside: &str, literals: bool) -> bool {
+    let (tokens, _) = nu_parser::lex(inside.as_bytes(), 0, b"\n\r,", &[], true);
+    let variable = |word: &str| {
+        word.strip_prefix('$')
+            .is_some_and(|name| name.starts_with(|c: char| c.is_alphabetic() || c == '_'))
+    };
+    let several = tokens
+        .windows(2)
+        .any(|pair| inside[pair[0].span.end..pair[1].span.start].contains(char::is_whitespace));
+    several
+        || tokens.iter().any(|token| {
+            let word = &inside[token.span.start..token.span.end];
+            variable(word) || (literals && matches!(word, "true" | "false" | "null"))
+        })
+}
+
+/// What is between the brackets of one list, or nothing for other text, such as `[a-z][0-9]` and `"[a b]"`.
+fn bracketed(text: &str) -> Option<&str> {
     let inside = text.strip_prefix('[')?.strip_suffix(']')?;
-    let (tokens, error) = nu_parser::lex(inside.as_bytes(), 0, b"\n\r,", &[], true);
-    error.is_none().then_some(tokens.len())
+    let (_, error) = nu_parser::lex(inside.as_bytes(), 0, b"\n\r,", &[], true);
+    error.is_none().then_some(inside)
 }
 
 const QUOTE_ALL: &str = "quote all of it";
@@ -589,7 +607,10 @@ impl Word {
 /// The text of a word and the code in it, or nothing for what is no word.
 fn parts(value: &Expression, source: impl Fn(Span) -> String) -> Option<Vec<Part>> {
     let part = |value: &Expression| match &value.expr {
-        Expr::String(text) | Expr::GlobPattern(text, _) => Some(Part::Text(text.clone())),
+        Expr::String(text)
+        | Expr::GlobPattern(text, _)
+        | Expr::Filepath(text, _)
+        | Expr::Directory(text, _) => Some(Part::Text(text.clone())),
         _ => None,
     };
     match &value.expr {

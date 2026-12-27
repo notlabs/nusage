@@ -758,9 +758,19 @@ pub(crate) struct ParsedProgram<'a> {
     pub entrypoint_decl: Option<DeclId>,
     pub local_decls: Vec<DeclId>,
     pub mise_header: MiseHeader,
+    /// What has another value in another run or on another machine: see [`host_consts`].
+    pub host_consts: BTreeSet<VarId>,
 }
 
 impl<'a> ParsedProgram<'a> {
+    /// The value of a constant, unless the script gets it from `$nu`.
+    pub fn constant(&self, id: VarId) -> Option<&Value> {
+        if self.host_consts.contains(&id) {
+            return None;
+        }
+        self.working_set.get_constant(id).ok()
+    }
+
     /// Convert a span in the parsed source into a 1-based line number in the original script.
     pub fn line_of(&self, span: Span) -> usize {
         if span.start >= self.base_offset + self.preamble_len {
@@ -947,6 +957,64 @@ pub(crate) fn parse_program_with_header<'a>(
     parse_program_inner(engine_state, source, header_source, file, true)
 }
 
+/// `$nu` and the constants of the script that get their value from it, directly or through another constant.
+/// One of a module isn't in the residual script, which needs its value.
+fn host_consts(working_set: &StateWorkingSet, script: Span) -> BTreeSet<VarId> {
+    use nu_protocol::ast::{Argument, Expr, Expression, Traverse};
+    let mut constants: Vec<(VarId, Vec<VarId>)> = Vec::new();
+    let elements = working_set
+        .delta
+        .blocks
+        .iter()
+        .flat_map(|block| &block.pipelines)
+        .flat_map(|pipeline| &pipeline.elements)
+        .filter(|element| script.contains_span(element.expr.span));
+    for element in elements {
+        let Expr::Call(call) = &element.expr.expr else {
+            continue;
+        };
+        let mut positional = call.arguments.iter().filter_map(|arg| match arg {
+            Argument::Positional(expr) => Some(expr),
+            _ => None,
+        });
+        let (
+            Some(Expression {
+                expr: Expr::VarDecl(id),
+                ..
+            }),
+            Some(value),
+        ) = (positional.next(), positional.next())
+        else {
+            continue;
+        };
+        if working_set.get_constant(*id).is_err() {
+            continue;
+        }
+        let mut used = Vec::new();
+        value.flat_map(
+            working_set,
+            &|expr| match &expr.expr {
+                Expr::Var(id) => vec![*id],
+                _ => Vec::new(),
+            },
+            &mut used,
+        );
+        constants.push((*id, used));
+    }
+    let mut found = BTreeSet::from([nu_protocol::NU_VARIABLE_ID]);
+    loop {
+        let before = found.len();
+        for (id, used) in &constants {
+            if used.iter().any(|id| found.contains(id)) {
+                found.insert(*id);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
 /// Parse the prelude alone first, so that the modules it imports don't see the commands the script defines.
 /// Nushell declares a file's commands before it reads the file's first `use`, and a module resolves its calls among them: a script with its own `first` would change what `first` is in the module.
 /// A run gives the script to Nushell after the prelude, so there the module never sees them.
@@ -1055,6 +1123,10 @@ fn parse_program_inner<'a>(
     };
 
     ParsedProgram {
+        host_consts: host_consts(
+            &working_set,
+            Span::new(base_offset, base_offset + full_source.len()),
+        ),
         working_set,
         usage_id,
         mise_id,
@@ -1127,6 +1199,21 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
     }
 }
 
+/// The file that an error is in.
+/// One at the end of a file, where the next begins, is of the file that ends there.
+fn file_of<'a>(
+    working_set: &'a StateWorkingSet<'_>,
+    span: Span,
+) -> Option<&'a nu_protocol::engine::CachedFile> {
+    let ends_here = |file: &&nu_protocol::engine::CachedFile| {
+        span.start == span.end && !file.covered_span.is_empty() && file.covered_span.end == span.end
+    };
+    working_set
+        .files()
+        .find(ends_here)
+        .or_else(|| working_set.find_file_by_span(span))
+}
+
 fn check_program_syntax(
     prog: &ParsedProgram<'_>,
     has_synthetic_prelude: bool,
@@ -1173,7 +1260,8 @@ fn check_program_syntax(
             }
             _ => err.to_string(),
         };
-        if let Some(origin) = working_set.find_file_by_span(span)
+        let source_end = content_start + prog.orig_source.len();
+        if let Some(origin) = file_of(working_set, span)
             && origin.covered_span.start != prog.base_offset
         {
             let rel = span
@@ -1189,12 +1277,14 @@ fn check_program_syntax(
                 line: 1,
                 code: "nu_parse_error",
                 message: format!("{}:{imp_line}: {message}", origin.name),
+                at_end: Some(err.one_line_message()),
             });
         } else {
             errors.push(crate::ScriptCheckError {
                 line: prog.line_of(span),
                 code: "nu_parse_error",
                 message,
+                at_end: (span.start >= source_end).then(|| err.one_line_message()),
             });
         }
     }
@@ -1292,6 +1382,7 @@ fn check_program_syntax(
                         line,
                         code: "undeclared_usage_field",
                         message: format!("undeclared field `$usage.{col}`"),
+                        at_end: None,
                     });
                 }
             }
