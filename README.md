@@ -730,6 +730,7 @@ A task that runs the built `nus` has `//:build` in its `depends`.
 `//crates:check` runs the tests, Clippy and documentation checks of the whole Cargo workspace, each as one Cargo run, and holds `nus` to the fixtures.
 For one crate, filter the tests of that run: `mise run //crates:test -E "package(nusage-spec)"`.
 The integration tests of `nusage` are one program with a module for each file, declared in `tests/main.rs`: `mise run //crates:test -E "binary(integration) & test(plan::)"` runs those of `tests/plan.rs`.
+Test runs of all checkouts wait for each other, and one asks for every core unless it says otherwise: add `-j 4` to a run of a few tests.
 `mise run //...:check` checks every project; `//:build` installs the distributed binaries.
 
 Mr Boxington manages build targets under the ignored `.cache/mbx-targets` directory.

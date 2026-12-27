@@ -1,0 +1,3 @@
+# Checkouts share the cores for tests too: agents in several of them otherwise start a full test run each at the same time.
+[scheduler]
+tests = true
