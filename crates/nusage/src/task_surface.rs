@@ -19,13 +19,21 @@ pub(crate) struct Surface {
 }
 
 /// Declare a backing script within its owning `mod.nu` tree, preserving ancestor globals, KDL type annotations, and sibling providers.
+/// `None` for a file in the directory of a tree that is not one of its commands, such as a Bash script: it takes nothing from the tree.
 pub(crate) fn backing_declarations(
     script: &Path,
     facts: &SpecContext,
-) -> Result<(nusage_spec::Assembled, CommandPath), Diagnostic> {
+) -> Result<Option<(nusage_spec::Assembled, CommandPath)>, Diagnostic> {
     let (root, prefix) = crate::calls::place_in_tree(script)?;
+    // `version` and `version.nu` have one path, and only the second is a command.
+    if !prefix.is_root() && script.extension().is_none_or(|ext| ext != "nu") {
+        return Ok(None);
+    }
     let assembled = nusage_spec::declare_in(&root, &nusage_spec::Texts::new(), facts)?;
-    Ok((assembled, prefix))
+    Ok(assembled
+        .headers
+        .contains_key(&prefix)
+        .then_some((assembled, prefix)))
 }
 
 impl Surface {
@@ -152,7 +160,8 @@ impl Surface {
             .script
             .as_deref()
             .map(|path| backing_declarations(path, &self.facts))
-            .transpose()?;
+            .transpose()?
+            .flatten();
         let tree = TaskUsage::new(&self.task, &[])?.model(&self.facts, backing)?;
         Ok((tree, CommandPath::root()))
     }

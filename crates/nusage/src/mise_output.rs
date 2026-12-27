@@ -145,10 +145,12 @@ impl ResolvedTask {
                         || crate::calls::has_script_parent(&path) =>
                 {
                     task::supply_template(&mut facts, task, &path, &src);
-                    Some(
-                        crate::task_surface::backing_declarations(&path, &facts)
-                            .map_err(|why| why.to_string())?,
-                    )
+                    match crate::task_surface::backing_declarations(&path, &facts) {
+                        Ok(backing) => backing,
+                        // nus refuses to run a script of a tree it can't read. Any other program still runs.
+                        Err(why) if crate::calls::names_nusage(&src) => return Err(why.to_string()),
+                        Err(_) => None,
+                    }
                 }
                 _ => None,
             }

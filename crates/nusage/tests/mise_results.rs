@@ -749,6 +749,91 @@ export def count [usage] { {all: 2} }
     );
 }
 
+/// Mise's task directory can have a `mod.nu` and other programs beside its scripts.
+/// They are not commands of that tree, so neither its errors nor a file in it that can't be read changes what they return.
+#[cfg(unix)]
+#[test]
+fn a_program_beside_a_script_tree_takes_nothing_from_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let tasks = dir.join("tasks");
+    fs::create_dir(&tasks).unwrap();
+    let write = |name: &str, script: &str| {
+        let path = tasks.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let version = "#!/usr/bin/env bash\n#USAGE output \"json\" framing=\"json\" default=#true\necho '{\"version\":\"1.2\"}'\n";
+    write(
+        "mod.nu",
+        "#!/usr/bin/env nus\n#NUSAGE nusage-error \"NotFound\"\n",
+    );
+    write(
+        "show.nu",
+        "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n{_tag: \"Err\", error: {_tag: \"NotFound\", data: $usage.args.id}}\n",
+    );
+    write("version", version);
+    // This one has the path of a command in the tree.
+    write("show", version);
+    write(
+        "text",
+        "#!/usr/bin/env bash\n#USAGE arg \"[x]\"\necho plain\n",
+    );
+    // Nushell runs this one, and it declares nothing.
+    write("nu.nu", "#!/usr/bin/env nu\nprint plain\n");
+    let project = [
+        ("show", "show.nu"),
+        ("version", "version"),
+        ("twin", "show"),
+        ("text", "text"),
+        ("nu", "nu.nu"),
+    ]
+    .map(|(task, file)| format!("[tasks.{task}]\nfile = \"tasks/{file}\"\n"))
+    .concat();
+    let run = |calls: &str| -> (serde_json::Value, String) {
+        fs::write(
+            dir.join("caller.nu"),
+            format!("#!/usr/bin/env nus\n[{calls}] | to json --raw\n"),
+        )
+        .unwrap();
+        let out = caller(dir, &project).arg("caller.nu").output().unwrap();
+        assert!(out.status.success(), "{calls}: {out:?}");
+        (
+            serde_json::from_slice(&out.stdout).unwrap(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let programs = "(mise run version) (mise run twin) (mise run text) (mise run nu)";
+    let results = serde_json::json!([{"version": "1.2"}, {"version": "1.2"}, "plain", "plain"]);
+
+    let (shown, stderr) = run("(mise run show a)");
+    assert_eq!(
+        shown,
+        serde_json::json!([{"_tag": "Err", "error": {"_tag": "NotFound", "data": "a"}}]),
+        "{stderr}"
+    );
+    let (printed, stderr) = run(programs);
+    assert_eq!(printed, results, "{stderr}");
+
+    write(
+        "draft.nu",
+        "#!/usr/bin/env nus\n#USAGE arg \"[a]\"\n#NUSAGE nusage-require \"net\"\n#USAGE arg \"[b]\"\n",
+    );
+    let (printed, stderr) = run(programs);
+    assert_eq!(printed, results, "{stderr}");
+    assert!(!stderr.contains("cannot read"), "{stderr}");
+    // nus doesn't run a script of such a tree, and the call says why.
+    let (shown, stderr) = run("(try { mise run show a } catch { \"failed\" })");
+    assert_eq!(shown, serde_json::json!(["failed"]), "{stderr}");
+    assert!(
+        stderr.contains("nus: cannot read the declared result of `show`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("draft.nu"), "{stderr}");
+}
+
 /// Typed and untyped declared errors keep the same types and JSON schemas in a Mise task's model as in its script's model.
 #[cfg(unix)]
 #[test]
