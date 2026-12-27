@@ -3,8 +3,9 @@
 #USAGE output ("table<name: string, version: string>")"json" default=#true
 #NUSAGE nusage-input "json" framing="json" required=#true
 # A module changes more often than the program it types, so a package of an upstream program is
-# `<version>-<n>`: its version, and how many releases the package has had for it. A script that
-# comes with its module has one version for both, and is released once for each.
+# `<version>-<n>`: its version, and how many releases the package has had for it. That goes for
+# one that leaves the program to its users too, and so has none. A script that comes with its
+# module has one version for both, and is released once for each.
 let releases = $in | flatten
 
 let found = ls */dist/upload/release.toml | get name | each {|manifest|
@@ -12,7 +13,7 @@ let found = ls */dist/upload/release.toml | get name | each {|manifest|
     let name = $manifest | path split | first
     let package = open $manifest
     let tag = $"($name)-v($package.version)"
-    if ($package.artifact | all {|archive| "url" not-in $archive }) {
+    if "bin" in $package and ($package.artifact | all {|archive| "url" not-in $archive }) {
         if $tag in $releases.tag_name { null } else { {name: $name, version: $package.version} }
     } else {
         let last = $releases

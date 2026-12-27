@@ -465,6 +465,8 @@ Call them as you would call the CLI:
 
 - Give a repeatable flag one list.
   Nushell keeps only the last value of a flag given twice, which `nus check` reports.
+- A flag whose value is optional takes `true` for no value: `git push --force-with-lease true origin`.
+  Without it, Nushell takes `origin` for the value. `nus check` reports that when the CLI itself needs a `=`, and such a flag given twice.
 - When several commands claim an alias, Usage's rule decides: a command's name first, then the first command that declares the alias.
 - Only a CLI with subcommands passes unknown words on. Its text output isn't decoded.
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
@@ -503,10 +505,39 @@ A package of an upstream program has versions such as `0.48.0-2`, the second rel
 With `prerelease = true`, `0.48.0` is the newest of them.
 Without `minimum_release_age = "0s"`, Mise passes over releases from the last 24 hours.
 
+The package of Git has the module alone, and types the `git` that is already on `PATH`.
+Mise warns when that is older than 2.36.
+
+```toml
+[tools]
+"packslip:github.com/notlabs/nusage/git" = { version = "2.56", prerelease = true, minimum_release_age = "0s" }
+```
+
+`ls-remote`, `log`, `status`, `diff`, `branch`, `tag`, `for-each-ref`, `ls-tree`, `worktree list`, `stash list` and `config list` return tables, and `ls-files` a list of paths.
+`config list` needs Git 2.46.
+`git ls-remote --tags --refs upstream | get name` is a list of the tags in a remote.
+Other commands return their text, and most still have their options checked.
+
+- An option that prints something else, such as `git log --oneline`, needs `^git`. So does a command from outside Git, such as `^git lfs`. `nus check` reports both.
+- An option before the command, as in `git -C dir status`, gets you the text. Use `cd` first to get the table.
+- Nushell drops a bare `--`, so quote it: `git log "--" README.md`. Without the quotes, `git checkout -- main` switches to a branch named `main`.
+- Nushell expands an unquoted pattern among the operands, as in `git add *.md`, and one in an interpolated string too. Write `git add ($"($dir)/*.md")` to leave the pattern to Git.
+- An option's value goes to Git as you wrote it, such as the pattern in `--exclude *.log`. That goes for `~` too: write `--file $"($nu.home-dir)/message"`. Quote a value that is `true`, `false` or `null`, in a list too. A count is a number, so `1_000` is 1000.
+- Quotes inside a word stay in it, and what is in parentheses there runs. Write `--message "fix:a (b)"` for `--message fix:"a (b)"`.
+- Nushell counts a switch once, so `git clean -ff` needs `^git`.
+- Options reach Git before the operands, in the order that Git lists them. Where another order matters, as in `git grep --not -e a`, use `^git`.
+- A name or message that isn't UTF-8 has `�` for the bytes that aren't.
+
+`nus check` reports the unquoted `--`, the interpolated pattern, the `~/` in an option's value, the quotes inside a word and the repeated switch. Run it on a script before you use it.
+
+Mise runs the `choices run=…` of a task before it puts the project's tools on `PATH`.
+Start such a command with `mise exec --`, as in `choices run="mise exec -- nus tags.nu"`.
+
 `nus` finds a module by its command.
 It looks along `PATH`, passing over Mise's shims and wrappers and scripts whose first line names `nus` as the interpreter.
 If the first program left is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
 Any other program, including a `nu` or `sh` script, hides the package's module.
+A package without a program types whichever one of that name is on `PATH`, unless another package has both.
 `NUS_MODULES` names a module by its path and comes before the installed ones, for example to try one that isn't released: `$env.NUS_MODULES = "{jj: '/path/to/jj.nu'}"`.
 
 Suppose the package's `greet hello [sun moon]` runs `^greet 'sun,moon'` and returns a record with a `message` field.
@@ -523,7 +554,7 @@ $"wrapped ($reply.message)"
 ```
 
 The folders in `packages/` are the packages of this repository.
-To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.
+To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and one of three things: a script, the repository that releases the program, or the version that a program its users already have must be.
 `mise run //packages/jj:pack` writes to `packages/jj/dist` what would be released.
 Every day `.github/workflows/packages.yml` packs each for the newest release of its program, and releases those that changed.
 

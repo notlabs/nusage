@@ -22,7 +22,11 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// `nus check` on a script that loads the fixture's module and makes one call.
 fn check(dir: &Path, call: &str) -> Output {
-    let module = nusage_nu::word(&fixture().join("expected/repo.nu").to_string_lossy());
+    check_with(&fixture().join("expected/repo.nu"), dir, call)
+}
+
+fn check_with(module: &Path, dir: &Path, call: &str) -> Output {
+    let module = nusage_nu::word(&module.to_string_lossy());
     let script = dir.join("script.nu");
     fs::write(&script, format!("use {module} *\n{call}\n")).unwrap();
     Command::new(env!("CARGO_BIN_EXE_nus"))
@@ -103,6 +107,190 @@ fn check_reports_what_a_shell_would_hand_to_the_binary() {
         assert!(!out.status.success(), "{call} passed");
         assert!(stderr.contains(finding), "{call}: {stderr}");
         assert!(stderr.contains("line 2"), "{call}: {stderr}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Nushell takes these words for something else than the binary would, without a word about it.
+#[test]
+fn check_reports_what_nushell_would_change() {
+    let dir = temp_dir("changes");
+    let module = fixture().join("../binary-args/expected/vcs.nu");
+    for call in [
+        "vcs push --force-with-lease=main origin",
+        "vcs push --force-with-lease true origin",
+        "let lease = 'main'; vcs push --force-with-lease=$lease origin",
+        "vcs push --force-with-lease null origin",
+        // Named in the help of a flag with an optional value.
+        "vcs push --port 5 origin",
+        "vcs push --port \"~/a\" ~/a ~",
+        "let dir = 'a'; vcs push $\"($dir)/b\" ($\"($dir)/*\") *.md \"*.md\" true",
+        // The binary takes the next word too.
+        "vcs push --sign key origin",
+        "vcs push origin \"--\" main",
+        "vcs push --port \"a 'b'\" 'a \"b\"' r#'a \"b\"'# `a b` $\"it's\"",
+        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\" \"a\"\"b\"]",
+        "let dir = 'a'; vcs push --port=$\"it's \\\"($dir | str replace \"a\" \"b\")\\\"\"",
+        "vcs push --port=$'a \"b\"'",
+        // `^vcs` expands the pattern too.
+        "let dir = 'a'; vcs push b/($dir)-*.md ~/($dir)/*.md",
+        // The only quotes are in the code.
+        "'a' | each { vcs push --port b($in | str replace \"a\" \"b\") c/($in | str join \",\") }",
+        "'a' | each { vcs push --port ($in)\" b\" }",
+        "let dir = 'a'; vcs push --port b:($dir | split row ')' | str join '')",
+        "vcs push --port=r#'a \"b\"'#",
+        "vcs push origin -f # -- not a word of the call",
+    ] {
+        let out = check_with(&module, &dir, call);
+        assert!(out.status.success(), "{call}: {out:?}");
+    }
+    for (call, finding) in [
+        (
+            "vcs push --force-with-lease origin",
+            "`vcs push` takes `origin` for the value of `--force-with-lease`; write `--force-with-lease=origin` if it is, and `--force-with-lease true origin` if not",
+        ),
+        (
+            "let fork = 'fork'; vcs push --force-with-lease $fork",
+            "write `--force-with-lease=$fork` if it is, and `--force-with-lease true $fork` if not",
+        ),
+        (
+            "vcs push --force-with-lease=a --force-with-lease=b origin",
+            "`vcs push` has `--force-with-lease` more than once, and Nushell keeps only the last; call the binary: `^vcs push`",
+        ),
+        (
+            "let dir = 'a'; vcs push $\"($dir)/*\"",
+            "Nushell expands the pattern in `$\"($dir)/*\"` for `vcs push`; write `($\"($dir)/*\")` to pass it as it is",
+        ),
+        (
+            "let dir = 'a'; vcs push ...[b $\"($dir)/*\"]",
+            "Nushell expands the pattern in `$\"($dir)/*\"` for `vcs push`",
+        ),
+        (
+            "let dir = 'a'; vcs push ($dir)/*.md",
+            "Nushell expands the pattern in `($dir)/*.md` for `vcs push`; write `($\"($dir)/*.md\")` to pass it as it is",
+        ),
+        (
+            "vcs push --port ~/a origin",
+            "`vcs push` gets the `~` of `--port ~/a` as it is written; write `$\"($nu.home-dir)/a\"` for the home directory, or quote it",
+        ),
+        (
+            "vcs push ...[a ...[$\"($env.PWD)/*\"]]",
+            "Nushell expands the pattern in `$\"($env.PWD)/*\"` for `vcs push`",
+        ),
+        (
+            "vcs push --port `~/a b` origin",
+            "`vcs push` gets the `~` of `--port `~/a b`` as it is written; write `$\"($nu.home-dir)/a b\"` for the home directory",
+        ),
+        (
+            "vcs push --port ~/\"a b\" origin",
+            "write `$\"($nu.home-dir)/a b\"` for the home directory",
+        ),
+        (
+            "vcs push --port=fix:\"a b\" origin",
+            "`vcs push` gets the quotes inside `fix:\"a b\"` as they are written; write `\"fix:a b\"`",
+        ),
+        (
+            "vcs push --port a\"\\\"b\\\"\"'c d' origin",
+            "as they are written; write `\"a\\\"b\\\"c d\"`",
+        ),
+        (
+            "vcs push origin dir/`a b`/*.md",
+            "write `(\"dir/a b/*.md\" | into glob)`",
+        ),
+        ("vcs push a~/'b c'", "write `\"a~/b c\"`"),
+        (
+            "vcs push --port fix:\"a (1 + 1)\" origin",
+            "`vcs push` gets the quotes inside `fix:\"a (1 + 1)\"` as they are written; write `\"fix:a (1 + 1)\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push x($dir)\"b c\"",
+            "write `$\"x($dir)b c\"`",
+        ),
+        (
+            "vcs push \"a b\"/*.md",
+            "gets the quotes inside `\"a b\"/*.md` as they are written; write `(\"a b/*.md\" | into glob)`",
+        ),
+        ("vcs push \"v\"1.0", "write `\"v1.0\"`"),
+        // Code that is right only with the variables and commands of the script.
+        (
+            "let n = 2; vcs push --port a($n..5 | length)\" (b)\"",
+            "write `$\"a($n..5 | length) \\(b)\"`",
+        ),
+        (
+            "def \"str slug\" [] { }; vcs push \"v\"('a' | str slug)",
+            "write `$\"v('a' | str slug)\"`",
+        ),
+        (
+            "def fill [w: string] { }; vcs push (fill 'w')/*.md",
+            "write `($\"(fill 'w')/*.md\")` to pass it as it is",
+        ),
+        (
+            "let n = 2; vcs push --port ~/($n..5 | length)",
+            "write `$\"($nu.home-dir)/($n..5 | length)\"` for the home directory",
+        ),
+        (
+            "'a' | each { vcs push --port b:($in)\" c\" }",
+            "write `$\"b:($in) c\"`",
+        ),
+        ("'a' | each { vcs push \"b\"($in) }", "write `$\"b($in)\"`"),
+        (
+            "let dir = 'a'; vcs push --port x($dir | split row ')' | str join '')' y'",
+            "write `$\"x($dir | split row ')' | str join '') y\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push ...[?($dir)\"b c\"]",
+            "write `($\"?($dir)\\\"b c\\\"\")` to pass it as it is",
+        ),
+        (
+            "vcs push --port ~/x\"\\d\"",
+            "gets the `~` of `--port ~/x\"\\d\"` as it is written; quote all of it",
+        ),
+        // `^vcs` would not run with that escape.
+        (
+            "vcs push --port \"a\" x\"\\d (1 + 1)\"",
+            "gets the quotes inside `x\"\\d (1 + 1)\"` as they are written; quote all of it",
+        ),
+        ("vcs push ...[a \"v\"/*]", "write `(\"v/*\" | into glob)`"),
+        ("vcs push 'v'(1 + 1)", "write `$\"v(1 + 1)\"`"),
+        ("vcs push --port `a b`/c", "write `\"a b/c\"`"),
+        (
+            "let dir = 'a'; vcs push --port=($dir)\": b\"",
+            "write `$\"($dir): b\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push --port=$\"($dir)\"/\"a b\"",
+            "write `$\"($dir)/a b\"`",
+        ),
+        ("vcs push refs/\"*\"", "write `(\"refs/*\" | into glob)`"),
+        (
+            "let dir = 'a'; vcs push ($dir)/\"a b\"/*.md",
+            "write `($\"($dir)/\\\"a b\\\"/*.md\")` to pass it as it is",
+        ),
+        ("vcs push ~/'b c'", "write `$\"($nu.home-dir)/b c\"`"),
+        (
+            "vcs push origin -- main",
+            "Nushell drops the `--` of `vcs push`; write `\"--\"` to pass it on",
+        ),
+        (
+            "vcs push -ff origin",
+            "`vcs push` has `--force` more than once, and Nushell counts it once; call the binary: `^vcs push`",
+        ),
+    ] {
+        let out = check_with(&module, &dir, call);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call} passed");
+        assert!(stderr.contains(finding), "{call}: {stderr}");
+    }
+    // A word without its end takes in the next one, so only that is reported.
+    for call in [
+        "let dir = 'a'; print (vcs push b/($dir)[ c)",
+        "print (vcs push --port ~/x[ c)",
+        "vcs push it's",
+    ] {
+        let out = check_with(&module, &dir, call);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call} passed");
+        assert!(!stderr.contains("`vcs push`"), "{call}: {stderr}");
     }
     fs::remove_dir_all(dir).unwrap();
 }

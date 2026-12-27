@@ -2,6 +2,7 @@
 //!
 //! A Packslip release declares a Nushell module as a resource of the kind `nu-module`, named by the first word of its commands, beside the program of that name.
 //! Mise puts the program on PATH in the package's own `.mise-bins`, and keeps the release's manifest and files beside that directory.
+//! A release can also have a module without a program, for one that its users have anyway, such as `git`: Mise then puts the install itself on PATH, and the module types whichever `git` PATH runs.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -21,6 +22,7 @@ const ASSETS: &str = ".mise-packslip/assets";
 
 /// The modules of the packages on `path`, by their first word, passing over wrappers.
 /// A module that its release declares and the install does not have is among them, for its caller to report.
+/// One that comes with its program is preferred to one that comes without.
 pub fn modules(path: &str) -> BTreeMap<String, String> {
     let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
     let mut found = BTreeMap::new();
@@ -45,7 +47,25 @@ pub fn modules(path: &str) -> BTreeMap<String, String> {
             }
         }
     }
+    for root in dirs.iter().filter(|dir| installed(dir)) {
+        for (word, file) in declared(root) {
+            if !found.contains_key(&word) && dirs.iter().any(|dir| program_in(dir, &word).is_some())
+            {
+                found.insert(word, file.to_string_lossy().into_owned());
+            }
+        }
+    }
     found
+}
+
+/// Whether a directory on PATH can be an install that Mise put there itself, by its name alone as above.
+/// Mise keeps installs in `installs`, or where the user says, in a directory named by the backend.
+fn installed(dir: &Path) -> bool {
+    dir.file_name() != Some(OsStr::new(BINS))
+        && dir.components().any(|part| {
+            part.as_os_str() == "installs"
+                || part.as_os_str().to_string_lossy().starts_with("packslip-")
+        })
 }
 
 /// The modules that the release installed at `root` declares, and the file of each.
@@ -244,6 +264,45 @@ mod tests {
             assert!(modules(&joined(&[&wrapper, &other, &bins])).is_empty());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_release_without_a_program_types_the_one_on_path() {
+        let dir = scratch("programless");
+        let resources = json!([{"kind": KIND, "name": "greet", "archive": "greet.nu"}]);
+        let manifest = json!({"predicate": {"version": "1.0.0", "resources": resources}});
+        let programless = |root: PathBuf| {
+            write(&root.join(MANIFEST), &manifest.to_string());
+            write(&root.join("greet.nu"), "");
+            root
+        };
+        let root = programless(dir.join("installs/packslip-greet/1.0.0"));
+        let module = root.join("greet.nu").to_string_lossy().into_owned();
+        // The module describes no program when PATH has none.
+        assert!(modules(&joined(&[&root])).is_empty());
+        // Any program will do, wherever it is on PATH.
+        let bin = dir.join("bin");
+        program(&bin.join("greet"));
+        assert_eq!(modules(&joined(&[&root, &bin]))["greet"], module);
+        assert_eq!(modules(&joined(&[&bin, &root]))["greet"], module);
+        // A package that has the program too describes that one.
+        let whole = install(
+            &dir.join("whole"),
+            json!([{"kind": KIND, "name": "greet", "asset": "greet.nu"}]),
+        );
+        let own = dir.join("whole").join(ASSETS).join("greet.nu");
+        assert_eq!(
+            modules(&joined(&[&root, &whole]))["greet"],
+            own.to_string_lossy()
+        );
+        // Not when another program comes before its own.
+        assert_eq!(modules(&joined(&[&bin, &whole, &root]))["greet"], module);
+        // Wherever the user has Mise keep its installs, and nowhere else.
+        let moved = programless(dir.join("tools/packslip-greet/1.0.0"));
+        assert_eq!(modules(&joined(&[&moved, &bin])).len(), 1);
+        let copy = programless(dir.join("copy"));
+        assert!(modules(&joined(&[&copy, &bin])).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

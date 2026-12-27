@@ -1,0 +1,6 @@
+# `false` is a value like others: `--sign false` is not the absence of `--sign`.
+{
+    cmd: [push],
+    invoke: "vcs push https://example.com//vcs main --force-with-lease main --abbrev 7 --sign false",
+    argv: [push, "--force-with-lease=main", "--abbrev=7", --sign, "false", "https://example.com//vcs", main],
+}

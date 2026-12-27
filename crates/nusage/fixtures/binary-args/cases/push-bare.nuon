@@ -1,0 +1,6 @@
+# `true` is the flag without its value, also where the value would be a number or in the same word.
+{
+    cmd: [push],
+    invoke: "vcs push origin --force-with-lease true --abbrev true --sign true",
+    argv: [push, --force-with-lease, --abbrev, --sign, origin],
+}

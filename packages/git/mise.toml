@@ -1,0 +1,41 @@
+# git with typed commands: `git ls-remote --tags` is a table. The module is generated from the
+# options that Git prints, and the overlay here says what the listing commands return.
+#
+# The program is the user's own, and here the one on PATH: the runner's, which GitHub keeps new.
+# It can't be one of `[tools]`. Mise calls `git` itself, and a shim of that name, which Mise makes
+# for each Git it installs, has it start itself without end, in every folder.
+[_.nusage.project]
+depends_add = []
+
+[task_config]
+cache = { enabled = true }
+
+[tasks.spec]
+description = "Write Git's Usage spec from the options that its commands print"
+run = "mkdir -p dist && nus spec.nu --out dist/git.usage.kdl"
+# Another Git is another spec.
+cache = { enabled = false }
+
+[tasks.module]
+description = "Generate Git's typed commands"
+depends = [":spec"]
+run = "nus generate --overlay typed.overlay.kdl dist/git.usage.kdl > dist/git.nu"
+sources = ["*.kdl", "dist/git.usage.kdl", "../../target/install/bin/nus"]
+outputs = ["dist/git.nu"]
+
+# `worktree list -z` is the newest option that a typed command passes. `config list` is itself newer.
+[tasks.pack]
+description = "Pack the module, for the Git that its users have"
+depends = [":module"]
+run = "nus ../pack.nu dist/git.nu --version $(git version | cut -d ' ' -f 3) --requires 2.36"
+cache = { enabled = false }
+
+[tasks.test]
+description = "Call the typed commands of this Git in a repository"
+depends = [":module"]
+file = "test.nu"
+sources = ["test.nu", "dist/git.usage.kdl", "dist/git.nu", "../../target/install/bin/nus"]
+outputs = []
+
+[tasks.check]
+depends = [":test"]

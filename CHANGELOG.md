@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Set `nusage_prerelease = "true"` in the `[vars]` of a Mise config that includes `share/nusage.toml` to install `-dev` prereleases too.
 - Check and run scripts that load a plugin with `plugin use`.
 - Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
+- Get tables from `git log`, `git status`, `git ls-remote --tags` and other listing commands of Git with the package `packslip:github.com/notlabs/nusage/git`. It uses the Git you have.
+- A package can have a module without a program, for one that its users already have.
 
 ### Changed
 
@@ -43,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Generated modules have to be written again to get these changes. `nus check <spec> <module>` reports a module without its aliases.
 - A missing mount output in `nus explain` now produces a pending diagnostic. Check `valid` in the report before using the binding.
 - `--capability env:NAME` in `nus plan` also supplies a requirement with another name and `env="NAME"`. Two requirements with the same name and different variables are listed separately.
+- A flag of a generated CLI command whose value is optional takes `true` for no value, as in `git push --force-with-lease true`. Generate the module again to get this.
+- `nus check` reports six more calls of a generated CLI command that Nushell reads differently than the CLI: a bare `--`, a pattern in an interpolated operand such as `$"($dir)/*.md"`, an unquoted `~` in an option's value, quotes inside a word, a switch or a flag with an optional value given twice, and a word after a flag whose optional value needs a `=`. The `--`, the pattern, the `~`, the quotes and the repeated switch are reported for a CLI whose flags go before its operands, such as Git.
+- An operand of a generated CLI command that its spec types as `glob` expands an unquoted `~` or `*.md`, as a call of the CLI itself does. Quote it to pass it as it is. Generate the module again to get this.
 - Built-in `nus` commands and aliases take precedence over local filenames. Use an explicit path to run a script with the same name.
 - **Breaking:** a script no longer runs when the `env=` of a flag or argument names a secret, as other users of the machine can list its value. Remove the `env=` and read the variable from `$env`. A secret is a key in `#MISE secrets=[…]`, an `#MISE env=` value that Mise redacts, or the variable of a `nusage-require` with `secret=#true`.
 - `nus mcp`, `nus rpc` and `nus ws` send a request straight to a bridge that is already running, instead of checking Pitchfork and the bridge first. If the bridge is gone, a new one starts and gets the request. A tool call, message or other request that may already have run is reported as failed and is never sent twice.

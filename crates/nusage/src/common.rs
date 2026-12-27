@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use nusage_model::{Command, CommandTree, Completer, Param, ParamKind};
+use nusage_model::{Command, CommandTree, Completer, Param, ParamKind, ParamUsage};
 use nusage_nu::{
     Attr, CommandName, Completer as NuCompleter, Expr, FlagName, Ident, Infix, Item,
     Param as NuParam, Stmt, SyntaxError, Type, Value, can_alias,
@@ -138,6 +138,12 @@ pub fn usage_attrs(command: &Command) -> Result<Vec<Attr>, SyntaxError> {
     Ok(attrs)
 }
 
+/// Whether the binary takes the flag with a value or without one, such as `--color[=<when>]`.
+pub(crate) fn value_optional(param: &Param) -> bool {
+    param.ty.as_str() != "bool"
+        && matches!(&param.usage, Some(ParamUsage::Flag(flag)) if flag.value_optional)
+}
+
 /// A model parameter as Nushell parameters: the parameter itself, then the switch that negates it when usage declares one.
 pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxError> {
     let completer = match &param.completer {
@@ -183,6 +189,19 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
             default: None,
             completer: None,
             doc,
+        },
+        // A flag of a Nushell command always takes a value or never does: `--color always` gives
+        // one, and `--color true` stands for the binary's bare `--color`.
+        ParamKind::Valued if target == Target::Binary && value_optional(param) => NuParam::Flag {
+            long: flag_name(param)?,
+            short: param.short,
+            ty: Some(Type::new(format!("oneof<bool, {}>", param.ty.as_str()))?),
+            default,
+            completer,
+            doc: Some(match doc {
+                Some(doc) => format!("{doc} (`true` for no value)"),
+                None => "`true` for no value".to_string(),
+            }),
         },
         // Nushell rejects `--flag: bool` ("Type annotations are not allowed for boolean
         // switches"); a valued boolean flag (`flag (bool)"--active <active>"`) uses
