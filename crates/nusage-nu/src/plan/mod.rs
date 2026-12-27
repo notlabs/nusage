@@ -987,10 +987,12 @@ fn parse_program_inner<'a>(
         }
     }
 
-    // Nushell calls the `main` in scope at the end of the script, not one in a module of the script.
-    let entrypoint_decl = working_set
-        .find_decl(b"main")
-        .filter(|id| local_decls.contains(id));
+    // `run` finds `main` this way, and `nus` runs a script with `run`.
+    let main = nu_parser::find_main_block_id_in_script(&working_set, &root_block);
+    let entrypoint_decl = main.and_then(|main| {
+        let mut own = local_decls.iter().copied();
+        own.find(|id| working_set.get_decl(*id).block_id() == Some(main))
+    });
     let entrypoint_name = if entrypoint_decl.is_some() {
         "main".to_string()
     } else {
@@ -1274,12 +1276,23 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         header_source,
         input.file.as_deref(),
     );
-    if let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref()) {
+    // A script in a command tree can name `nu` in its shebang. Then nothing says that `nus` runs it.
+    let by_nus = nusage_spec::names_nusage(header_source)
+        || (input.invocation.is_some() && !header_source.starts_with("#!"));
+    let mut external_main = false;
+    let handler = input.invocation.as_ref().and_then(|i| i.handler.as_deref());
+    if let Some(name) = handler.filter(|name| *name != "main") {
         program.entrypoint_decl = program
             .working_set
-            .find_decl(handler.as_bytes())
+            .find_decl(name.as_bytes())
             .filter(|id| program.local_decls.contains(id));
-        program.entrypoint_name = handler.clone();
+        program.entrypoint_name = name.into();
+    } else if !by_nus {
+        // `nu` calls the `main` that is in scope at the end of the script.
+        let main = program.working_set.find_decl(b"main");
+        program.entrypoint_decl = main.filter(|id| program.local_decls.contains(id));
+        external_main = main.is_some() && program.entrypoint_decl.is_none();
+        program.entrypoint_name = main.map_or("<script>", |_| "main").into();
     }
     let workspace_root = input
         .workspace_root
@@ -1310,7 +1323,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             &workspace_root,
             &input.nu_lib_dirs,
             &input.callee_sources,
-            input.invocation.is_some() || nusage_spec::names_nusage(header_source),
+            by_nus,
         );
 
     for req in &declared_reqs {
@@ -1402,8 +1415,11 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             "the script needs values of `$nu` to parse, which a plan doesn't know".into(),
         );
     }
+    if external_main {
+        push_unsupported("the `main` that `nu` calls is not a `def` of the script".into());
+    }
     if program.entrypoint_decl.is_none()
-        && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())
+        && let Some(handler) = handler
     {
         push_unsupported(format!("cannot resolve selected handler `{handler}`"));
     }

@@ -38,9 +38,12 @@ A plan covers the part of a script that its runner executes.
 
 | Run as | What runs |
 | --- | --- |
-| `nus script.nu`, or `run script.nu` in Nu | `main` alone, or the top level if there is no `main` |
+| `nus script.nu`, or `run script.nu` in Nu | `main` alone, or the top level if `run` finds no `main` |
 | `nus script.nu show`, with a `show` handler | the script's `export-env`, then `show` |
-| `nu script.nu` | the top level, then `main` |
+| `nu script.nu` | the top level, then `main` or a `main show` that the arguments select |
+
+`run` finds no `main` if the top level starts a pipeline with `$in`.
+The plan asks Nushell's parser which of the two it is.
 
 ## Closed is not harmless
 

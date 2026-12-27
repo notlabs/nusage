@@ -188,7 +188,7 @@ pub(crate) fn analyze_static(
         at_entrypoint_pipeline_head: false,
     };
     match prog.entrypoint_decl {
-        // `nus` runs a script with `run`, which calls `main` alone.
+        // `nus` runs a script with `run`, which calls a `main` that it finds alone.
         Some(_) if by_nus && prog.entrypoint_name == "main" => {}
         // It imports any other handler, and an import runs the `export-env` of the script.
         Some(_) if by_nus => walk_own_export_env(&mut ctx, &mut state),
@@ -200,6 +200,17 @@ pub(crate) fn analyze_static(
     {
         ctx.visiting.insert(main_id);
         walk_entrypoint_block(&mut ctx, bid, None, &mut state);
+        // `nu script.nu show` calls `main show` in place of `main`.
+        for &decl_id in prog.local_decls.iter().filter(|_| !by_nus) {
+            let decl = prog.working_set.get_decl(decl_id);
+            let name = decl.name();
+            if name.starts_with("main ")
+                && prog.working_set.find_decl(name.as_bytes()) == Some(decl_id)
+                && let Some(bid) = decl.block_id()
+            {
+                walk_block(&mut ctx, bid, Some(name), &mut state);
+            }
+        }
     }
 
     let all_effects: Vec<(EffectKind, &str)> = state
@@ -1534,6 +1545,39 @@ mod tests {
         let inline =
             "#!/usr/bin/env nus\nmodule tool { export def main [] { touch y } }\nuse tool\nrm x\n";
         assert_eq!(plan(inline, None), ["must rm workspace"]);
+        // `run` finds no `main` in a script that reads `$in` at its top level, and finds a hidden one.
+        let reads_in = "#!/usr/bin/env nus\nlet data = $in\nrm x\ndef main [] { touch y }\n";
+        assert_eq!(plan(reads_in, None), ["must rm workspace"]);
+        let hidden = "#!/usr/bin/env nus\ndef main [] { touch y }\nhide main\nrm x\n";
+        assert_eq!(plan(hidden, None), ["must touch workspace"]);
+    }
+
+    #[test]
+    fn a_plan_covers_all_that_nu_can_run_of_a_script() {
+        let script =
+            "#!/usr/bin/env nu\nrm x\ndef main [] { touch y }\ndef \"main show\" [] { mkdir z }\n";
+        let expected = [
+            "must rm workspace",
+            "must touch workspace",
+            "may mkdir workspace",
+        ];
+        assert_eq!(effects(&report(script)), expected);
+        // A command tree can hold a script that `nu` runs.
+        let in_tree = plan_script(&PlanInput {
+            source: script.into(),
+            invocation: Some(super::super::Invocation {
+                handler: None,
+                input: None,
+                requirements: Vec::new(),
+            }),
+            workspace_root: Some("/repo".into()),
+            ..PlanInput::default()
+        });
+        assert_eq!(effects(&in_tree), expected);
+        let hidden = report("rm x\ndef main [] { touch y }\nhide main");
+        assert_eq!(effects(&hidden), ["must rm workspace"]);
+        let alias = report("def main [] { rm x }\nalias main = ls");
+        assert_eq!(alias.analysis.kind, AnalysisKind::Unsupported);
     }
 
     #[test]

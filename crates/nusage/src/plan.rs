@@ -806,6 +806,16 @@ pub(crate) fn plan_with_draft_in(
             }
         }
     } else {
+        if let Some(script) = &script_opt
+            && !cli_args.is_empty()
+            && crate::calls::is_standalone(script, &source, &Texts::new())
+            && nusage_spec::declares_usage(script, &source, &Texts::new())
+        {
+            external_unsupported.push(
+                "the arguments can select a command, but a plan only reads them for a script with a `nus` shebang"
+                    .into(),
+            );
+        }
         empty_usage_bindings()
     };
 
