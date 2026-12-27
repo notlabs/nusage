@@ -281,6 +281,16 @@ fn check_reports_what_nushell_would_change() {
         assert!(!out.status.success(), "{call} passed");
         assert!(stderr.contains(finding), "{call}: {stderr}");
     }
+    // A word without its end takes in the next one, so only that is reported.
+    for call in [
+        "let dir = 'a'; print (vcs push b/($dir)[ c)",
+        "vcs push it's",
+    ] {
+        let out = check_with(&module, &dir, call);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call} passed");
+        assert!(!stderr.contains("`vcs push`"), "{call}: {stderr}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

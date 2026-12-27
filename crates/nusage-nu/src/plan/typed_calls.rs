@@ -250,7 +250,7 @@ fn words(value: &Expression) -> Vec<&Expression> {
 /// `^git` expands one without quotes as well, unless code comes first.
 fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+    if declared(decl, "arg", "double_dash=preserve").is_empty() || has_unclosed(prog) {
         return None;
     }
     let pattern = |value: &&Expression| match &value.expr {
@@ -338,10 +338,7 @@ fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
 /// Quotes that are a part of a word, `--message=fix:"a (b)"`: Nushell removes them for `^git`, and for a command it leaves them in and runs what is in parentheses.
 fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    let unclosed = |error: &ParseError| matches!(error, ParseError::Unclosed(..));
-    if declared(decl, "arg", "double_dash=preserve").is_empty()
-        || prog.working_set.parse_errors.iter().any(unclosed)
-    {
+    if declared(decl, "arg", "double_dash=preserve").is_empty() || has_unclosed(prog) {
         return None;
     }
     let (value, advice) = call.arguments.iter().find_map(|arg| {
@@ -392,6 +389,12 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             prog.span_text(value.span)
         ),
     ))
+}
+
+/// Whether a quote or bracket of the script has no end, so that a word can have taken in what comes after it.
+fn has_unclosed(prog: &ParsedProgram<'_>) -> bool {
+    let mut errors = prog.working_set.parse_errors.iter();
+    errors.any(|error| matches!(error, ParseError::Unclosed(..)))
 }
 
 const QUOTE_ALL: &str = "quote all of it";
