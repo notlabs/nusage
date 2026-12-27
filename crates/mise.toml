@@ -1,6 +1,6 @@
 # The checks of the Cargo workspace. Each is one Cargo run for all crates: a run for each crate would build
 # what they share again, with the features that this crate alone asks for, and wait for the others' lock.
-# For one crate, run Cargo itself: `cargo nextest run -p nusage-spec`.
+# For one crate, filter the tests of that run: `mise run //crates:test -E "package(nusage-spec)"`.
 
 [env]
 NUS_CORPUS = { value = "{{ tools['usage-source'].path }}/corpus", tools = true }
@@ -15,18 +15,18 @@ cache = { enabled = true, env = ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL",
 run = "cargo nextest run --workspace --locked"
 # Tests run scripts. Their traces are not for the collector that the environment may name.
 env.OTEL_SDK_DISABLED = "true"
-sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.mise/conf.d/rust.toml"]
+sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.cargo/**", "../.mise/conf.d/rust.toml"]
 outputs = []
 
 [tasks.clippy]
 run = "cargo clippy --workspace --all-targets --quiet --locked -- -D warnings"
-sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.mise/conf.d/rust.toml"]
+sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.cargo/**", "../.mise/conf.d/rust.toml"]
 outputs = []
 
 [tasks.doc]
 run = "cargo doc --workspace --no-deps --quiet --locked"
 env.RUSTDOCFLAGS = "-D warnings"
-sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.mise/conf.d/rust.toml"]
+sources = ["**/*", "../Cargo.toml", "../Cargo.lock", "../.cargo/**", "../.mise/conf.d/rust.toml"]
 outputs = []
 
 [tasks.verify-fixtures]

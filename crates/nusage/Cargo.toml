@@ -71,7 +71,6 @@ win32job = "2.1"
 winapi-util = "0.1"
 
 [dev-dependencies]
-automod = "1"
 openapi-usage = { path = "../openapi-usage" }
 opentelemetry-proto = { version = "0.33", default-features = false, features = [
   "gen-tonic-messages",
