@@ -129,7 +129,7 @@ fn check_reports_what_nushell_would_change() {
         "vcs push --sign key origin",
         "vcs push origin \"--\" main",
         "vcs push --port \"a 'b'\" 'a \"b\"' r#'a \"b\"'# `a b` $\"it's\"",
-        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\"]",
+        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\" \"a\"\"b\"]",
         "let dir = 'a'; vcs push --port=$\"it's \\\"($dir | str replace \"a\" \"b\")\\\"\"",
         "vcs push --port=$'a \"b\"'",
         "vcs push --port=r#'a \"b\"'#",
@@ -209,6 +209,28 @@ fn check_reports_what_nushell_would_change() {
             "gets the quotes inside `\"a b\"/*.md` as they are written; write `(\"a b/*.md\" | into glob)`",
         ),
         ("vcs push \"v\"1.0", "write `\"v1.0\"`"),
+        // Code that is right only with the variables and commands of the script.
+        (
+            "let n = 2; vcs push --port a($n..5 | length)\" (b)\"",
+            "write `$\"a($n..5 | length) \\(b)\"`",
+        ),
+        (
+            "def \"str slug\" [] { }; vcs push \"v\"('a' | str slug)",
+            "write `$\"v('a' | str slug)\"`",
+        ),
+        (
+            "def fill [w: string] { }; vcs push (fill 'w')/*.md",
+            "write `($\"(fill 'w')/*.md\")` to pass it as it is",
+        ),
+        (
+            "let n = 2; vcs push --port ~/($n..5 | length)",
+            "write `$\"($nu.home-dir)/($n..5 | length)\"` for the home directory",
+        ),
+        // `^vcs` would not run with that escape.
+        (
+            "vcs push --port \"a\" x\"\\d (1 + 1)\"",
+            "gets the quotes inside `x\"\\d (1 + 1)\"` as they are written; quote all of it",
+        ),
         ("vcs push ...[a \"v\"/*]", "write `(\"v/*\" | into glob)`"),
         ("vcs push 'v'(1 + 1)", "write `$\"v(1 + 1)\"`"),
         ("vcs push --port `a b`/c", "write `\"a b/c\"`"),

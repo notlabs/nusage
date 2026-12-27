@@ -3,6 +3,7 @@
 //! The root of a generated module is a `def --wrapped`, so a misspelled `jj stauts` parses and fails only when it runs.
 //! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, quotes inside a word stay in it, and a flag whose value is optional takes the next word for it.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 use nu_protocol::ast::{Argument, Call, Expr, Expression, ExternalArgument, ListItem, Traverse};
@@ -318,10 +319,13 @@ fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
 /// Quotes that are a part of a word, `--message=fix:"a (b)"`: Nushell removes them for `^git`, and for a command it leaves them in and runs what is in parentheses.
 fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+    let unclosed = |error: &ParseError| matches!(error, ParseError::Unclosed(..));
+    if declared(decl, "arg", "double_dash=preserve").is_empty()
+        || prog.working_set.parse_errors.iter().any(unclosed)
+    {
         return None;
     }
-    let (value, text, operand) = call.arguments.iter().find_map(|arg| {
+    let (value, advice) = call.arguments.iter().find_map(|arg| {
         let (value, before) = match arg {
             Argument::Positional(value) => (value, ""),
             Argument::Named((long, _, Some(value))) => {
@@ -337,24 +341,34 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             if !word.contains(['"', '\'', '`']) || is_quoted(&word, &read) {
                 return None;
             }
-            // `^git` leaves them in the words of a list too, or takes `"a"b` for an error.
-            if matches!(arg, Argument::Spread(_)) && !word.starts_with(['"', '\'']) {
+            // `^git` leaves them in the words of a list too, except that `"a"b` is an error.
+            if matches!(arg, Argument::Spread(_))
+                && !['"', '\'']
+                    .iter()
+                    .any(|quote| word.starts_with(*quote) && !word.ends_with(*quote))
+            {
                 return None;
             }
-            let meant = external(prog, before, &word)?;
-            let operand = !matches!(arg, Argument::Named(_));
-            (interpolation(&read) != interpolation(&meant)).then(|| (value, quoted(meant), operand))
+            let Some(meant) = external(prog, before, &word) else {
+                return Some((value, "quote all of it".to_string()));
+            };
+            if interpolation(&read) == interpolation(&meant) {
+                return None;
+            }
+            let text = quoted(meant);
+            let glob = !matches!(arg, Argument::Named(_)) && text.contains(['*', '?', '[']);
+            let advice = if glob {
+                format!("write `({text} | into glob)`")
+            } else {
+                format!("write `{text}`")
+            };
+            Some((value, advice))
         })
     })?;
-    let text = if operand && text.contains(['*', '?', '[']) {
-        format!("({text} | into glob)")
-    } else {
-        text
-    };
     Some((
         "quotes_inside",
         format!(
-            "`{}` gets the quotes inside `{}` as they are written; write `{text}`",
+            "`{}` gets the quotes inside `{}` as they are written; {advice}",
             decl.name(),
             prog.span_text(value.span)
         ),
@@ -407,28 +421,31 @@ fn parts(value: &Expression, source: impl Fn(Span) -> String) -> Option<Vec<Part
     }
 }
 
-/// What Nushell makes of a word for an external command, where `before` is written directly before it.
+/// What Nushell makes of a word for an external command, where `before` is written directly before it, or nothing when that is an error.
+/// The script's variables and commands are unknown here, so an error in the word's code is none.
 fn external(prog: &ParsedProgram<'_>, before: &str, word: &str) -> Option<Vec<Part>> {
     let mut ws = StateWorkingSet::new(prog.working_set.permanent_state);
     let call = format!("^x {before}{word}");
     let block = nu_parser::parse(&mut ws, None, call.as_bytes(), false);
-    // The variables are the script's.
-    if !ws
-        .parse_errors
-        .iter()
-        .all(|error| matches!(error, ParseError::VariableNotFound(..)))
-    {
-        return None;
-    }
     let Expr::ExternalCall(_, args) = &block.pipelines.first()?.elements.first()?.expr.expr else {
         return None;
     };
     let [ExternalArgument::Regular(value)] = args.as_ref() else {
         return None;
     };
+    let code = RefCell::new(Vec::new());
     let mut parts = parts(value, |span| {
+        code.borrow_mut().push(span);
         String::from_utf8_lossy(ws.get_span_contents(span)).into_owned()
     })?;
+    let code = code.into_inner();
+    if ws
+        .parse_errors
+        .iter()
+        .any(|error| !code.iter().any(|code| code.contains_span(error.span())))
+    {
+        return None;
+    }
     if let Some(Part::Text(text)) = parts.first_mut() {
         *text = text.strip_prefix(before)?.to_string();
     }
@@ -441,7 +458,8 @@ fn rewritten(prog: &ParsedProgram<'_>, value: &Expression) -> String {
     if word.starts_with('$') {
         return word;
     }
-    quoted(external(prog, "", &word).unwrap_or_else(|| vec![Part::Text(word)]))
+    let parts = external(prog, "", &word).or_else(|| parts(value, |span| prog.span_text(span)));
+    quoted(parts.unwrap_or_else(|| vec![Part::Text(word)]))
 }
 
 fn quoted(mut parts: Vec<Part>) -> String {
