@@ -1114,7 +1114,7 @@ fn verify_declared_effect(
         let Some(reason) = effect_violates_declared(eff.kind, &eff.authority, declared) else {
             continue;
         };
-        // A path that isn't in the source counts as one outside the workspace.
+        // A path that the plan doesn't know counts as one outside the workspace.
         let unknown_path = eff.authority == "external-fs"
             && !eff
                 .reads
@@ -1123,7 +1123,7 @@ fn verify_declared_effect(
                 .any(|path| is_external_fs_path(path, workspace_root));
         let message = if unknown_path {
             format!(
-                "cannot prove that `{}` stays within the script effect contract, as its path isn't in the source: {reason}",
+                "cannot prove that `{}` stays within the script effect contract, as the plan doesn't know the path: {reason}",
                 eff.command
             )
         } else {

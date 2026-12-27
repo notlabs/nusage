@@ -699,7 +699,6 @@ pub(crate) struct ParsedProgram<'a> {
     pub base_offset: usize,
     pub preamble_len: usize,
     pub orig_source: String,
-    pub has_synthetic_prelude: bool,
     pub file: Option<PathBuf>,
     pub entrypoint_name: String,
     pub entrypoint_decl: Option<DeclId>,
@@ -973,7 +972,6 @@ fn parse_program_inner<'a>(
 
     let engine_decls = engine_state.num_decls();
     let mut local_decls = Vec::new();
-    let mut entrypoint_decl = None;
 
     for id in engine_decls..working_set.num_decls() {
         let decl_id = DeclId::new(id);
@@ -984,14 +982,15 @@ fn parse_program_inner<'a>(
                 s.start >= base_offset && s.end <= base_offset + full_source.len()
             });
             if in_this_file {
-                if decl.name() == "main" {
-                    entrypoint_decl = Some(decl_id);
-                }
                 local_decls.push(decl_id);
             }
         }
     }
 
+    // Nushell calls the `main` in scope at the end of the script, not one in a module of the script.
+    let entrypoint_decl = working_set
+        .find_decl(b"main")
+        .filter(|id| local_decls.contains(id));
     let entrypoint_name = if entrypoint_decl.is_some() {
         "main".to_string()
     } else {
@@ -1009,7 +1008,6 @@ fn parse_program_inner<'a>(
         base_offset,
         preamble_len,
         orig_source: source.to_string(),
-        has_synthetic_prelude,
         file: file.map(Path::to_path_buf),
         entrypoint_name,
         entrypoint_decl,
@@ -1312,6 +1310,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             &workspace_root,
             &input.nu_lib_dirs,
             &input.callee_sources,
+            input.invocation.is_some() || nusage_spec::names_nusage(header_source),
         );
 
     for req in &declared_reqs {

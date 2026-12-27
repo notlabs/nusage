@@ -160,7 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nus plan` doesn't support a script with such a constant, default or import, and says so. It used to take the value for `null`.
 - A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
   Generate the client again to get this.
-- `nus plan` lists the effects of a `finally` block, of the `export-env` in an imported module and of the top level of a plain `nu` script with a `main`.
+- `nus plan` lists the effects of a `finally` block, of the `export-env` in an imported module or beside a selected handler, and of the top level of a script with a `main` that plain `nu` runs.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

@@ -490,7 +490,7 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "into string"
             | "into value"
             | "fill"
-            // Pure collection, table, and record filters (excludes `tee`, `shuffle`, `par-each`)
+            // Pure collection, table, and record filters (excludes `tee` and `shuffle`)
             | "all"
             | "any"
             | "append"

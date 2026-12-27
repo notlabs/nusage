@@ -28,6 +28,20 @@ Doing that means running Nu's rules a second time in Rust, and each difference b
 
 The [audit tests][] have a case for each.
 
+`update name $env.FN` isn't in the table: the plan takes the value for data.
+`update` also accepts a closure, but an environment variable of a process is text.
+Only a Nushell that runs the script inside itself could put a closure there.
+
+## What a run executes
+
+A plan covers the part of a script that its runner executes.
+
+| Run as | What runs |
+| --- | --- |
+| `nus script.nu`, or `run script.nu` in Nu | `main` alone, or the top level if there is no `main` |
+| `nus script.nu show`, with a `show` handler | the script's `export-env`, then `show` |
+| `nu script.nu` | the top level, then `main` |
+
 ## Closed is not harmless
 
 The [requirements test][] plans `gh pr list` with these declarations.
