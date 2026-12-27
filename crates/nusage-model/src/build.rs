@@ -572,7 +572,7 @@ impl Context<'_> {
         };
 
         let raw_errors = self.assembled.errors(&path)?;
-        let errors = lower_errors(&raw_errors, &execution, &path, header)?;
+        let errors = lower_errors(&raw_errors, &execution, &path, header, self.public_task)?;
         let input = match self.assembled.input(&path) {
             Some(spec) => lower_input(&spec, &execution, &positionals, &flags, &path, header)?,
             None => None,
@@ -2467,6 +2467,7 @@ fn lower_errors(
     execution: &Execution,
     path: &CommandPath,
     header: &Header,
+    public_task: bool,
 ) -> Result<Vec<ErrorVariant>, Diagnostic> {
     if specs.is_empty() || matches!(execution, Execution::Service) {
         return Ok(Vec::new());
@@ -2504,6 +2505,8 @@ fn lower_errors(
                 Some(ErrorMatcher::McpToolError | ErrorMatcher::RpcCode { .. }),
             )
             | (Execution::Script(_) | Execution::Handler { .. }, None) => {}
+            // A Mise task names its error in the envelope it prints.
+            (Execution::External, None) if public_task => {}
             (Execution::External, None) => {
                 return Err(at(
                     spec,
@@ -2689,7 +2692,7 @@ fn lower_errors(
                     })?;
                     nu_ty
                 }
-                None if execution.script().is_some() => NuType("any".into()),
+                None if spec.matcher.is_none() => NuType("any".into()),
                 None if matches!(execution, Execution::Rpc(_)) => {
                     NuType("record<code: int, message: string, data: any>".into())
                 }

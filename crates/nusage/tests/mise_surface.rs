@@ -430,3 +430,98 @@ fn task_validate_expressions_evaluate_from_snapshot() {
         "{bad_flag}"
     );
 }
+
+#[test]
+fn task_pointing_at_child_script_inherits_errors_and_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(
+        dir.join("mod.nu"),
+        r#"#!/usr/bin/env nus
+#NUSAGE nusage-error ("record<reason: string>")"Forbidden"
+#NUSAGE nusage-error "RateLimited"
+#NUSAGE nusage-input ("record<id: int>")"payload" framing="json"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("show.nu"),
+        r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error ("record<owner: string>")"Forbidden"
+#NUSAGE nusage-error ("record<id: string>")"NotFound"
+{_tag: "Ok", value: $usage.args.id}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("quiet.nu"),
+        r#"#!/usr/bin/env nus
+#USAGE arg "<id>"
+#NUSAGE nusage-error "RateLimited" hide=#true
+#NUSAGE nusage-input "payload" hide=#true
+{_tag: "Ok", value: $usage.args.id}
+"#,
+    )
+    .unwrap();
+
+    let script_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .env("PATH", "")
+        .args(["model", "--json"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    assert!(script_out.status.success(), "{script_out:?}");
+    let script_model: Value = serde_json::from_slice(&script_out.stdout).unwrap();
+    let script_cmd = |name: &str| {
+        script_model["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cmd| cmd["path"] == json!([name]))
+            .unwrap_or_else(|| panic!("{name} not in {script_model}"))
+    };
+
+    let spec: usage::Spec = r#"arg "<id>""#.parse().unwrap();
+    for (child, expected_tags, expects_input) in [
+        ("show", vec!["Forbidden", "RateLimited", "NotFound"], true),
+        ("quiet", vec!["Forbidden"], false),
+    ] {
+        let task_name = format!("items:{child}");
+        let snapshot = json!({
+            "task": {
+                "name": task_name,
+                "file": dir.join(format!("{child}.nu")),
+                "usage_spec": spec,
+            }
+        });
+        let task_out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .env("PATH", "")
+            .args([
+                "model",
+                "--mise",
+                "--json",
+                "--context-json",
+                &snapshot.to_string(),
+                &task_name,
+            ])
+            .output()
+            .unwrap();
+        assert!(task_out.status.success(), "{child}: {task_out:?}");
+        let task_model: Value = serde_json::from_slice(&task_out.stdout).unwrap();
+        let task_cmd = &task_model["commands"][0];
+        let expected_cmd = script_cmd(child);
+
+        assert_eq!(task_cmd["errors"], expected_cmd["errors"], "{child}");
+        let tags: Vec<_> = task_cmd["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["tag"].as_str().unwrap())
+            .collect();
+        assert_eq!(tags, expected_tags, "{child}");
+
+        assert_eq!(task_cmd["input"], expected_cmd["input"], "{child}");
+        assert_eq!(!task_cmd["input"].is_null(), expects_input, "{child}");
+    }
+}

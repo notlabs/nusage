@@ -538,6 +538,12 @@ pub(crate) fn is_command_tree(dir: &Path) -> bool {
     is_command_tree_in(dir, &Texts::new())
 }
 
+/// Whether a script's text opens with a shebang naming a program other than nusage.
+/// A module without one may still be a command that nus runs.
+pub(crate) fn names_other_program(source: &str) -> bool {
+    source.starts_with("#!") && !names_nusage(source)
+}
+
 /// A plain module may implement a command declared in its parent.
 pub(crate) fn has_script_parent(path: &Path) -> bool {
     path.parent().is_some_and(is_command_tree)

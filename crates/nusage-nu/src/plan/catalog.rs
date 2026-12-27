@@ -207,6 +207,7 @@ pub fn lookup_builtin_effect_paths(
 
         // Plugins
         "plugin list" => Some((EffectKind::Observe, "host")),
+        "plugin use" => Some((EffectKind::Observe, "host")),
         "plugin" => Some((EffectKind::Mutate, "host")),
         _ if cmd_name.starts_with("plugin ") => Some((EffectKind::Mutate, "host")),
 
@@ -1659,6 +1660,10 @@ mod tests {
         );
         assert_eq!(
             lookup_builtin_effect("plugin list", None, "/repo").kind,
+            EffectKind::Observe
+        );
+        assert_eq!(
+            lookup_builtin_effect("plugin use", None, "/repo").kind,
             EffectKind::Observe
         );
         assert_eq!(

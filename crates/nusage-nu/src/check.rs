@@ -13,8 +13,8 @@ use crate::SyntaxError;
 /// Nushell's parser with its commands, so calls resolve and type-check.
 /// Reading a script's bindings, which every run does, needs no more; what reports parse errors uses [`STD_ENGINE`].
 pub(crate) static ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
-    nu_cmd_extra::add_extra_command_context(nu_command::add_shell_command_context(
-        nu_cmd_lang::create_default_context(),
+    nu_cmd_plugin::add_plugin_command_context(nu_cmd_extra::add_extra_command_context(
+        nu_command::add_shell_command_context(nu_cmd_lang::create_default_context()),
     ))
 });
 

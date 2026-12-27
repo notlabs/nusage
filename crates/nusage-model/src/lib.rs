@@ -413,7 +413,7 @@ pub struct ErrorVariant {
     /// Optional documentation from `help="..."`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
-    /// Wire matcher mapping a process/transport failure to this variant (`None` for scripts).
+    /// Wire matcher mapping a process/transport failure to this variant (`None` for scripts and Mise tasks, which name the error in what they print).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matcher: Option<ErrorMatcher>,
     /// Structured decoding contract when the payload is decoded (JSON/media-type/pipeline).

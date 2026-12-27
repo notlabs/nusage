@@ -348,7 +348,8 @@ pub(crate) fn task(
 ) -> Result<ExplainReport, Diagnostic> {
     let backing = script
         .map(|path| crate::task_surface::backing_declarations(path, facts))
-        .transpose()?;
+        .transpose()?
+        .flatten();
     let mut normalized;
     let usage = if let Some(backing) = &backing {
         normalized = crate::task::TaskUsage {

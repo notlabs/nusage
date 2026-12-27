@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Limit `nus extract openapi` to some operations with `--path /pets` or `--tag pets`.
 - `nus check` finds a flag or argument whose `env=` names a secret that a task gets in `mise.toml`. It lists the Mise tasks for that, once, and only if a parameter has an `env=`.
 - Set `nusage_prerelease = "true"` in the `[vars]` of a Mise config that includes `share/nusage.toml` to install `-dev` prereleases too.
+- Check and run scripts that load a plugin with `plugin use`.
 - Scripts get the typed commands of an installed package without naming its module in `NUS_MODULES`. A package is a program and its Nushell module, released with Packslip for Mise. The first is `jj`.
 
 ### Changed
@@ -55,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Return each declared error of a Mise task as a value when a command declares more than one.
+- A typed `mise run` no longer returns an error that the task does not declare as if it did. The call fails with the exit code, and the error stays on stderr.
+- A typed `mise run` of a `nus` script returns the errors that the `mod.nu` above it declares. Its result now has the `_tag` of a command with errors, also when the script declares none itself.
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
 - `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.

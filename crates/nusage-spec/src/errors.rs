@@ -114,7 +114,7 @@ pub struct ErrorSpec {
     /// Optional documentation from `help="..."`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
-    /// Wire matcher (`None` for script `#USAGE nusage-error` declarations).
+    /// Wire matcher (`None` for script `#NUSAGE nusage-error` declarations, which a Mise task shares).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matcher: Option<ErrorMatcher>,
     /// Optional KDL type annotation `(T)"Tag"` on the tag argument.
