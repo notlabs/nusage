@@ -153,7 +153,7 @@ def __nus_mise_call [output: any, words: list<any>] {
 def __nus_mise_typed [output: record, report: path] {
     try {
         with-env {MISE_TASK_REPORT_FILE: $report} {
-            if $output.typed_errors {
+            if ($output.error_tags | is-not-empty) {
                 # The declared error is a line on stderr, so it is read here and not shown.
                 let res = ^mise run ...$output.argv
                 | tee --stderr {
@@ -164,7 +164,12 @@ def __nus_mise_typed [output: record, report: path] {
                 }
                 | complete
                 let envelopes = $res.stderr | lines | each {|line| __nus_mise_envelope $line } | compact
-                if $res.exit_code == 3 and ($envelopes | is-not-empty) { return ($envelopes | last) }
+                if $res.exit_code == 3 and ($envelopes | is-not-empty) {
+                    let last = $envelopes | last
+                    if ($last.error | describe --detailed | get type) == record and ($last.error._tag? in $output.error_tags) {
+                        return $last
+                    }
+                }
                 for envelope in $envelopes { print --stderr ($envelope | to json --raw) }
                 if $res.exit_code != 0 { nus failed $"mise run ($output.task)" $res }
                 {_tag: "Ok", value: (__nus_mise_result $output $res.stdout (__nus_mise_report $report))}

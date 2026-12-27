@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Return each declared error of a Mise task as a value when a command declares more than one.
+- A typed `mise run` no longer returns an error that the task does not declare as if it did. The call fails with the exit code, and the error stays on stderr.
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
 - `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.

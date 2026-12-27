@@ -598,6 +598,7 @@ match $usage.args.id {
   "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
   "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: {owner: "ann"}}} }
   "broken" => { print --stderr "disk is full"; exit 9 }
+  "locked" => { print --stderr '{"_tag":"Err","error":{"_tag":"AuthRequired","data":null}}'; exit 3 }
   $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
 }
 "#,
@@ -620,6 +621,7 @@ export def show [usage] {
     "a1" => { {_tag: "Ok", value: {title: "Lamp"}} }
     "secret" => { {_tag: "Err", error: {_tag: "Forbidden", data: {owner: "ann"}}} }
     "broken" => { print --stderr "disk is full"; exit 9 }
+    "locked" => { print --stderr '{"_tag":"Err","error":{"_tag":"AuthRequired","data":null}}'; exit 3 }
     $id => { {_tag: "Err", error: {_tag: "NotFound", data: {id: $id}}} }
   }
 }
@@ -634,14 +636,21 @@ export def count [usage] { {all: 2} }
             "duplicate.nu",
             "#!/usr/bin/env nus\n#USAGE arg \"<id>\"\n#NUSAGE nusage-error \"Missing\"\n#NUSAGE nusage-error \"Missing\"\n{_tag: \"Ok\", value: $usage.args.id}\n",
         ),
+        (
+            "only_not_found.nu",
+            "#!/usr/bin/env nus\n#USAGE output (\"record<title: string>\")\"json\" default=#true\n#NUSAGE nusage-error (\"record<id: string>\")\"NotFound\"\n{_tag: \"Ok\", value: {title: \"Never\"}}\n",
+        ),
     ] {
         let script_path = dir.join(name);
         fs::write(&script_path, script).unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let project = ["item", "items", "mistyped", "duplicate"]
+    let mut project = ["item", "items", "mistyped", "duplicate"]
         .map(|name| format!("[tasks.{name}]\nfile = \"{name}.nu\"\n"))
         .concat();
+    project.push_str(
+        "[tasks.only_not_found]\nfile = \"only_not_found.nu\"\ndepends = [{ task = \"item\", args = [\"secret\"] }]\n",
+    );
 
     for (task, path) in [("item", vec![]), ("items", vec!["show"])] {
         let model = caller(dir, &project)
@@ -685,7 +694,8 @@ export def count [usage] { {all: 2} }
         )
     };
     for task in ["item", "items show"] {
-        let calls = ["a1", "secret", "nope", "broken"].map(|id| format!("mise run {task} {id}"));
+        let calls =
+            ["a1", "secret", "nope", "broken", "locked"].map(|id| format!("mise run {task} {id}"));
         let (results, stderr) = run(&calls.each_ref().map(String::as_str));
         assert_eq!(
             results,
@@ -695,15 +705,23 @@ export def count [usage] { {all: 2} }
                 serde_json::json!({"_tag": "Err", "error": {"_tag": "NotFound", "data": {"id": "nope"}}}),
                 // No one declared this failure, so it is not a value.
                 serde_json::json!("nus::exit::9"),
+                // The script prints an error it does not declare, past the check of its result.
+                serde_json::json!("nus::exit::3"),
             ],
             "{task}: {stderr}"
         );
         assert_eq!(stderr.matches("disk is full").count(), 1, "{stderr}");
+        assert_eq!(stderr.matches("AuthRequired").count(), 1, "{stderr}");
         assert!(!stderr.contains("cannot read"), "{stderr}");
     }
     // The errors of one command don't change what another returns.
     let (results, _) = run(&["mise run items count"]);
     assert_eq!(results, [serde_json::json!({"all": 2})]);
+
+    // An undeclared error envelope from a dependency raises exit 3 and stays on stderr.
+    let (results, stderr) = run(&["mise run only_not_found"]);
+    assert_eq!(results, [serde_json::json!("nus::exit::3")], "{stderr}");
+    assert!(stderr.contains("\"Forbidden\""), "{stderr}");
 
     // A declaration that can't be read is reported, as the call can't return its errors then.
     let (_, stderr) = run(&["mise run mistyped"]);

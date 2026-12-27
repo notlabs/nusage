@@ -24,7 +24,7 @@
         "objects",
         "pipeline",
         "schema",
-        "typed_errors",
+        "error_tags",
         "task",
         "cached",
         "report"
@@ -54,9 +54,10 @@
           "description": "Resolved Draft 2020-12 JSON Schema text used to validate and restore typed values via `nus mise-output --decode`, or null.",
           "type": ["string", "null"]
         },
-        "typed_errors": {
-          "description": "True when the task declares `nusage-error` variants and uses exit code 3 for structured `{_tag: \"Err\", error: ...}` envelopes on stderr.",
-          "type": "boolean"
+        "error_tags": {
+          "description": "Tags of the `nusage-error` variants the task declares, empty when it declares none. An exit code of 3 with a structured `{_tag: \"Err\", error: ...}` envelope on stderr is a declared error only when its tag is one of these.",
+          "type": "array",
+          "items": { "type": "string" }
         },
         "task": {
           "description": "Name of the task that prints the output, as in the report of `mise run --report-file`. A task that only depends on another one has that one here.",

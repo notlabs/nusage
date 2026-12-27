@@ -534,7 +534,7 @@ run = 'echo plain'
 
     let json_plan = run_mise_output(&["json_task"]);
     assert_eq!(json_plan["format"], "json");
-    assert_eq!(json_plan["typed_errors"], false);
+    assert_eq!(json_plan["error_tags"], json!([]));
 
     let pipe_plan = run_mise_output(&["pipe_task"]);
     assert!(pipe_plan["format"].is_null());
@@ -542,7 +542,7 @@ run = 'echo plain'
 
     let err_plan = run_mise_output(&["err_task"]);
     assert_eq!(err_plan["format"], "json");
-    assert_eq!(err_plan["typed_errors"], true);
+    assert_eq!(err_plan["error_tags"], json!(["NotFound"]));
 
     // The plan names the task that prints, which for a facade is not the one asked for.
     assert_eq!(json_plan["task"], "json_task");

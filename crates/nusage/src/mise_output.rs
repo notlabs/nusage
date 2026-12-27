@@ -23,7 +23,7 @@ pub(crate) struct MiseOutputPlan {
     pub objects: bool,
     pub pipeline: Option<String>,
     pub schema: Option<String>,
-    pub typed_errors: bool,
+    pub error_tags: Vec<String>,
     /// The task that prints the output, by the name Mise's run report has for it.
     pub task: String,
     /// Whether Mise prints the task's last output again when it skips the task.
@@ -41,6 +41,9 @@ pub(crate) fn module(nus: &Path) -> String {
     )
 }
 
+/// The output that a task declares, and the tags of its errors.
+type Declared = (Option<Structured>, Vec<String>);
+
 /// Extracted task contract and live parse output for one resolved Mise task.
 struct ResolvedTask {
     spec: usage::Spec,
@@ -50,7 +53,7 @@ struct ResolvedTask {
     command: Option<Command>,
     effective_outputs: Vec<usage::SpecOutput>,
     output: Option<Structured>,
-    typed_errors: bool,
+    error_tags: Vec<String>,
 }
 
 fn usage_spec_is_empty(usage_spec: Option<&Value>) -> bool {
@@ -93,17 +96,32 @@ fn declares_errors(script: &nusage_spec::Assembled, path: &CommandPath) -> bool 
 }
 
 /// The command of a call in the model of its task.
-/// Usage alone can tell how to read the output, but only the model has the errors, so without it a call with `typed_errors` can't be read.
+/// Usage alone can tell how to read the output, but only the model has the errors, so without it a call that declares errors can't be read.
 fn selected_command(
     tree: Result<CommandTree, Diagnostic>,
     selected: &CommandPath,
-    typed_errors: bool,
+    has_errors: bool,
 ) -> Result<Option<Command>, String> {
     match tree {
         Ok(tree) => Ok(tree.commands.into_iter().find(|c| c.path == *selected)),
-        Err(why) if typed_errors => Err(why.to_string()),
+        Err(why) if has_errors => Err(why.to_string()),
         Err(_) => Ok(None),
     }
+}
+
+fn error_tags(command: Option<&Command>) -> Vec<String> {
+    command
+        .map(|cmd| cmd.errors.iter().map(|err| err.tag.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn merge_error_tags(mut own: Vec<String>, dep: Vec<String>) -> Vec<String> {
+    for tag in dep {
+        if !own.contains(&tag) {
+            own.push(tag);
+        }
+    }
+    own
 }
 
 impl ResolvedTask {
@@ -163,7 +181,7 @@ impl ResolvedTask {
                 Some(cmd) => cmd.automatic_output(&parsed)?,
                 None => nusage_model::invocation_output(&script_assembled.spec, &parsed)?,
             };
-            let typed_errors = command.as_ref().is_some_and(Command::has_errors);
+            let error_tags = error_tags(command.as_ref());
             return Ok(Some(Self {
                 spec: script_assembled.spec,
                 prefix,
@@ -172,7 +190,7 @@ impl ResolvedTask {
                 command,
                 effective_outputs,
                 output,
-                typed_errors,
+                error_tags,
             }));
         }
 
@@ -208,7 +226,7 @@ impl ResolvedTask {
             Some(cmd) => cmd.automatic_output(&parsed)?,
             None => nusage_model::invocation_output(&call.spec, &parsed)?,
         };
-        let typed_errors = command.as_ref().is_some_and(Command::has_errors);
+        let error_tags = error_tags(command.as_ref());
         Ok(Some(Self {
             spec: call.spec.clone(),
             prefix: CommandPath::root(),
@@ -217,7 +235,7 @@ impl ResolvedTask {
             command,
             effective_outputs,
             output,
-            typed_errors,
+            error_tags,
         }))
     }
 
@@ -228,7 +246,7 @@ impl ResolvedTask {
         raw_usage: Option<&str>,
         root: &Path,
         env: Option<&std::collections::BTreeMap<String, String>>,
-    ) -> Result<Option<(Option<Structured>, bool)>, String> {
+    ) -> Result<Option<Declared>, String> {
         let Some(resolved) = Self::resolve(task, raw_usage, &[], root, env)? else {
             return Ok(None);
         };
@@ -247,13 +265,13 @@ impl ResolvedTask {
         }
         if single_default {
             let output = resolved.output.filter(|o| o.args.is_empty());
-            if output.is_some() || resolved.typed_errors {
-                return Ok(Some((output, resolved.typed_errors)));
+            if output.is_some() || !resolved.error_tags.is_empty() {
+                return Ok(Some((output, resolved.error_tags)));
             }
-            return Ok(Some((None, false)));
+            return Ok(Some((None, Vec::new())));
         }
-        if resolved.effective_outputs.is_empty() && resolved.typed_errors {
-            return Ok(Some((None, true)));
+        if resolved.effective_outputs.is_empty() && !resolved.error_tags.is_empty() {
+            return Ok(Some((None, resolved.error_tags)));
         }
         Ok(None)
     }
@@ -262,7 +280,7 @@ impl ResolvedTask {
 /// What `mise run` prints for a task: the output and errors of the task itself, or of the one a facade ends at.
 struct Contract {
     output: Option<Structured>,
-    typed_errors: bool,
+    error_tags: Vec<String>,
     task: String,
     cached: bool,
 }
@@ -474,7 +492,7 @@ fn select_in(
 
     let own = |output| Contract {
         output,
-        typed_errors: resolved.typed_errors,
+        error_tags: resolved.error_tags.clone(),
         task: task.name.clone(),
         cached: found.cached,
     };
@@ -489,16 +507,16 @@ fn select_in(
             };
             if let Some(end) = end {
                 Contract {
-                    typed_errors: resolved.typed_errors || end.typed_errors,
+                    error_tags: merge_error_tags(resolved.error_tags.clone(), end.error_tags),
                     ..end
                 }
-            } else if resolved.typed_errors {
+            } else if !resolved.error_tags.is_empty() {
                 own(None)
             } else {
                 return Ok(None);
             }
         }
-        None if resolved.typed_errors => own(None),
+        None if !resolved.error_tags.is_empty() => own(None),
         None => return Ok(None),
     };
     let replays = !matches!(cache_mode.as_deref(), Some("off" | "write-only"));
@@ -624,7 +642,7 @@ fn select_in(
         objects,
         pipeline,
         schema,
-        typed_errors: contract.typed_errors,
+        error_tags: contract.error_tags,
         task: contract.task,
         cached: contract.cached && replays,
         report: report.map(|path| root.join(path)),
@@ -881,9 +899,9 @@ fn resolve_depends_facade(
             Err(Failed::Refused(_)) if current.depends[0].is_optional() => return Ok(None),
             Err(why) => return Err(caller.unread(Some(&call.name), &why.in_one_line())),
         };
-        let contract = |output, typed_errors| Contract {
+        let contract = |output, error_tags| Contract {
             output,
-            typed_errors,
+            error_tags,
             task: dep_task.name.clone(),
             cached,
         };
@@ -892,7 +910,7 @@ fn resolve_depends_facade(
         }
 
         if call.unfilled {
-            if let Some((output, typed_errors)) = ResolvedTask::unconditional_default(
+            if let Some((output, error_tags)) = ResolvedTask::unconditional_default(
                 &dep_task,
                 dep_raw_usage.as_deref(),
                 root,
@@ -900,7 +918,7 @@ fn resolve_depends_facade(
             )
             .map_err(|why| caller.unread(Some(&call.name), &why))?
             {
-                return Ok(Some(contract(output, typed_errors)));
+                return Ok(Some(contract(output, error_tags)));
             }
             // If `dep_task` itself declares no outputs and is another facade, keep walking without
             // bound args for the next hop.
@@ -920,18 +938,18 @@ fn resolve_depends_facade(
         {
             if !dep_resolved.effective_outputs.is_empty() {
                 let output = dep_resolved.output.filter(|o| o.args.is_empty());
-                if output.is_some() || dep_resolved.typed_errors {
-                    return Ok(Some(contract(output, dep_resolved.typed_errors)));
+                if output.is_some() || !dep_resolved.error_tags.is_empty() {
+                    return Ok(Some(contract(output, dep_resolved.error_tags)));
                 }
                 // Explicit opaque/text output stops inheritance cleanly.
                 return Ok(None);
             }
-            if dep_resolved.typed_errors
+            if !dep_resolved.error_tags.is_empty()
                 && (!dep_task.run.is_empty()
                     || dep_task.file.is_some()
                     || dep_task.depends.len() != 1)
             {
-                return Ok(Some(contract(None, true)));
+                return Ok(Some(contract(None, dep_resolved.error_tags)));
             }
             current_scalars = Some(extract_usage_scalars(&dep_resolved.parsed));
         } else {
