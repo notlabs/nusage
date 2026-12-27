@@ -4,6 +4,8 @@
 run = "cargo nextest run --locked --no-tests=pass"
 # Tests run scripts. Their traces are not for the collector that the environment may name.
 env.OTEL_SDK_DISABLED = "true"
+# Tests start `nu` through Mise. Without this, each start assembles the project graph again, which takes seconds.
+env.NUSAGE_GRAPH_ACTIVE = "1"
 outputs = []
 [clippy]
 run = "cargo clippy --quiet --all-targets --locked -- -D warnings"
