@@ -767,6 +767,88 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `nu` knows `$nu` when it parses a script, so a constant and a default can use it, as `std/util` does.
+/// A plan has none of its values, which are those of this machine and of `nus`, and not of the run.
+#[test]
+fn a_plan_does_not_know_the_values_of_nu() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-nu-const-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("host.nu"),
+        "export const exe = $nu.current-exe\nexport def show [--exe = $nu.current-exe] { rm $exe }\n",
+    )
+    .unwrap();
+    for name in ["one.nu", "two.nu"] {
+        std::fs::write(dir.join(name), "export def first [] { 'module' }\n").unwrap();
+    }
+    let script = dir.join("script.nu");
+    let kind = |source: &str| {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg("check")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{source}: {out:?}");
+        plan(&script, &PlanOptions::default())
+            .unwrap()
+            .analysis
+            .kind
+    };
+    // `nu` has this one with its `sqlite` feature.
+    let source = "use std-rfc/kv *\nprint ok";
+    assert_eq!(kind(source), AnalysisKind::Closed, "{source}");
+    for source in [
+        "use host.nu *\nshow",
+        "use host.nu [exe]\nrm $exe",
+        // One of its constants uses `$nu`.
+        "use std *\nprint ok",
+        "const home = $nu.home-dir\nif $home == '/x' { rm a } else { rm b }",
+        "def main [--exe = $nu.current-exe] { if $exe == null { rm a } else { rm b } }",
+        // The name of a file that is already loaded.
+        "use one.nu\nconst f = if $nu.pid > 0 { 'one.nu' } else { 'two.nu' }\nuse $f *\nif (first) == mine { rm a } else { rm b }",
+    ] {
+        assert_eq!(kind(source), AnalysisKind::Unsupported, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Nushell reads on after an error, so the commands it found aren't what the script does.
+#[test]
+fn a_script_that_does_not_parse_is_an_error() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-syntax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("script.nu");
+    for (source, line) in [
+        ("print \"~/x\n", 2),
+        ("print a\nlet x = (\n", 3),
+        ("print a\nprint $typo\n", 3),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}")).unwrap();
+        let report = plan(&script, &PlanOptions::default()).unwrap();
+        assert_ne!(report.analysis.kind, AnalysisKind::Closed, "{source}");
+        assert!(!report.analysis.pure, "{source}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.level == "error" && d.code == "nu_parse_error" && d.line == line),
+            "{source}: {:?}",
+            report.diagnostics
+        );
+        assert_matches_plan_schema(&report, &dir, "syntax");
+        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .args(["plan", "--strict"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{source}: {out:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn mise_binding_accepts_a_selected_field_without_a_process_environment() {
     let ctx = parse_context_json(r#"{"vars":{"channel":"preview"}}"#).unwrap();

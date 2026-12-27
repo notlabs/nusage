@@ -428,6 +428,30 @@ fn protocol_posts_send_credentials_but_never_print_them() {
     }
 }
 
+/// The system can set its clock back during a request.
+/// Nushell reads an imported module with the script's commands in scope, so the script's `date now` stands in for a clock that doesn't go on.
+#[test]
+fn a_timeout_does_not_depend_on_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let import = protocol_client(dir.path(), "GraphQL", "header", false);
+    let stalled = answer(vec![|_| std::thread::sleep(Duration::from_secs(2))]);
+    let script = format!(
+        "def \"date now\" []: nothing -> datetime {{ 2026-01-01 }}\n{import}\nif (date now) != 2026-01-01 {{ exit 3 }}\nitems read"
+    );
+    let output = nu()
+        .arg(&script)
+        .env("ITEMS_URL", &stalled)
+        .env("ITEMS_TIMEOUT", "100ms")
+        .env("ITEMS_TOKEN", "t")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed: no complete answer within"),
+        "{stderr}"
+    );
+}
+
 // Generated event commands delegate to the Rust client even when ordinary calls use Nu.
 #[test]
 fn rpc_wait_event_hides_credentials_on_refusal_and_disconnect() {

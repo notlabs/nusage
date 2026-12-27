@@ -16,7 +16,7 @@ use nu_protocol::engine::{EngineState, StateWorkingSet};
 use nu_protocol::{DeclId, Span, Value, VarId};
 use nusage_spec::EffectKind;
 
-use crate::check::{ENGINE, STD_ENGINE, host_record};
+use crate::check::{ENGINE, STD_ENGINE, SYNTAX_ENGINE, host_record};
 pub use catalog::{Classification, EffectCatalog, classify_effects};
 pub use outputs::{ExitReturn, ResultLiteral, collect_exit_returns};
 
@@ -748,7 +748,12 @@ pub(crate) struct ParsedProgram<'a> {
     pub usage_id: VarId,
     pub mise_id: VarId,
     pub nus_mise_id: Option<VarId>,
+    /// The line before the script, which `root_block` doesn't have.
+    pub prelude_block: Option<Arc<Block>>,
     pub root_block: Arc<Block>,
+    /// Where the prelude line starts. The modules it imports are between its end and `base_offset`.
+    pub first_offset: usize,
+    pub prelude_end: usize,
     pub base_offset: usize,
     pub preamble_len: usize,
     pub orig_source: String,
@@ -788,13 +793,11 @@ impl<'a> ParsedProgram<'a> {
 
     /// Whether `decl_id` was synthesized on line 1 as part of a script prelude.
     pub fn is_prelude_decl(&self, decl_id: DeclId) -> bool {
-        self.has_synthetic_prelude
-            && self
-                .working_set
-                .get_decl(decl_id)
-                .block_id()
-                .and_then(|bid| self.working_set.get_block(bid).span)
-                .is_some_and(|s| self.line_of(s) == 1)
+        self.working_set
+            .get_decl(decl_id)
+            .block_id()
+            .and_then(|bid| self.working_set.get_block(bid).span)
+            .is_some_and(|span| (self.first_offset..self.prelude_end).contains(&span.start))
     }
 
     /// Whether `decl_id` is a helper that takes a name and a closure and runs the closure, so its effects are the closure's and it adds none.
@@ -816,8 +819,18 @@ impl<'a> ParsedProgram<'a> {
 }
 
 /// Build an `EngineState` configured with `PWD` and `NU_LIB_DIRS` for native `use` resolution.
+/// A constant, default or import that uses `$nu` is a parse error in it, which says nothing about the script: see [`build_syntax_engine`].
 pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
-    let mut engine_state = STD_ENGINE.clone();
+    engine_from(&STD_ENGINE, file, nu_lib_dirs)
+}
+
+/// [`build_engine`] for finding the errors that `nu` does, with the values of `$nu` on this machine.
+fn build_syntax_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
+    engine_from(&SYNTAX_ENGINE, file, nu_lib_dirs)
+}
+
+fn engine_from(base: &EngineState, file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
+    let mut engine_state = base.clone();
     let dir = file
         .and_then(|f| f.parent())
         .and_then(|d| std::path::absolute(d).ok())
@@ -947,6 +960,22 @@ pub(crate) fn parse_program_with_header<'a>(
     parse_program_inner(engine_state, source, header_source, file, true)
 }
 
+/// Parse the prelude line on its own, as a run does, which gives Nushell the script after it.
+/// Nushell declares a file's commands before it reads the file, and a module resolves its calls among those that are declared when it is read.
+/// In one source, a script with its own `first` would change what `first` is in the line and in every module it imports.
+/// Return the line's block and where the line ends.
+fn parse_prelude(
+    working_set: &mut StateWorkingSet,
+    preamble: &str,
+    source: &str,
+) -> (Arc<Block>, usize) {
+    let line = source.lines().next().unwrap_or_default();
+    let text = format!("{preamble}{line}");
+    let end = working_set.next_span_start() + text.len();
+    let block = nu_parser::parse(working_set, None, text.as_bytes(), false);
+    (block, end)
+}
+
 fn parse_program_inner<'a>(
     engine_state: &'a EngineState,
     source: &str,
@@ -957,8 +986,16 @@ fn parse_program_inner<'a>(
     let preamble =
         "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
     let preamble_len = preamble.len();
-    let full_source = format!("{preamble}{source}");
     let has_synthetic_prelude = source != header_source;
+    // The prelude line is parsed before the script, where spaces take its place.
+    let mut full_source = format!("{preamble}{source}");
+    if has_synthetic_prelude {
+        let line = source.lines().next().unwrap_or_default();
+        full_source.replace_range(
+            preamble_len..preamble_len + line.len(),
+            &" ".repeat(line.len()),
+        );
+    }
 
     let mut working_set = StateWorkingSet::new(engine_state);
     if let Some(path) = file {
@@ -973,6 +1010,13 @@ fn parse_program_inner<'a>(
     } else {
         (VarId::new(usize::MAX), VarId::new(usize::MAX))
     };
+    let first_offset = working_set.next_span_start();
+    let (prelude_block, prelude_end) = if has_synthetic_prelude {
+        let (block, end) = parse_prelude(&mut working_set, preamble, source);
+        (Some(block), end)
+    } else {
+        (None, first_offset)
+    };
     let base_offset = working_set.next_span_start();
     let fname = file.map(|f| f.to_string_lossy().into_owned());
     let root_block = nu_parser::parse(
@@ -982,20 +1026,10 @@ fn parse_program_inner<'a>(
         false,
     );
 
-    let line_of_span = |span: Span| -> usize {
-        if span.start >= base_offset + preamble_len {
-            let rel = span.start - (base_offset + preamble_len);
-            let clamped = rel.min(source.len());
-            source[..clamped].matches('\n').count() + 1
-        } else {
-            1
-        }
-    };
-
-    let mut nus_mise_id = None;
-    if bind_host_records && has_synthetic_prelude {
-        nus_mise_id = find_prelude_nus_mise_var(&working_set, &root_block, mise_id, &line_of_span);
-    }
+    let nus_mise_id = prelude_block
+        .as_ref()
+        .filter(|_| bind_host_records)
+        .and_then(|block| find_prelude_nus_mise_var(&working_set, block, mise_id));
 
     let engine_decls = engine_state.num_decls();
     let mut local_decls = Vec::new();
@@ -1010,9 +1044,7 @@ fn parse_program_inner<'a>(
                 s.start >= base_offset && s.end <= base_offset + full_source.len()
             });
             if in_this_file {
-                let is_prelude =
-                    has_synthetic_prelude && blk.span.is_some_and(|s| line_of_span(s) == 1);
-                if decl.name() == "main" && !is_prelude {
+                if decl.name() == "main" {
                     entrypoint_decl = Some(decl_id);
                 }
                 local_decls.push(decl_id);
@@ -1031,7 +1063,10 @@ fn parse_program_inner<'a>(
         usage_id,
         mise_id,
         nus_mise_id,
+        prelude_block,
         root_block,
+        first_offset,
+        prelude_end,
         base_offset,
         preamble_len,
         orig_source: source.to_string(),
@@ -1068,14 +1103,16 @@ pub struct StaticScriptAnalysis {
 
 /// Parse a script once into a shared `ParsedProgram` and run syntax/type checks, `$usage` field checks, typed-error exhaustiveness/propagation checks and per-handler exit-return collection.
 pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysis {
+    fn parse<'a>(engine: &'a EngineState, req: &StaticScriptCheck<'_>) -> ParsedProgram<'a> {
+        parse_program_inner(engine, req.parse_source, req.header_source, req.file, false)
+    }
     let engine = build_engine(req.file, req.nu_lib_dirs);
-    let prog = parse_program_inner(
-        &engine,
-        req.parse_source,
-        req.header_source,
-        req.file,
-        false,
-    );
+    let mut prog = parse(&engine, req);
+    let syntax_engine;
+    if !prog.working_set.parse_errors.is_empty() {
+        syntax_engine = build_syntax_engine(req.file, req.nu_lib_dirs);
+        prog = parse(&syntax_engine, req);
+    }
     let syntax_errors = check_program_syntax(
         &prog,
         req.has_synthetic_prelude,
@@ -1145,8 +1182,12 @@ fn check_program_syntax(
             }
             _ => err.to_string(),
         };
-        if let Some(origin) = working_set.find_file_by_span(span)
-            && origin.covered_span.start != prog.base_offset
+        // A file ends where the next one starts, and an error at its end is in both spans.
+        let origin = working_set
+            .files()
+            .find(|file| file.covered_span.contains_span(span));
+        if let Some(origin) = origin
+            && ![prog.first_offset, prog.base_offset].contains(&origin.covered_span.start)
         {
             let rel = span
                 .start
@@ -1187,9 +1228,11 @@ fn check_program_syntax(
 
     let mut usage_binding: Option<(VarId, Type)> = None;
     let mut user_pipelines = Vec::new();
-    for pipe in &effective_block.pipelines {
+    let prelude = prog.prelude_block.iter().flat_map(|block| &block.pipelines);
+    for pipe in prelude.chain(&effective_block.pipelines) {
         let first_span = pipe.elements.first().map(|e| e.expr.span);
-        let is_preamble = first_span.is_some_and(|s| s.end <= content_start);
+        let is_preamble =
+            first_span.is_some_and(|s| s.start >= prog.base_offset && s.end <= content_start);
         if is_preamble {
             continue;
         }
@@ -1277,25 +1320,10 @@ fn find_prelude_nus_mise_var(
     working_set: &StateWorkingSet<'_>,
     block: &Block,
     mise_id: VarId,
-    line_of_span: &impl Fn(Span) -> usize,
 ) -> Option<VarId> {
     use nu_protocol::ast::Expr;
     for pipeline in &block.pipelines {
         for elem in &pipeline.elements {
-            if let Expr::Collect(_, inner) = &elem.expr.expr
-                && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
-                && let Some(found) = find_prelude_nus_mise_var(
-                    working_set,
-                    working_set.get_block(bid),
-                    mise_id,
-                    line_of_span,
-                )
-            {
-                return Some(found);
-            }
-            if line_of_span(elem.expr.span) != 1 {
-                continue;
-            }
             if let Expr::Call(call) = &elem.expr.expr
                 && working_set.get_decl(call.decl_id).name() == "let"
                 && let (Some(lhs), Some(rhs)) =
@@ -1378,6 +1406,27 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         );
     }
 
+    // The parser recovers from an error, so what it made of the script is not what the author wrote.
+    let mut syntax_errors = Vec::new();
+    if !program.working_set.parse_errors.is_empty() {
+        // Without the errors that only come from `$nu` having no value in a plan.
+        let engine = build_syntax_engine(input.file.as_deref(), &input.nu_lib_dirs);
+        let file = input.file.as_deref();
+        let parsed = parse_program_with_header(&engine, &input.source, header_source, file);
+        syntax_errors = check_program_syntax(
+            &parsed,
+            parsed.has_synthetic_prelude,
+            false,
+            &crate::UsageCheckFields::default(),
+        );
+    }
+    let has_syntax_errors = !syntax_errors.is_empty();
+    diagnostics.extend(syntax_errors.into_iter().map(|error| PlanDiagnostic {
+        level: "error".into(),
+        code: error.code.into(),
+        message: error.message,
+        line: error.line,
+    }));
     diagnostics.extend(errors::check_program_errors_with_header(
         &program,
         header_source,
@@ -1463,6 +1512,13 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             unsupported_reasons.push(reason);
         }
     };
+    if has_syntax_errors {
+        push_unsupported("the script does not parse".into());
+    } else if !program.working_set.parse_errors.is_empty() {
+        push_unsupported(
+            "the script needs values of `$nu` to parse, which a plan doesn't know".into(),
+        );
+    }
     if program.entrypoint_decl.is_none()
         && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())
     {

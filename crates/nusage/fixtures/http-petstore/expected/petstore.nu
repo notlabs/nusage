@@ -159,7 +159,8 @@ def "nus http-error" [err: record]: nothing -> record {
 }
 
 # A span needs the kind of failure before the caller raises the error.
-def "nus http-failure" [response: record, method: string, prefix: string, started: datetime, limit: oneof<duration, nothing>]: nothing -> oneof<record, nothing> {
+# `took` is from `timeit`, as `date now` goes back when the system corrects its clock.
+def "nus http-failure" [response: record, method: string, prefix: string, took: duration, limit: oneof<duration, nothing>]: nothing -> oneof<record, nothing> {
     # Without an answer the status is null. An answer that breaks off keeps its status, and its body
     # is null, or what had arrived with an `error` beside it: neither is the whole body. One that has
     # no body to break off can also give null, when its headers say how that body would be encoded.
@@ -168,7 +169,7 @@ def "nus http-failure" [response: record, method: string, prefix: string, starte
     let bodyless = $method == "head" or $response.status in [204 304]
     let broken = $response.status == null or $response.error? != null or ($response.body == null and not $bodyless)
     if not $broken { return null }
-    if $limit != null and ($response.late? == true or (date now) - $started >= $limit) {
+    if $limit != null and ($response.late? == true or $took >= $limit) {
         return {
             kind: "timeout"
             reason: $"no complete answer within ($limit); set $env.($prefix)_TIMEOUT to allow more time, or to `0sec` for no limit"
@@ -309,96 +310,98 @@ def "nus http-send" [request: record]: nothing -> record<status: int, body: any,
     }
     let shown = $url | nus shown-url $base
     let body = $request.body? | default null
-    let started = date now
-    let response = try {
-        if $body == null {
-            match $request.method {
-                "get" => (
-                    http get --full --allow-errors --raw --max-time $limit --headers $headers $url
-                )
-                "delete" => (
-                    http delete --full --allow-errors --raw --max-time $limit --headers $headers $url
-                )
-                "post" => (
-                    http post --full --allow-errors --raw --max-time $limit --headers $headers $url ""
-                )
-                "put" => (
-                    http put --full --allow-errors --raw --max-time $limit --headers $headers $url ""
-                )
-                "patch" => (
-                    http patch --full --allow-errors --raw --max-time $limit --headers $headers $url ""
-                )
-                "head" => (
-                    http head --full --allow-errors --max-time $limit --headers $headers $url
-                )
-                "options" => (
-                    http options --full --allow-errors --max-time $limit --headers $headers $url
-                )
-                "trace" => (
-                    if (which curl | is-not-empty) {
-                        let hdr_args = $headers | transpose k v | each {|h| ["-H" $"($h.k): ($h.v)"] } | flatten
-                        let marker = "__NUS_HTTP_STATUS__:"
-                        # Below a millisecond, which curl would take for no limit, it is one.
-                        let seconds = if $limit == null { 0 } else { [($limit / 1sec) 0.001] | math max }
-                        # `-q`, which has to come first, leaves out the user's `.curlrc`, as the
-                        # other methods do. What curl prints about a failure can hold the URL and
-                        # the headers, so only its exit code is passed on.
-                        let res = (^curl -q -s --globoff --connect-timeout $seconds --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
-                        if $res.exit_code != 0 {
-                            {
-                                status: null
-                                error: $"curl ended with exit code ($res.exit_code), which `man curl` explains"
-                                body: null
-                                late: ($res.exit_code == 28)
+    let sent = timeit --output {
+        try {
+            if $body == null {
+                match $request.method {
+                    "get" => (
+                        http get --full --allow-errors --raw --max-time $limit --headers $headers $url
+                    )
+                    "delete" => (
+                        http delete --full --allow-errors --raw --max-time $limit --headers $headers $url
+                    )
+                    "post" => (
+                        http post --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                    )
+                    "put" => (
+                        http put --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                    )
+                    "patch" => (
+                        http patch --full --allow-errors --raw --max-time $limit --headers $headers $url ""
+                    )
+                    "head" => (
+                        http head --full --allow-errors --max-time $limit --headers $headers $url
+                    )
+                    "options" => (
+                        http options --full --allow-errors --max-time $limit --headers $headers $url
+                    )
+                    "trace" => (
+                        if (which curl | is-not-empty) {
+                            let hdr_args = $headers | transpose k v | each {|h| ["-H" $"($h.k): ($h.v)"] } | flatten
+                            let marker = "__NUS_HTTP_STATUS__:"
+                            # Below a millisecond, which curl would take for no limit, it is one.
+                            let seconds = if $limit == null { 0 } else { [($limit / 1sec) 0.001] | math max }
+                            # `-q`, which has to come first, leaves out the user's `.curlrc`, as the
+                            # other methods do. What curl prints about a failure can hold the URL and
+                            # the headers, so only its exit code is passed on.
+                            let res = (^curl -q -s --globoff --connect-timeout $seconds --max-time $seconds -X TRACE ...$hdr_args -w $"\n($marker)%{http_code}" $url | complete)
+                            if $res.exit_code != 0 {
+                                {
+                                    status: null
+                                    error: $"curl ended with exit code ($res.exit_code), which `man curl` explains"
+                                    body: null
+                                    late: ($res.exit_code == 28)
+                                }
+                            } else {
+                                let parts = $res.stdout | split row $"\n($marker)"
+                                let status = $parts | last | str trim | into int
+                                let body_text = $parts | slice 0..-2 | str join $"\n($marker)"
+                                {status: $status, body: $body_text}
                             }
                         } else {
-                            let parts = $res.stdout | split row $"\n($marker)"
-                            let status = $parts | last | str trim | into int
-                            let body_text = $parts | slice 0..-2 | str join $"\n($marker)"
-                            {status: $status, body: $body_text}
+                            nus unsent $request.method
                         }
-                    } else {
-                        nus unsent $request.method
-                    }
-                )
-                _ => (nus unsent $request.method)
-            }
-        } else {
-            let data = $body
-            # `http` writes a record or list as JSON for `application/json` only, so it is told
-            # that type for the others too, and a header names the operation's own, unless the call
-            # has one.
-            let as_json = (
-                $request.media != "application/json"
-                and $request.media =~ '(?i)^\s*(application/json|[^;]*\+json)\s*(;|$)'
-                and ($data | describe) =~ '^(record|table|list)'
-            )
-            let media = if $as_json { "application/json" } else { $request.media }
-            let headers = if $as_json and "content-type" not-in ($headers | columns | str lowercase) {
-                $headers | insert Content-Type $request.media
+                    )
+                    _ => (nus unsent $request.method)
+                }
             } else {
-                $headers
+                let data = $body
+                # `http` writes a record or list as JSON for `application/json` only, so it is told
+                # that type for the others too, and a header names the operation's own, unless the call
+                # has one.
+                let as_json = (
+                    $request.media != "application/json"
+                    and $request.media =~ '(?i)^\s*(application/json|[^;]*\+json)\s*(;|$)'
+                    and ($data | describe) =~ '^(record|table|list)'
+                )
+                let media = if $as_json { "application/json" } else { $request.media }
+                let headers = if $as_json and "content-type" not-in ($headers | columns | str lowercase) {
+                    $headers | insert Content-Type $request.media
+                } else {
+                    $headers
+                }
+                match $request.method {
+                    "delete" => (
+                        http delete --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media --data $data $url
+                    )
+                    "post" => (
+                        http post --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                    )
+                    "put" => (
+                        http put --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                    )
+                    "patch" => (
+                        http patch --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
+                    )
+                    _ => (nus unsent $request.method)
+                }
             }
-            match $request.method {
-                "delete" => (
-                    http delete --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media --data $data $url
-                )
-                "post" => (
-                    http post --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
-                )
-                "put" => (
-                    http put --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
-                )
-                "patch" => (
-                    http patch --full --allow-errors --raw --max-time $limit --headers $headers --content-type $media $url $data
-                )
-                _ => (nus unsent $request.method)
-            }
+        } catch {|err|
+            nus http-error $err
         }
-    } catch {|err|
-        nus http-error $err
     }
-    let failure = nus http-failure $response $request.method $prefix $started $limit
+    let response = $sent.output
+    let failure = nus http-failure $response $request.method $prefix $sent.time $limit
     let failed = if $failure != null {
         $failure.kind
     } else if $response.status >= 400 {

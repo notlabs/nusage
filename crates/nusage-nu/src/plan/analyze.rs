@@ -920,7 +920,7 @@ fn walk_call(
                 .working_set
                 .get_block(bid)
                 .span
-                .is_none_or(|s| s.start < ctx.prog.base_offset)
+                .is_none_or(|s| s.start < ctx.prog.first_offset)
         });
         if has_usage_attr || is_imported {
             let mut arg_strings: Vec<String> = subwords.iter().map(|s| (*s).to_string()).collect();

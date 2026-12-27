@@ -71,23 +71,13 @@ pub(crate) fn collect_from_program(
     handler: Option<&str>,
     has_prelude: bool,
 ) -> Vec<ExitReturn> {
-    let is_prelude_decl = |decl_id: nu_protocol::DeclId| -> bool {
-        has_prelude
-            && prog
-                .working_set
-                .get_decl(decl_id)
-                .block_id()
-                .and_then(|bid| prog.working_set.get_block(bid).span)
-                .is_some_and(|s| prog.line_of(s) == 1)
-    };
-
     let target_block: Option<Block> = if let Some(name) = handler.filter(|h| *h != "main") {
         prog.working_set
             .find_decl(name.as_bytes())
-            .filter(|id| prog.local_decls.contains(id) && !is_prelude_decl(*id))
+            .filter(|id| prog.local_decls.contains(id))
             .and_then(|id| prog.working_set.get_decl(id).block_id())
             .map(|bid| (**prog.working_set.get_block(bid)).clone())
-    } else if let Some(main_id) = prog.entrypoint_decl.filter(|id| !is_prelude_decl(*id)) {
+    } else if let Some(main_id) = prog.entrypoint_decl {
         prog.working_set
             .get_decl(main_id)
             .block_id()

@@ -51,7 +51,8 @@ def "nus http-error" [err: record]: nothing -> record {
 }
 
 # A span needs the kind of failure before the caller raises the error.
-def "nus http-failure" [response: record, method: string, prefix: string, started: datetime, limit: oneof<duration, nothing>]: nothing -> oneof<record, nothing> {
+# `took` is from `timeit`, as `date now` goes back when the system corrects its clock.
+def "nus http-failure" [response: record, method: string, prefix: string, took: duration, limit: oneof<duration, nothing>]: nothing -> oneof<record, nothing> {
     # Without an answer the status is null. An answer that breaks off keeps its status, and its body
     # is null, or what had arrived with an `error` beside it: neither is the whole body. One that has
     # no body to break off can also give null, when its headers say how that body would be encoded.
@@ -60,7 +61,7 @@ def "nus http-failure" [response: record, method: string, prefix: string, starte
     let bodyless = $method == "head" or $response.status in [204 304]
     let broken = $response.status == null or $response.error? != null or ($response.body == null and not $bodyless)
     if not $broken { return null }
-    if $limit != null and ($response.late? == true or (date now) - $started >= $limit) {
+    if $limit != null and ($response.late? == true or $took >= $limit) {
         return {
             kind: "timeout"
             reason: $"no complete answer within ($limit); set $env.($prefix)_TIMEOUT to allow more time, or to `0sec` for no limit"

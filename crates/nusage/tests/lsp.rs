@@ -633,7 +633,7 @@ fn package(name: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("greet")).unwrap();
     std::fs::write(
         dir.join("greet/mod.nu"),
-        "export def \"greet twice\" [n: int]: nothing -> int { $n * 2 }\n",
+        "export def \"greet twice\" [n: int]: nothing -> int { [($n * 2)] | first }\n",
     )
     .unwrap();
     std::fs::write(
@@ -678,6 +678,106 @@ fn a_call_is_checked_against_the_module_its_word_names() {
         "{other:?}"
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The module `greet` calls `first`: Nushell's own, also for a script that has a `first`, as the module is loaded before the script in a run.
+#[test]
+fn a_script_with_its_own_first_leaves_the_module_nushells() {
+    let root = package("first");
+    let vars = [
+        (
+            "NUS_MODULES",
+            format!("{{greet: '{}'}}", root.join("greet").display()),
+        ),
+        ("NUS_TOOLS", "{greeter: '1.2.0'}".to_string()),
+    ];
+    let script = root.join("script.nu");
+    let helper = root.join("helper.nu");
+    std::fs::write(&helper, "#!/usr/bin/env nus\nprint (greet twice 4)\n").unwrap();
+    let calls = [
+        "print (greet twice 3)\n".to_string(),
+        // Here only the called script's definition imports the module.
+        format!("nu {}\n", helper.display()),
+    ];
+    for call in calls {
+        let text = format!("#!/usr/bin/env nus\ndef first [a: string] {{ $a }}\n{call}");
+        std::fs::write(&script, &text).unwrap();
+        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .envs(vars.iter().map(|(key, value)| (key, value)))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !said.contains("Missing required"),
+                "{args:?} {call}: {said}"
+            );
+            assert!(
+                out.status.success() || args.contains(&"plan"),
+                "{args:?} {call}: {said}"
+            );
+        }
+    }
+    // An error where the module ends and the script begins is the module's.
+    let module = root.join("greet/mod.nu");
+    let good = std::fs::read_to_string(&module).unwrap();
+    std::fs::write(&module, format!("{good}export def z []")).unwrap();
+    std::fs::write(&script, "#!/usr/bin/env nus\nprint (greet twice 3)\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .envs(vars.iter().map(|(key, value)| (key, value)))
+        .output()
+        .unwrap();
+    let checked = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        checked.contains("mod.nu:2: Missing required positional argument"),
+        "{checked}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The line that nusage puts before a script uses Nushell's commands, whatever the script defines.
+#[test]
+fn a_script_can_define_commands_that_the_prelude_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    for own in [
+        "def \"do\" [a: string] { $a }",
+        "def default [a: string, b: string] { $a }",
+        "def \"into string\" [a: int] { $a }",
+    ] {
+        let text = format!("#!/usr/bin/env nus\n{own}\nwith-span step {{ print hi }}\n");
+        std::fs::write(&script, text).unwrap();
+        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{own} {args:?}: {out:?}");
+        }
+    }
+}
+
+/// An error at the end of a script is where the module that it imports begins, but not the module's.
+#[test]
+fn an_error_at_the_end_of_a_script_is_not_its_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    std::fs::write(dir.path().join("good.nu"), "export def one [] { 1 }\n").unwrap();
+    std::fs::write(&script, "#!/usr/bin/env nus\nuse good.nu\nprint (").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("line 3 [nu_parse_error]"), "{said}");
+    assert!(!said.contains("good.nu"), "{said}");
 }
 
 #[test]
