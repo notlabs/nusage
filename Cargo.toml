@@ -7,7 +7,11 @@ members = ["crates/*"]
 [profile.dev]
 debug = "line-tables-only"
 
-# Every `nus` and every start of the plugin reads a spec with it, and most tests start several.
+# Their debug information is a third of each program that is linked and cached.
+[profile.dev.package."*"]
+debug = false
+
+# It parses the spec that each start of the plugin and most commands read, and most tests start several.
 [profile.dev.package.usage-lib]
 opt-level = 3
 

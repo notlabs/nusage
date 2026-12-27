@@ -1087,8 +1087,9 @@ fn read_source(
             .at_line(first_line)
     })?;
     let kdl_line_of = crate::lines::line_of(&kdl);
+    let has_own_lines = inlined_own == own_kdl;
     let merged_line_of = |offset: usize| {
-        if inlined_own == own_kdl && offset >= template_prefix_len {
+        if has_own_lines && offset >= template_prefix_len {
             line_of(offset - template_prefix_len)
         } else {
             kdl_line_of(offset)
