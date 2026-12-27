@@ -522,12 +522,13 @@ Other commands return their text, and most still have their options checked.
 - An option before the command, as in `git -C dir status`, gets you the text. Use `cd` first to get the table.
 - Nushell drops a bare `--`, so quote it: `git log "--" README.md`. Without the quotes, `git checkout -- main` switches to a branch named `main`.
 - Nushell expands an unquoted pattern among the operands, as in `git add *.md`, and one in an interpolated string too. Write `git add ($"($dir)/*.md")` to leave the pattern to Git.
-- An option's value goes to Git as you wrote it, such as the pattern in `--exclude *.log`. That goes for `~` too: write `--file $"($nu.home-dir)/message"`. Quote a value that is `true` or `null`.
+- An option's value goes to Git as you wrote it, such as the pattern in `--exclude *.log`. That goes for `~` too: write `--file $"($nu.home-dir)/message"`. Quote a value that is `true`, `false` or `null`, in a list too. A count is a number, so `1_000` is 1000.
+- Quotes inside a word stay in it, and what is in parentheses there runs. Write `--message "fix:a (b)"` for `--message fix:"a (b)"`.
 - Nushell counts a switch once, so `git clean -ff` needs `^git`.
 - Options reach Git before the operands, in the order that Git lists them. Where another order matters, as in `git grep --not -e a`, use `^git`.
 - A name or message that isn't UTF-8 has `�` for the bytes that aren't.
 
-`nus check` reports the unquoted `--`, the interpolated pattern, the `~` in an option's value and the repeated switch. Run it on a script before you use it.
+`nus check` reports the unquoted `--`, the interpolated pattern, the `~/` in an option's value, the quotes inside a word and the repeated switch. Run it on a script before you use it.
 
 Mise runs the `choices run=…` of a task before it puts the project's tools on `PATH`.
 Start such a command with `mise exec --`, as in `choices run="mise exec -- nus tags.nu"`.

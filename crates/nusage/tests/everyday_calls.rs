@@ -128,6 +128,8 @@ fn check_reports_what_nushell_would_change() {
         // The binary takes the next word too.
         "vcs push --sign key origin",
         "vcs push origin \"--\" main",
+        "vcs push --port \"a 'b'\" 'a \"b\"' r#'a \"b\"'# `a b` $\"it's\"",
+        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob)",
         "vcs push origin -f # -- not a word of the call",
     ] {
         let out = check_with(&module, &dir, call);
@@ -162,6 +164,44 @@ fn check_reports_what_nushell_would_change() {
             "vcs push --port ~/a origin",
             "`vcs push` gets the `~` of `--port ~/a` as it is written; write `$\"($nu.home-dir)/a\"` for the home directory, or quote it",
         ),
+        (
+            "vcs push ...[a ...[$\"($env.PWD)/*\"]]",
+            "Nushell expands the pattern in `$\"($env.PWD)/*\"` for `vcs push`",
+        ),
+        (
+            "let dir = 'a'; vcs push ~/($dir)/*.md",
+            "write `($\"($nu.home-dir)/($dir)/*.md\")` to pass it as it is",
+        ),
+        (
+            "vcs push --port `~/a b` origin",
+            "`vcs push` gets the `~` of `--port `~/a b`` as it is written; write `$\"($nu.home-dir)/a b\"` for the home directory",
+        ),
+        (
+            "vcs push --port ~/\"a b\" origin",
+            "write `$\"($nu.home-dir)/a b\"` for the home directory",
+        ),
+        (
+            "vcs push --port=fix:\"a b\" origin",
+            "`vcs push` gets the quotes inside `fix:\"a b\"` as they are written; write `\"fix:a b\"`",
+        ),
+        (
+            "vcs push --port a\"\\\"b\\\"\"'c d' origin",
+            "as they are written; write `\"a\\\"b\\\"c d\"`",
+        ),
+        (
+            "vcs push origin dir/`a b`/*.md",
+            "write `(\"dir/a b/*.md\" | into glob)`",
+        ),
+        ("vcs push ...[a~/'b c' ~/'b c']", "write `\"a~/b c\"`"),
+        (
+            "vcs push --port fix:\"a (1 + 1)\" origin",
+            "`vcs push` gets the quotes inside `fix:\"a (1 + 1)\"` as they are written; write `\"fix:a (1 + 1)\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push x($dir)\"b c\"",
+            "write `$\"x($dir)b c\"`",
+        ),
+        ("vcs push ~/'b c'", "write `$\"($nu.home-dir)/b c\"`"),
         (
             "vcs push origin -- main",
             "Nushell drops the `--` of `vcs push`; write `\"--\"` to pass it on",

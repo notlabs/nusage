@@ -1,12 +1,12 @@
 //! Calls of a generated command that Nushell accepts and a script does not mean.
 //!
 //! The root of a generated module is a `def --wrapped`, so a misspelled `jj stauts` parses and fails only when it runs.
-//! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, and a flag whose value is optional takes the next word for it.
+//! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, quotes inside a word stay in it, and a flag whose value is optional takes the next word for it.
 
 use std::collections::HashSet;
 
-use nu_protocol::ast::{Argument, Call, Expr, Expression, ListItem, Traverse};
-use nu_protocol::engine::Command;
+use nu_protocol::ast::{Argument, Call, Expr, Expression, ExternalArgument, ListItem, Traverse};
+use nu_protocol::engine::{Command, StateWorkingSet};
 use nu_protocol::{DeclId, Span, SyntaxShape, Value, did_you_mean};
 use nusage_spec::forward::Forward;
 
@@ -34,6 +34,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
                 dropped_dashes(prog, expr, call),
                 interpolated_pattern(prog, call),
                 unexpanded_home(prog, call),
+                quotes_inside(prog, call),
             ]
             .into_iter()
             .flatten()
@@ -235,11 +236,11 @@ fn next_word_taken(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
     })
 }
 
-/// The words of an argument: itself, or those of a list that is written out.
+/// The words of an argument: itself, or those of a list that is written out, and of a list spread in it.
 fn words(value: &Expression) -> Vec<&Expression> {
     match &value.expr {
         Expr::FullCellPath(path) if path.tail.is_empty() => words(&path.head),
-        Expr::List(items) => items.iter().map(ListItem::expr).collect(),
+        Expr::List(items) => items.iter().map(ListItem::expr).flat_map(words).collect(),
         _ => vec![value],
     }
 }
@@ -264,17 +265,13 @@ fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'stat
     if declared(decl, "arg", "double_dash=preserve").is_empty() {
         return None;
     }
-    let word = prog.span_text(value.span);
-    let text = if word.starts_with('$') {
-        word.clone()
-    } else {
-        format!("$\"{word}\"")
-    };
     Some((
         "interpolated_pattern",
         format!(
-            "Nushell expands the pattern in `{word}` for `{}`; write `({text})` to pass it as it is",
-            decl.name()
+            "Nushell expands the pattern in `{}` for `{}`; write `({})` to pass it as it is",
+            prog.span_text(value.span),
+            decl.name(),
+            quoted(prog, value)
         ),
     ))
 }
@@ -299,19 +296,130 @@ fn unexpanded_home(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
         {
             return None;
         }
-        let word = words(value)
-            .into_iter()
-            .map(|value| prog.span_text(value.span))
-            .find(|word| word == "~" || word.starts_with("~/"))?;
+        let value = words(value).into_iter().find(|value| {
+            let word = prog.span_text(value.span);
+            // Backticks make one word of `~/a b`, and leave it unquoted.
+            let word = word.trim_matches('`');
+            word == "~" || word.starts_with("~/")
+        })?;
         Some((
             "unexpanded_home",
             format!(
-                "`{}` gets the `~` of `{} {word}` as it is written; write `$\"($nu.home-dir){}\"` for the home directory, or quote it",
+                "`{}` gets the `~` of `{} {}` as it is written; write `{}` for the home directory, or quote it",
                 decl.name(),
                 spelled(key),
-                &word[1..]
+                prog.span_text(value.span),
+                quoted(prog, value)
             ),
         ))
+    })
+}
+
+/// Quotes inside a word, `--message=fix:"a (b)"`: Nushell removes them for `^git`, and for a command it leaves them in and runs what is in parentheses.
+fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+        return None;
+    }
+    let (value, operand) = call
+        .arguments
+        .iter()
+        .flat_map(|arg| {
+            let (value, operand) = match arg {
+                Argument::Positional(value) | Argument::Spread(value) => (Some(value), true),
+                Argument::Named((_, _, value)) => (value.as_ref(), false),
+                Argument::Unknown(_) => (None, false),
+            };
+            let words = value.map(words).unwrap_or_default();
+            words.into_iter().map(move |value| (value, operand))
+        })
+        .find(|(value, _)| {
+            let word = prog.span_text(value.span);
+            // After an opening `(…)` the quotes stay in for `^git` too.
+            if word.starts_with(['"', '\'', '`', '$', '(']) || word.starts_with("r#") {
+                return false;
+            }
+            match &value.expr {
+                Expr::String(_) | Expr::GlobPattern(..) => word.contains(QUOTES),
+                Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => parts
+                    .iter()
+                    .any(|part| matches!(&part.expr, Expr::String(text) if text.contains(QUOTES))),
+                _ => false,
+            }
+        })?;
+    let mut text = quoted(prog, value);
+    if operand && text.contains(['*', '?', '[']) {
+        text = format!("({text} | into glob)");
+    }
+    Some((
+        "quotes_inside",
+        format!(
+            "`{}` gets the quotes inside `{}` as they are written; write `{text}`",
+            decl.name(),
+            prog.span_text(value.span)
+        ),
+    ))
+}
+
+const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// A word as one quoted string, with the value that `^git` would get of it.
+fn quoted(prog: &ParsedProgram<'_>, value: &Expression) -> String {
+    let word = prog.span_text(value.span);
+    if word.starts_with('$') {
+        return word;
+    }
+    if word.starts_with('(') {
+        return format!("$\"{word}\"");
+    }
+    let mut parts = external(prog, &word).unwrap_or_else(|| vec![Part::Text(word)]);
+    let mut home = "";
+    if let Some(Part::Text(text)) = parts.first_mut()
+        && (text == "~" || text.starts_with("~/"))
+    {
+        text.remove(0);
+        home = "($nu.home-dir)";
+    }
+    if let ([Part::Text(text)], "") = (parts.as_slice(), home) {
+        return crate::word(text);
+    }
+    let parts: String = parts
+        .into_iter()
+        .map(|part| match part {
+            Part::Text(text) => text
+                .replace('\\', r"\\")
+                .replace('"', "\\\"")
+                .replace('(', r"\("),
+            Part::Code(code) => code,
+        })
+        .collect();
+    format!("$\"{home}{parts}\"")
+}
+
+enum Part {
+    Text(String),
+    Code(String),
+}
+
+/// What Nushell makes of a bare word for an external command.
+fn external(prog: &ParsedProgram<'_>, word: &str) -> Option<Vec<Part>> {
+    let mut ws = StateWorkingSet::new(prog.working_set.permanent_state);
+    let block = nu_parser::parse(&mut ws, None, format!("^x {word}").as_bytes(), false);
+    let Expr::ExternalCall(_, args) = &block.pipelines.first()?.elements.first()?.expr.expr else {
+        return None;
+    };
+    let ExternalArgument::Regular(value) = args.first()? else {
+        return None;
+    };
+    let part = |value: &Expression| match &value.expr {
+        Expr::String(text) | Expr::GlobPattern(text, _) => Part::Text(text.clone()),
+        _ => Part::Code(String::from_utf8_lossy(ws.get_span_contents(value.span)).into_owned()),
+    };
+    Some(match &value.expr {
+        Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
+            parts.iter().map(part).collect()
+        }
+        _ => vec![part(value)],
     })
 }
 
