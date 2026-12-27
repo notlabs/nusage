@@ -770,20 +770,20 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
 /// `nu` knows `$nu` when it parses a script, so a constant and a default can use it, as `std/util` does.
 /// A plan has none of its values, which are those of this machine and of `nus`, and not of the run.
 #[test]
-fn a_plan_keeps_what_comes_from_nu_open() {
+fn a_plan_does_not_know_the_values_of_nu() {
     let dir = std::env::temp_dir().join(format!("nusage-plan-nu-const-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("host.nu"),
-        "export const exe = $nu.current-exe\nexport def show [--exe = $nu.current-exe] { print $exe }\nexport def show-exe [] { print $exe }\n",
+        "export const exe = $nu.current-exe\nexport def show [--exe = $nu.current-exe] { rm $exe }\n",
     )
     .unwrap();
     for name in ["one.nu", "two.nu"] {
         std::fs::write(dir.join(name), "export def first [] { 'module' }\n").unwrap();
     }
     let script = dir.join("script.nu");
-    let report = |source: &str| {
+    let kind = |source: &str| {
         std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_nus"))
             .arg("check")
@@ -791,198 +791,25 @@ fn a_plan_keeps_what_comes_from_nu_open() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{source}: {out:?}");
-        plan(&script, &PlanOptions::default()).unwrap()
+        plan(&script, &PlanOptions::default())
+            .unwrap()
+            .analysis
+            .kind
     };
-    for (source, residual) in [
-        ("use std *\nprint ok", "print ok"),
-        // `nu` has this one with its `sqlite` feature.
-        ("use std-rfc/kv *\nprint ok", "print ok"),
-        ("use std/util [null_device ellie]\nprint ok", "print ok"),
-        (
-            "def main [--exe = $nu.current-exe] { if $exe =~ 'nus$' { print is-nus } else { print is-nu } }",
-            "if (($nu.current-exe) =~ 'nus$') { print is-nus } else { print is-nu }",
-        ),
-        ("use host.nu *\nshow", "print $nu.current-exe"),
-    ] {
-        let report = report(source);
-        let text = &report.partial_eval.residual_script;
-        assert_eq!(
-            report.analysis.kind,
-            AnalysisKind::Closed,
-            "{source}: {:?}",
-            report.diagnostics
-        );
-        assert!(text.contains(residual), "{source}: {text}");
-    }
-    // A name in the source of a value can mean something else where the value is read, and a file that `$nu` names isn't read.
-    std::fs::write(dir.join("temp.nu"), "export def loaded [] { 1 }\n").unwrap();
-    let temp = dir.strip_prefix(std::env::temp_dir()).unwrap();
-    let by_host = format!(
-        "use ($nu.temp-dir | path join {:?}) *\nloaded",
-        temp.join("temp.nu")
-    );
+    // `nu` has this one with its `sqlite` feature.
+    let source = "use std-rfc/kv *\nprint ok";
+    assert_eq!(kind(source), AnalysisKind::Closed, "{source}");
     for source in [
-        "use host.nu [exe]\nprint $exe",
-        "use host.nu *\nconst exe = $nu.temp-dir\nshow-exe",
+        "use host.nu *\nshow",
+        "use host.nu [exe]\nrm $exe",
+        // One of its constants uses `$nu`.
+        "use std *\nprint ok",
         "const home = $nu.home-dir\nif $home == '/x' { rm a } else { rm b }",
-        "const dir = $nu.temp-dir\ndef clean [] { rm $dir }\nlet dir = $nu.home-dir\nclean",
-        "const dir = $nu.temp-dir\ndef clean [--dir = $dir] { rm $dir }\nlet dir = $nu.home-dir\nclean",
+        "def main [--exe = $nu.current-exe] { if $exe == null { rm a } else { rm b } }",
         // The name of a file that is already loaded.
-        "def first [] { 'mine' }\nuse one.nu\nconst f = if $nu.pid > 0 { 'one.nu' } else { 'two.nu' }\nuse $f *\nif (first) == mine { rm a } else { rm b }",
-        by_host.as_str(),
+        "use one.nu\nconst f = if $nu.pid > 0 { 'one.nu' } else { 'two.nu' }\nuse $f *\nif (first) == mine { rm a } else { rm b }",
     ] {
-        let report = report(source);
-        assert_eq!(
-            report.analysis.kind,
-            AnalysisKind::Unsupported,
-            "{source}: {}",
-            report.partial_eval.residual_script
-        );
-    }
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// A generated module calls its program through a private helper, which isn't the program of nus.
-#[test]
-fn a_call_of_a_generated_module_is_one_of_its_program() {
-    let dir = std::env::temp_dir().join(format!("nusage-plan-module-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let script = dir.join("script.nu");
-    std::fs::write(&script, "#!/usr/bin/env nus\nrepo describe -m [a b]\n").unwrap();
-    let module = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures/binary-everyday/expected/repo.nu");
-    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .env("NUS_MODULES", format!("{{repo: {module:?}}}"))
-        .args(["plan", "--residual"])
-        .arg(&script)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let residual = String::from_utf8(out.stdout).unwrap();
-    assert!(!residual.contains("nus argv"), "{residual}");
-    assert!(residual.contains("^repo describe"), "{residual}");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// A residual has the bodies of blocks that always run, helpers and called scripts where they are used.
-/// It has to print what the script does, or the plan says that it can't.
-#[test]
-fn a_residual_prints_what_the_script_does() {
-    let dir = std::env::temp_dir().join(format!("nusage-plan-output-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    for (name, source) in [
-        ("child.nu", "let at = $nu.temp-dir\nprint $at"),
-        (
-            "early.nu",
-            "if ($nu.temp-dir | path exists) { print early; return }\nprint late",
-        ),
-        (
-            "both.nu",
-            "if ($nu.temp-dir | path exists) { print early; return } else { return 4 }",
-        ),
-        (
-            "main.nu",
-            "def main [] { if ($nu.temp-dir | path exists) { print early; return }; print late }",
-        ),
-        (
-            "known.nu",
-            "for i in [1 2] { print $i }\nprint a\nprint a\nlet ok = true",
-        ),
-        ("value.nu", "let at = $nu.temp-dir\nprint $at\nreturn 5"),
-    ] {
-        std::fs::write(dir.join(name), format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
-    }
-    let print = |command: &mut Command| {
-        let out = command.current_dir(&dir).output().unwrap();
-        assert!(out.status.success(), "{command:?}: {out:?}");
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let join = "def join [x] { let out = ($nu.temp-dir | path join $x); return $out }";
-    let maybe =
-        "def maybe [x] { if ($nu.temp-dir | path exists) { print $x; return 1 }; print no }";
-    std::thread::scope(|threads| {
-        for (index, source) in [
-            // Another variable with the name of one outside.
-            "let at = $nu.home-dir\nif true { let at = $nu.temp-dir; print $at }\nprint done",
-            "let at = $nu.home-dir\nlet at = $nu.temp-dir\nprint $at",
-            "let at = $nu.home-dir\nif $at == a { let at = $nu.temp-dir; print $at }\nprint $at",
-            "let at = $nu.home-dir\n[1 2] | each {|at| $at } | print\nprint $at",
-            "def show [x] { print $x; let at = $nu.temp-dir; print $at }\nlet at = $nu.home-dir\nshow $at",
-            "let at = $nu.home-dir\nrun child.nu\nprint $at",
-            // The last statement of a body.
-            "run child.nu",
-            "for i in [1 2] { print $nu.temp-dir $i }",
-            "for i in [1 2] { let at = $nu.temp-dir; print $at $i }",
-            "for i in [1 2] { $nu.temp-dir | path join a }",
-            "def f [] { for i in [1 2] { print $nu.temp-dir $i } }\nlet x = f\nprint $x",
-            "def f [x] { print $x; return $x }\nlet r = f 3\nprint $r",
-            // A `return` ends only the helper or the called script.
-            &format!("{join}\nprint (join a) (join b)"),
-            &format!("let out = $nu.home-dir\n{join}\nprint $out (join a)"),
-            &format!("{maybe}\nmaybe a\nmaybe b\nprint end"),
-            "def f [] { for x in [$nu.temp-dir b] { if ($x | path exists) { return $x } }; print no }\nf\nprint end",
-            "run early.nu\nprint end",
-            "run both.nu\nprint end",
-            "run main.nu\nprint end",
-            "run known.nu\nprint end",
-            "run value.nu\nprint end",
-            "let at = $nu.home-dir\nlet value = run value.nu\nprint $at $value",
-            // Two statements that look the same.
-            "for i in [1 2] { print a; print a }",
-            "def f [] { print a; print a }\nf",
-            "def f [x] { print $x; return $x }\nprint (f 3)",
-            &format!("{maybe}\ndef twice [] {{ maybe a; maybe a }}\ntwice\nprint end"),
-            // A row condition has a variable of its own.
-            "let k = $nu.temp-dir\nprint ([{name: a} {name: $k}] | where name == $k | length)",
-            "def size [] { let n = ($nu.temp-dir | str length); return $n }\nmut n = 0\nif (size) > 2 { $n = 2 }\nprint $n",
-            "let it = $nu.temp-dir\nprint ([$nu.temp-dir b] | where $it == b | length) $it",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let source = source.to_string();
-            let (dir, print) = (&dir, &print);
-            threads.spawn(move || {
-                let script = dir.join(format!("script{index}.nu"));
-                std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
-                let report = plan(&script, &PlanOptions::default()).unwrap();
-                let residual = &report.partial_eval.residual_script;
-                assert_eq!(
-                    report.analysis.kind,
-                    AnalysisKind::Closed,
-                    "{source}: {:?}",
-                    report.analysis.unsupported_reasons
-                );
-                let expected = print(Command::new(env!("CARGO_BIN_EXE_nus")).arg(&script));
-                let printed = print(Command::new("nu").args(["-n", "-c", residual]));
-                assert_eq!(printed, expected, "{source}\n---\n{residual}");
-            });
-        }
-    });
-    let script = dir.join("script.nu");
-    for source in [
-        "let at = $nu.home-dir\nif true { let at = $nu.temp-dir; print $at }\nprint $at",
-        "def show [x] { let at = $nu.temp-dir; print $x $at }\nlet at = $nu.home-dir\nshow $at",
-        "for at in (ls | get name) { if true { let at = $nu.temp-dir; print $at }; print $at }",
-        "def count [x] { let out = (ls | length) + $x; return $out }\nprint (count 1) (count 2)",
-        "def next [] { let n = (^echo 5 | into int); return $n }\nmut n = 0\n$n = (next)\nprint $n",
-        "def has [k] { [$nu.temp-dir x] | where $it == $k | length }\n[x y] | each {|it| has $it } | str join , | print",
-        "def has [k] { [[name]; [x]] | where name == $k | length }\n[x y] | each {|it| has $it } | str join , | print",
-    ] {
-        std::fs::write(&script, format!("#!/usr/bin/env nus\n{source}\n")).unwrap();
-        let report = plan(&script, &PlanOptions::default()).unwrap();
-        assert!(
-            report
-                .analysis
-                .unsupported_reasons
-                .iter()
-                .any(|reason| reason.starts_with("two variables have the name")),
-            "{source}: {:?}\n{}",
-            report.analysis.unsupported_reasons,
-            report.partial_eval.residual_script
-        );
+        assert_eq!(kind(source), AnalysisKind::Unsupported, "{source}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

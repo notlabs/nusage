@@ -19,17 +19,18 @@ pub(crate) static ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
 });
 
 /// [`ENGINE`] with the standard library, which `nu` loads before it runs a script: without it, `use std/…` is a parse error here and not there.
-/// `$nu` has no value here, so nothing that a plan says can come from this machine or process.
-pub(crate) static PLAN_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+/// `$nu` has no value here, so nothing that an analysis says can come from this machine or process.
+pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
     let mut engine_state = ENGINE.clone();
     nu_std::load_standard_library(&mut engine_state)
         .expect("Nushell's own standard library parses");
     engine_state
 });
 
-/// [`PLAN_ENGINE`] with `$nu`, which `nu` knows when it parses a script: a constant can use it, as one in `std/util` does.
-pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
-    let mut engine_state = PLAN_ENGINE.clone();
+/// [`STD_ENGINE`] with `$nu`, which `nu` knows when it parses a script: a constant can use it, as one in `std/util` does.
+/// It is only for finding syntax errors.
+pub(crate) static SYNTAX_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
+    let mut engine_state = STD_ENGINE.clone();
     if let Ok((dirs, _)) =
         nu_config::resolve_paths(&nu_config::SystemEnv, &nu_config::CliOverrides::default())
     {
@@ -748,9 +749,6 @@ pub struct ScriptCheckError {
     pub line: usize,
     pub code: &'static str,
     pub message: String,
-    /// What Nushell says, for an error of another file or at the end of this one.
-    /// Its language server puts both at the end of the document.
-    pub at_end: Option<String>,
 }
 
 /// Extra `$usage` fields valid for the resolved command beyond its visible Nu signature (hidden flags, ancestor-only bindings, and `external` when `external_subcommand` is enabled).

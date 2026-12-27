@@ -747,11 +747,11 @@ impl Collector<'_> {
                     _ => None,
                 }
             }
-            Expr::Var(vid) => self
-                .consts
-                .get(vid)
-                .or_else(|| self.prog.constant(*vid))
-                .cloned(),
+            Expr::Var(vid) => self.consts.get(vid).cloned().or_else(|| {
+                (*vid != nu_protocol::NU_VARIABLE_ID)
+                    .then(|| self.prog.working_set.get_constant(*vid).ok().cloned())
+                    .flatten()
+            }),
             Expr::Collect(_, inner) => self.eval_const(inner),
             Expr::FullCellPath(fcp) if fcp.tail.is_empty() => self.eval_const(&fcp.head),
             Expr::Subexpression(bid) | Expr::Block(bid) => {

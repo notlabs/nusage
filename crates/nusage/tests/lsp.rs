@@ -720,61 +720,23 @@ fn a_script_with_its_own_first_leaves_the_module_nushells() {
                 "{args:?} {call}: {said}"
             );
         }
-        let (_, diagnostics) = session_with(&["lsp"], &vars, &text, None, &[]);
-        let said = said(&diagnostics);
-        assert!(said.is_empty(), "{call}: {said:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// Nushell's server puts the errors of a module at the end of the script, where the false ones of the test above are too.
-#[test]
-fn a_real_error_of_a_module_is_shown_and_a_false_one_is_not() {
-    let root = package("real");
-    let vars = [
-        (
-            "NUS_MODULES",
-            format!("{{greet: '{}'}}", root.join("greet").display()),
-        ),
-        ("NUS_TOOLS", "{greeter: '1.2.0'}".to_string()),
-    ];
-    let errors = |text: &str| {
-        let (_, diagnostics) = session_with(&["lsp"], &vars, text, None, &[]);
-        said(&diagnostics)
-    };
-    // The script's own call of its `first` is wrong, and the one in the module isn't.
-    let own =
-        errors("#!/usr/bin/env nus\ndef first [a: string] { $a }\nprint (greet twice 3)\nfirst\n");
-    assert!(
-        !own.is_empty() && own.iter().all(|(line, _)| *line == 3),
-        "{own:?}"
-    );
-
-    let text = "#!/usr/bin/env nus\nprint (greet twice 3)\n";
-    let script = root.join("script.nu");
-    std::fs::write(&script, text).unwrap();
+    // An error where the module ends and the script begins is the module's.
     let module = root.join("greet/mod.nu");
     let good = std::fs::read_to_string(&module).unwrap();
-    for (bad, message) in [
-        (format!("use missing.nu\n{good}"), "not found"),
-        // The error is where the module ends and the script begins.
-        (
-            format!("{good}export def z []"),
-            "mod.nu:2: Missing required positional argument",
-        ),
-    ] {
-        std::fs::write(&module, &bad).unwrap();
-        let shown = errors(text);
-        assert!(!shown.is_empty(), "{bad}");
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
-            .arg("check")
-            .arg(&script)
-            .envs(vars.iter().map(|(key, value)| (key, value)))
-            .output()
-            .unwrap();
-        let checked = String::from_utf8_lossy(&out.stderr);
-        assert!(checked.contains(message), "{bad}: {checked}");
-    }
+    std::fs::write(&module, format!("{good}export def z []")).unwrap();
+    std::fs::write(&script, "#!/usr/bin/env nus\nprint (greet twice 3)\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .envs(vars.iter().map(|(key, value)| (key, value)))
+        .output()
+        .unwrap();
+    let checked = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        checked.contains("mod.nu:2: Missing required positional argument"),
+        "{checked}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

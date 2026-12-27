@@ -1,6 +1,5 @@
 //! Phase B — Invocation-Time Partial Evaluator & Canonical Residual Nushell Emitter directly over `nu_protocol::ast`.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,8 +21,8 @@ use super::catalog::{
 };
 use super::{
     CalleeSource, ConcreteCall, ParsedProgram, PartialEval, PipelineInput, PlanDiagnostic,
-    RequirementEntry, build_engine, build_plan_engine, called_script_requirements,
-    lookup_callee_source, parse_program_with_header, push_requirement, resolve_run_script,
+    RequirementEntry, build_engine, called_script_requirements, lookup_callee_source,
+    parse_program_with_header, push_requirement, resolve_run_script,
 };
 
 #[derive(Debug, Clone)]
@@ -140,10 +139,6 @@ struct MutVarInfo {
 #[derive(Debug, Clone, Default)]
 struct EnvScope {
     by_id: HashMap<VarId, AbsVal>,
-    /// When each value of `by_id` was made: see [`EnvScope::tick`].
-    made_at: HashMap<VarId, u64>,
-    /// Counts the declarations in the residual, for all scopes of a script.
-    clock: Rc<Cell<u64>>,
     mut_vars: HashMap<VarId, MutVarInfo>,
     /// Variable names for resolving local `$usage` bindings inside synthetic shadow `def`s.
     var_names: HashMap<VarId, String>,
@@ -154,11 +149,6 @@ struct EnvScope {
 }
 
 impl EnvScope {
-    fn tick(&self) -> u64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
     fn invalidate_env_from_branch(&mut self, branch: &EnvScope) {
         if branch.env_all_invalidated {
             self.env_all_invalidated = true;
@@ -175,14 +165,12 @@ impl EnvScope {
     fn set(&mut self, id: Option<VarId>, val: AbsVal) {
         if let Some(vid) = id {
             self.by_id.insert(vid, val);
-            self.made_at.insert(vid, self.clock.get());
         }
     }
 
     fn set_named(&mut self, id: Option<VarId>, name: Option<&str>, val: AbsVal) {
         if let Some(vid) = id {
             self.by_id.insert(vid, val);
-            self.made_at.insert(vid, self.clock.get());
             if let Some(n) = name {
                 self.var_names.insert(vid, n.to_string());
             }
@@ -249,24 +237,6 @@ fn combine_branch_flows(flows: &[&ControlFlow], stmt: String) -> ControlFlow {
 }
 
 #[derive(Clone, Default)]
-struct Names {
-    /// When a variable of each name was first and last declared: see [`EnvScope::tick`].
-    /// A text that is older than the first one has the name in a block of its own.
-    declared: HashMap<String, (u64, u64)>,
-    /// The names in what the current statement has read so far.
-    read: BTreeSet<String>,
-}
-
-/// The names of the variables in a residual text.
-fn names_in(text: &str) -> impl Iterator<Item = &str> {
-    text.split('$').skip(1).filter_map(|rest| {
-        let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
-        let name = &rest[..end.unwrap_or(rest.len())];
-        (!name.is_empty()).then_some(name)
-    })
-}
-
-#[derive(Clone, Default)]
 struct PevalState {
     calls: Vec<ConcreteCall>,
     reads: BTreeSet<String>,
@@ -281,106 +251,15 @@ struct PevalState {
     pruned_branches: usize,
     folded_const_calls: usize,
     statements: Vec<String>,
-    /// How many statements there were when the last one was the value of what was just evaluated.
-    /// A value that isn't there yet can have the same text as the last statement.
-    emitted_at: Option<usize>,
-    /// The variables of the residual after `statements`.
-    names: Names,
     diagnostics: Vec<PlanDiagnostic>,
     flow: ControlFlow,
     /// Set when an unknown conditional branch exited early (`return`/`break`/`continue`/`error make`), so subsequent statements in the enclosing block are conditionally executed (`may`).
     may_exit_guard: Option<String>,
-    /// Set when a residual conditional has a `return`, so the statements can't go into another body as they are.
-    open_return: bool,
     /// Set when a residual conditional emitted an unresolved `break` or `continue` (used to bail out of loop unrolling).
     unresolved_loop_jump: bool,
 }
 
 impl PevalState {
-    /// Add a statement that is also the value of what is evaluated.
-    fn emit(&mut self, statement: String) {
-        self.statements.push(statement);
-        self.emitted_at = Some(self.statements.len());
-    }
-
-    /// Whether the value that was just evaluated is the last statement.
-    fn is_emitted(&self) -> bool {
-        self.emitted_at == Some(self.statements.len())
-    }
-
-    /// Start a block, and give the names outside it.
-    fn enter_block(&mut self) -> Names {
-        let outside = self.names.clone();
-        self.names.read.clear();
-        outside
-    }
-
-    /// Take the statements since `start` for a block of their own, whose variables end with it.
-    fn split_block(&mut self, start: usize, outside: Names) -> Vec<String> {
-        self.names = outside;
-        self.emitted_at = None;
-        self.statements.split_off(start)
-    }
-
-    /// End a block whose statements go in front of the current one, where their variables hide others.
-    fn leave_spliced(&mut self, outside: Names) {
-        let hidden = outside.read.iter().find(|name| {
-            let before = outside.declared.get(*name);
-            before.is_some() && before != self.names.declared.get(*name)
-        });
-        if let Some(name) = hidden.cloned() {
-            self.push_hidden(&name);
-        }
-        self.names.read = outside.read;
-    }
-
-    fn push_hidden(&mut self, name: &str) {
-        self.push_unsupported(format!(
-            "two variables have the name `${name}`, and the residual script would read the wrong one"
-        ));
-    }
-
-    fn note_return(&mut self, flow: &ControlFlow) {
-        self.open_return |= flow.is_return();
-    }
-
-    /// From here on the residual has a variable `name`, which hides another one of that name.
-    fn declare(&mut self, scope: &EnvScope, name: &str) {
-        let now = scope.tick();
-        // Every script has an `$in`.
-        let first = if name == "in" { 0 } else { now };
-        let times = self.names.declared.entry(name.to_string());
-        times.or_insert((first, now)).1 = now;
-    }
-
-    /// A residual names variables, and has the bodies of helpers, called scripts and blocks that always run without a scope of their own.
-    /// So the name in a value can have come to mean another variable since the value was made.
-    fn check_hidden(&mut self, scope: &EnvScope, id: VarId) {
-        let Some(AbsVal::Unknown(Some(text))) = scope.get(id) else {
-            return;
-        };
-        let made = scope.made_at.get(&id).copied().unwrap_or_default();
-        let hidden = names_in(text)
-            .find(|name| {
-                self.names
-                    .declared
-                    .get(*name)
-                    .is_some_and(|(first, last)| *first <= made && made < *last)
-            })
-            .map(str::to_string);
-        if let Some(name) = hidden {
-            self.push_hidden(&name);
-        }
-    }
-
-    /// A constant or default from `$nu` has no value in a plan.
-    /// Its source can't replace it, as a name in there can mean another variable where it is read.
-    fn push_host_value(&mut self, name: &str) {
-        self.push_unsupported(format!(
-            "the value of `{name}` comes from `$nu`, which a plan doesn't know"
-        ));
-    }
-
     fn push_unsupported(&mut self, reason: String) {
         if !reason.is_empty() && !self.unsupported_reasons.contains(&reason) {
             self.unsupported_reasons.push(reason);
@@ -518,7 +397,7 @@ pub(crate) fn partial_eval(
         {
             scope.set(param.var_id, AbsVal::Known(usage_record.clone()));
         } else {
-            bind_signature_params(prog, &sig, args, &mut scope);
+            bind_signature_params(&sig, args, &mut scope);
         }
     }
 
@@ -548,7 +427,6 @@ pub(crate) fn partial_eval(
             eval_def_body(
                 &mut ctx,
                 bid,
-                true,
                 &mut scope,
                 initial_pipe_in.as_ref(),
                 None,
@@ -718,7 +596,6 @@ pub(crate) fn partial_eval(
 }
 
 fn bind_signature_params(
-    prog: &ParsedProgram<'_>,
     sig: &nu_protocol::Signature,
     args: &serde_json::Map<String, JVal>,
     scope: &mut EnvScope,
@@ -734,11 +611,9 @@ fn bind_signature_params(
             .get(key)
             .or_else(|| args.get(&alt))
             .map(jval_to_nu_value)
-            .map_or_else(
-                || default_of(prog, p.var_id, &p.default_value, false),
-                AbsVal::Known,
-            );
-        scope.set_named(p.var_id, Some(key), val);
+            .or_else(|| p.default_value.clone())
+            .unwrap_or_else(|| Value::nothing(Span::unknown()));
+        scope.set_named(p.var_id, Some(key), AbsVal::Known(val));
     }
     if let Some(rest) = &sig.rest_positional {
         let key = rest.name.as_str();
@@ -763,38 +638,22 @@ fn bind_signature_params(
             .get(key)
             .or_else(|| args.get(&alt))
             .map(jval_to_nu_value)
-            .map_or_else(
-                || default_of(prog, f.var_id, &f.default_value, f.arg.is_none()),
-                AbsVal::Known,
-            );
-        scope.set_named(f.var_id, Some(key), val);
+            .or_else(|| f.default_value.clone())
+            .unwrap_or_else(|| {
+                if f.arg.is_none() {
+                    Value::bool(false, Span::unknown())
+                } else {
+                    Value::nothing(Span::unknown())
+                }
+            });
+        scope.set_named(f.var_id, Some(key), AbsVal::Known(val));
     }
-}
-
-/// What a parameter is when a call leaves it out.
-fn default_of(
-    prog: &ParsedProgram<'_>,
-    id: Option<VarId>,
-    default: &Option<Value>,
-    switch: bool,
-) -> AbsVal {
-    if let Some(text) = id.and_then(|id| prog.open_defaults.get(&id)) {
-        return AbsVal::Unknown(Some(text.clone()));
-    }
-    AbsVal::Known(match default {
-        Some(value) => value.clone(),
-        None if switch => Value::bool(false, Span::unknown()),
-        None => Value::nothing(Span::unknown()),
-    })
 }
 
 /// Evaluate a custom `def` body block, unwrapping the `Expr::Collect` around a body that reads `$in` and binding incoming pipeline input (`$in`) into `scope`.
-/// `entry` is whether the body is that of the script itself, so that a `return` in it ends the script.
-#[allow(clippy::too_many_arguments)]
 fn eval_def_body(
     ctx: &mut PevalCtx<'_>,
     bid: BlockId,
-    entry: bool,
     scope: &mut EnvScope,
     pipe_in: Option<&AbsVal>,
     guard: Option<&str>,
@@ -818,19 +677,11 @@ fn eval_def_body(
         block = ctx.prog.working_set.get_block(inner_bid).clone();
     }
     let prev_may_exit = state.may_exit_guard.take();
-    let prev_open_return = std::mem::take(&mut state.open_return);
-    let calls_before = state.calls.len();
-    let start = state.statements.len();
-    let outside = state.enter_block();
     let (val, emitted) = eval_block_with_input(
         ctx, &block, scope, pipe_in, in_var, guard, state, false, emit_stmt,
     );
     state.may_exit_guard = prev_may_exit;
-    let open_return = std::mem::replace(&mut state.open_return, prev_open_return);
-    if entry {
-        state.open_return |= open_return;
-    }
-    let (val, emitted) = match std::mem::take(&mut state.flow) {
+    match std::mem::take(&mut state.flow) {
         ControlFlow::Next => (val, emitted),
         ControlFlow::Return(rv) => (rv, false),
         ControlFlow::ReturnStmt { stmt, may_diverge } => {
@@ -842,59 +693,17 @@ fn eval_def_body(
             }
             let wrapped = format!("do {{ {stmt} }}");
             if emit_stmt {
-                state.emit(wrapped.clone());
+                state.statements.push(wrapped.clone());
+                (AbsVal::Unknown(Some(wrapped)), true)
+            } else {
+                (AbsVal::Unknown(Some(wrapped)), false)
             }
-            (AbsVal::Unknown(Some(wrapped)), emit_stmt)
-        }
-        ControlFlow::Diverge(stmt) if open_return && !entry => {
-            state.may_exit_guard = Some(join_guard(
-                state.may_exit_guard.as_deref(),
-                "helper-return-or-diverge",
-            ));
-            (AbsVal::Unknown(Some(stmt)), false)
         }
         other => {
             state.flow = other;
-            state.leave_spliced(outside);
-            return (val, emitted);
+            (val, emitted)
         }
-    };
-
-    // The body goes where the call is, and a `return` there would end the caller.
-    if open_return && !entry {
-        let mut body = state.split_block(start, outside);
-        if !emitted {
-            if matches!(val, AbsVal::Unknown(None)) {
-                state.push_unsupported("the returned expression has no replayable value".into());
-            }
-            body.push(val.to_nu_expr());
-        }
-        let keeps_env = ctx.prog.working_set.get_block(bid).redirect_env;
-        let wrapped = format!(
-            "do {}{{ {} }}",
-            if keeps_env { "--env " } else { "" },
-            body.join("; ")
-        );
-        if emit_stmt {
-            state.emit(wrapped.clone());
-        }
-        return (AbsVal::Unknown(Some(wrapped)), emit_stmt);
     }
-
-    // Inside an expression, the statements before a `return` belong to the value, as in a block without one.
-    // Those with effects stay in front of the expression.
-    if !emit_stmt
-        && state.statements.len() > start
-        && state.calls.len() == calls_before
-        && matches!(val, AbsVal::Unknown(Some(_)))
-    {
-        let mut pipelines = state.split_block(start, outside);
-        pipelines.push(val.to_nu_expr());
-        let text = format!("({})", pipelines.join("; "));
-        return (AbsVal::Unknown(Some(text)), false);
-    }
-    state.leave_spliced(outside);
-    (val, emitted)
 }
 
 fn eval_block(
@@ -966,7 +775,6 @@ fn eval_block_with_input(
     // scope. Keep their order, including fallible calls with no declared effects.
     let local = !emit_stmt && block.pipelines.len() > 1;
     let start = state.statements.len();
-    let outside = state.enter_block();
     let saved_may_exit = state.may_exit_guard.clone();
 
     for (index, pipeline) in block.pipelines.iter().enumerate() {
@@ -1012,8 +820,6 @@ fn eval_block_with_input(
         {
             continue;
         }
-        state.names.read.clear();
-        state.emitted_at = None;
         let stmts_before = state.statements.len();
         let is_first = std::mem::take(&mut first_real);
         let gets_input = input_at.map_or(is_first, |at| at == index);
@@ -1051,7 +857,9 @@ fn eval_block_with_input(
         last_emitted = stmt_added
             && match &last {
                 AbsVal::Known(v) => v.is_nothing(),
-                AbsVal::Unknown(Some(_)) => state.is_emitted(),
+                AbsVal::Unknown(Some(s)) => {
+                    state.statements.last().map(String::as_str) == Some(s.as_str())
+                }
                 AbsVal::Unknown(None) => true,
                 AbsVal::UnboundIn | AbsVal::Closure { .. } | AbsVal::RowCondition(_) => false,
             };
@@ -1070,7 +878,7 @@ fn eval_block_with_input(
     }
     state.may_exit_guard = saved_may_exit;
     if local && state.statements.len() > start && state.flow.is_next() {
-        let mut pipelines = state.split_block(start, outside);
+        let mut pipelines = state.statements.split_off(start);
         if !last_emitted {
             if matches!(last, AbsVal::Unknown(None)) {
                 state.push_unsupported("the final expression has no replayable value".into());
@@ -1082,7 +890,6 @@ fn eval_block_with_input(
             false,
         );
     }
-    state.leave_spliced(outside);
     (last, last_emitted)
 }
 
@@ -1230,9 +1037,6 @@ fn eval_pipeline(
                         return AbsVal::Known(Value::nothing(Span::unknown()));
                     }
                     let (vid, vname) = var_decl_info(ctx, lhs);
-                    if vid.is_some_and(|id| ctx.prog.host_consts.contains(&id)) {
-                        state.push_host_value(&format!("${}", vname.as_deref().unwrap_or("_")));
-                    }
                     let calls_before = state.calls.len();
                     let stmts_before = state.statements.len();
                     let val = eval_expr(ctx, rhs, initial_pipe_in, scope, guard, state, false);
@@ -1251,7 +1055,6 @@ fn eval_pipeline(
                             state
                                 .statements
                                 .push(format!("{name} {vn} = {}", format_binding_rhs(s)));
-                            state.declare(scope, vn);
                             emitted_binding = true;
                         }
                         if emit_stmt && had_effects && !emitted_binding && !emitted_prereq {
@@ -1455,13 +1258,14 @@ fn eval_pipeline(
 
     if !residual_stages.is_empty() {
         let joined = join_residual_stages(&residual_stages);
-        let already_emitted_joined = already_emitted_stmts && state.is_emitted();
+        let already_emitted_joined = already_emitted_stmts
+            && state.statements.last().map(String::as_str) == Some(joined.as_str());
         if emit_stmt
             && !already_emitted_joined
             && ((produced_calls && !already_emitted_stmts)
                 || (already_emitted_stmts && pipeline.elements.len() > 1))
         {
-            state.emit(joined.clone());
+            state.statements.push(joined.clone());
         }
         return AbsVal::Unknown(Some(joined));
     }
@@ -1513,22 +1317,6 @@ fn residual_composite(
 }
 
 fn eval_expr(
-    ctx: &mut PevalCtx<'_>,
-    expr: &Expression,
-    pipe_in: Option<&AbsVal>,
-    scope: &mut EnvScope,
-    guard: Option<&str>,
-    state: &mut PevalState,
-    emit_stmt: bool,
-) -> AbsVal {
-    let val = eval_any_expr(ctx, expr, pipe_in, scope, guard, state, emit_stmt);
-    if let AbsVal::Unknown(Some(text)) = &val {
-        state.names.read.extend(names_in(text).map(str::to_string));
-    }
-    val
-}
-
-fn eval_any_expr(
     ctx: &mut PevalCtx<'_>,
     expr: &Expression,
     pipe_in: Option<&AbsVal>,
@@ -1606,16 +1394,6 @@ fn eval_any_expr(
             }
         }
         Expr::Var(vid) => {
-            state.check_hidden(scope, *vid);
-            if ctx.prog.host_consts.contains(vid) && *vid != nu_protocol::NU_VARIABLE_ID
-                || ctx.prog.open_defaults.get(vid).is_some_and(|text| {
-                    // `$nu` means the same everywhere.
-                    names_in(text).any(|name| name != "nu")
-                        && matches!(scope.get(*vid), Some(AbsVal::Unknown(Some(own))) if own == text)
-                })
-            {
-                state.push_host_value(&ctx.prog.span_text(expr.span));
-            }
             if let Some(val) = scope.get(*vid) {
                 match val {
                     AbsVal::UnboundIn => {
@@ -1624,7 +1402,9 @@ fn eval_any_expr(
                     }
                     other => other.clone(),
                 }
-            } else if let Some(val) = ctx.prog.constant(*vid) {
+            } else if *vid != nu_protocol::NU_VARIABLE_ID
+                && let Ok(val) = ctx.prog.working_set.get_constant(*vid)
+            {
                 AbsVal::Known(val.clone())
             } else {
                 let text = ctx.prog.span_text(expr.span);
@@ -1803,13 +1583,8 @@ fn eval_any_expr(
                 AbsVal::RowCondition(specialized)
             } else {
                 let mut rc_scope = scope.clone();
-                let outside = state.enter_block();
-                state.declare(&rc_scope, "in");
-                // The variable has no value of its own, as `where name == a` reads it without naming it.
-                state.declare(&rc_scope, "it");
                 let (body, _) =
                     eval_block_id_to_text(ctx, *bid, &mut rc_scope, None, Some(&rc_guard), state);
-                state.names = outside;
                 AbsVal::RowCondition(body)
             }
         }
@@ -2085,10 +1860,6 @@ fn materialize_mut_var(vid: VarId, scope: &mut EnvScope, state: &mut PevalState)
     if let Some(info) = scope.mut_vars.get_mut(&vid) {
         let name = info.name.clone();
         if !info.materialized {
-            // What the statement has read so far goes after this one.
-            if state.names.read.contains(&name) && state.names.declared.contains_key(&name) {
-                state.push_hidden(&name);
-            }
             let init = scope
                 .by_id
                 .get(&vid)
@@ -2099,9 +1870,10 @@ fn materialize_mut_var(vid: VarId, scope: &mut EnvScope, state: &mut PevalState)
                 format_binding_rhs(&init.to_nu_expr())
             ));
             info.materialized = true;
-            state.declare(scope, &name);
         }
-        scope.set(Some(vid), AbsVal::Unknown(Some(format!("${name}"))));
+        scope
+            .by_id
+            .insert(vid, AbsVal::Unknown(Some(format!("${name}"))));
     }
 }
 
@@ -2519,7 +2291,7 @@ fn eval_external_call(
             line,
         });
         if emit_stmt {
-            state.emit(residual.clone());
+            state.statements.push(residual.clone());
         }
         return AbsVal::Unknown(Some(residual));
     };
@@ -2602,7 +2374,7 @@ fn record_concrete_cli(
         line,
     });
     if emit_stmt {
-        state.emit(residual.clone());
+        state.statements.push(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -2621,7 +2393,6 @@ fn eval_call(
     let decl = ctx.prog.working_set.get_decl(call.decl_id);
     let name = decl.name().to_string();
     let line = ctx.prog.line_of(expr.span);
-    let read_before = state.names.read.clone();
 
     match name.as_str() {
         "if" => return eval_if(ctx, call, scope, guard, state, emit_stmt),
@@ -2732,7 +2503,7 @@ fn eval_call(
                 .working_set
                 .get_block(bid)
                 .span
-                .is_none_or(|s| s.start < ctx.prog.first_offset)
+                .is_none_or(|s| s.start < ctx.prog.base_offset)
         });
         if has_usage_attr || is_imported {
             let mut concrete_args: Vec<String> =
@@ -2854,7 +2625,6 @@ fn eval_call(
         let mut fn_scope = EnvScope {
             env_overrides: scope.env_overrides.clone(),
             env_all_invalidated: scope.env_all_invalidated,
-            clock: Rc::clone(&scope.clock),
             ..EnvScope::default()
         };
         let has_unresolved_spread = pos_args.iter().any(CallPosArg::is_spread);
@@ -2874,7 +2644,11 @@ fn eval_call(
                 match pos_args.get(p_idx) {
                     Some(CallPosArg::Regular(v)) => v.clone(),
                     Some(CallPosArg::Spread(_)) => AbsVal::Unknown(Some(format!("${}", p.name))),
-                    None => default_of(ctx.prog, p.var_id, &p.default_value, false),
+                    None => p
+                        .default_value
+                        .clone()
+                        .map(AbsVal::Known)
+                        .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
                 }
             };
             fn_scope.set_named(p.var_id, Some(&p.name), val);
@@ -2912,7 +2686,17 @@ fn eval_call(
             {
                 Some(Some(v)) => v.clone(),
                 Some(None) => AbsVal::Known(Value::bool(true, Span::unknown())),
-                None => default_of(ctx.prog, f.var_id, &f.default_value, f.arg.is_none()),
+                None => f
+                    .default_value
+                    .clone()
+                    .map(AbsVal::Known)
+                    .unwrap_or_else(|| {
+                        if f.arg.is_none() {
+                            AbsVal::Known(Value::bool(false, Span::unknown()))
+                        } else {
+                            AbsVal::Known(Value::nothing(Span::unknown()))
+                        }
+                    }),
             };
             fn_scope.set_named(f.var_id, Some(&f.long), val);
         }
@@ -2934,7 +2718,6 @@ fn eval_call(
             let (result, _) = eval_def_body(
                 ctx,
                 bid,
-                false,
                 &mut fn_scope,
                 def_pipe_in,
                 guard,
@@ -2944,7 +2727,6 @@ fn eval_call(
             ctx.inlining.remove(&call.decl_id);
             if result.as_known().is_some()
                 && scratch.calls.is_empty()
-                && scratch.statements.is_empty()
                 && scratch.unsupported_reasons.is_empty()
                 && scratch.missing_requirements.is_empty()
                 && scratch.missing_mise.is_none()
@@ -2960,12 +2742,9 @@ fn eval_call(
         let calls_before = state.calls.len();
         let stmts_before = state.statements.len();
         ctx.inlining.insert(call.decl_id);
-        // The body itself reads the arguments, and knows when one of its variables hides them.
-        state.names.read = read_before;
         let (res, _) = eval_def_body(
             ctx,
             bid,
-            false,
             &mut fn_scope,
             def_pipe_in,
             guard,
@@ -3029,9 +2808,6 @@ fn eval_call(
                     }
                     Some(RunChildOutcome::EmittedStatements) => {
                         return AbsVal::Unknown(None);
-                    }
-                    Some(RunChildOutcome::Expression(text)) => {
-                        return AbsVal::Unknown(Some(text));
                     }
                     _ => {}
                 }
@@ -3150,7 +2926,7 @@ fn eval_call(
                 line,
             });
             if emit_stmt {
-                state.emit(residual_call.clone());
+                state.statements.push(residual_call.clone());
             }
             return AbsVal::Unknown(Some(residual_call));
         }
@@ -3251,7 +3027,7 @@ fn eval_call(
             line,
         });
         if emit_stmt {
-            state.emit(residual_call.clone());
+            state.statements.push(residual_call.clone());
         }
     }
 
@@ -3343,7 +3119,11 @@ fn eval_do_closure(
         } else {
             match extra_args.get(idx) {
                 Some(CallPosArg::Regular(v)) => v.clone(),
-                _ => default_of(ctx.prog, p.var_id, &p.default_value, false),
+                _ => p
+                    .default_value
+                    .clone()
+                    .map(AbsVal::Known)
+                    .unwrap_or(AbsVal::Known(Value::nothing(Span::unknown()))),
             }
         };
         closure_scope.set_named(p.var_id, Some(&p.name), val);
@@ -3379,12 +3159,10 @@ fn eval_do_closure(
         )
     });
     let has_flags = !named_vals.is_empty();
-    let prev_open_return = state.open_return;
     let calls_before = state.calls.len();
     let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
     let prev_may_exit = state.may_exit_guard.take();
     let start = state.statements.len();
-    let outside = state.enter_block();
     let do_guard = if ignores_errors {
         Some(join_guard(guard, "do"))
     } else {
@@ -3407,8 +3185,7 @@ fn eval_do_closure(
     );
     state.may_exit_guard = prev_may_exit;
     let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-    state.open_return = prev_open_return;
-    let mut stmts = state.split_block(start, outside);
+    let mut stmts = state.statements.split_off(start);
     let produced_calls = state.calls.len() > calls_before;
 
     let final_val = match body_flow {
@@ -3508,10 +3285,6 @@ fn specialize_closure(
 ) -> String {
     let blk = ctx.prog.working_set.get_block(bid).clone();
     let mut closure_scope = captured.clone();
-    let prev_open_return = state.open_return;
-    let outside = state.enter_block();
-    // A closure has an input of its own.
-    state.declare(&closure_scope, "in");
     closure_scope.set(
         Some(nu_protocol::IN_VARIABLE_ID),
         AbsVal::Unknown(Some("$in".into())),
@@ -3523,10 +3296,14 @@ fn specialize_closure(
         .chain(blk.signature.optional_positional.iter())
         .chain(blk.signature.rest_positional.iter())
     {
-        bind_residual(p.var_id, &p.name, &mut closure_scope, state);
+        closure_scope.set_named(
+            p.var_id,
+            Some(&p.name),
+            AbsVal::Unknown(Some(format!("${}", p.name))),
+        );
     }
     for (_, pat) in &blk.parameter_patterns {
-        bind_residual_pattern(ctx, pat, &mut closure_scope, state);
+        bind_residual_pattern(ctx, pat, &mut closure_scope);
     }
     let (body_txt, _) = eval_block_id_to_text(
         ctx,
@@ -3536,8 +3313,6 @@ fn specialize_closure(
         guard,
         state,
     );
-    state.names = outside;
-    state.open_return = prev_open_return;
     if let Some(header) = extract_closure_param_header(orig_source) {
         format!("{{ {header} {body_txt} }}")
     } else {
@@ -3557,11 +3332,10 @@ fn eval_block_id_to_text(
     let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
     let prev_may_exit = state.may_exit_guard.take();
     let start = state.statements.len();
-    let outside = state.enter_block();
     let (val, val_emitted) = eval_block_ref(ctx, &blk, scope, pipe_in, guard, state, false, true);
     state.may_exit_guard = prev_may_exit;
     let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-    let mut stmts = state.split_block(start, outside);
+    let mut stmts = state.statements.split_off(start);
     append_block_tail(&mut stmts, val, val_emitted, &body_flow, state);
     let text = if stmts.is_empty() {
         "null".to_string()
@@ -3586,10 +3360,9 @@ fn eval_expr_to_block_text(
         _ => {
             let prev_flow = std::mem::replace(&mut state.flow, ControlFlow::Next);
             let start = state.statements.len();
-            let outside = state.enter_block();
             let val = eval_expr(ctx, expr, None, scope, guard, state, false);
             let body_flow = std::mem::replace(&mut state.flow, prev_flow);
-            let mut stmts = state.split_block(start, outside);
+            let mut stmts = state.statements.split_off(start);
             append_block_tail(&mut stmts, val, false, &body_flow, state);
             let text = if stmts.is_empty() {
                 "null".to_string()
@@ -3702,8 +3475,6 @@ fn eval_if(
         // preserve function-local `return` semantics separately from hard divergence.
         state.flow = combine_branch_flows(&[&then_flow, &else_flow], source.clone());
     } else {
-        state.note_return(&then_flow);
-        state.note_return(&else_flow);
         if !then_flow.is_next() || !else_flow.is_next() {
             let exit_guard = if !then_flow.is_next() {
                 format!("not ({cond_str})")
@@ -3713,7 +3484,7 @@ fn eval_if(
             state.may_exit_guard = Some(join_guard(state.may_exit_guard.as_deref(), &exit_guard));
         }
         if emit_stmt {
-            state.emit(source.clone());
+            state.statements.push(source.clone());
         }
     }
 
@@ -3765,8 +3536,6 @@ fn eval_match(
                             scope.mut_vars.insert(*vid, info.clone());
                             if let Some(v) = bound.by_id.get(vid) {
                                 scope.by_id.insert(*vid, v.clone());
-                                let made = bound.made_at.get(vid).copied().unwrap_or_default();
-                                scope.made_at.insert(*vid, made);
                             }
                         }
                     }
@@ -3811,8 +3580,7 @@ fn eval_match(
         let pat_src = ctx.prog.span_text(arm.pattern.span);
         let arm_guard = join_guard(guard, &format!("match {pat_src}"));
         let mut arm_scope = scope.clone();
-        let outside = state.enter_block();
-        bind_residual_pattern(ctx, &arm.pattern, &mut arm_scope, state);
+        bind_residual_pattern(ctx, &arm.pattern, &mut arm_scope);
         let pat_header = if let Some(g) = &arm.guard {
             let g_val = eval_expr(ctx, g, None, &mut arm_scope, Some(&arm_guard), state, false);
             format!("{pat_src} if ({})", g_val.to_nu_expr())
@@ -3821,7 +3589,6 @@ fn eval_match(
         };
         let (body_txt, arm_flow) =
             eval_expr_to_block_text(ctx, &arm.body, &mut arm_scope, Some(&arm_guard), state);
-        state.names = outside;
         if arm_flow.is_next() {
             all_exited = false;
         } else {
@@ -3841,9 +3608,6 @@ fn eval_match(
         let refs: Vec<&ControlFlow> = arm_flows.iter().collect();
         state.flow = combine_branch_flows(&refs, residual.clone());
     } else {
-        for flow in &arm_flows {
-            state.note_return(flow);
-        }
         if any_exited {
             state.may_exit_guard = Some(join_guard(
                 state.may_exit_guard.as_deref(),
@@ -3851,7 +3615,7 @@ fn eval_match(
             ));
         }
         if emit_stmt {
-            state.emit(residual.clone());
+            state.statements.push(residual.clone());
         }
     }
     AbsVal::Unknown(Some(residual))
@@ -3919,23 +3683,16 @@ fn bind_known_pattern(
 }
 
 /// Bind the variables of `pat` in `scope` to themselves, for a residual that keeps the pattern.
-fn bind_residual_pattern(
-    ctx: &PevalCtx<'_>,
-    pat: &MatchPattern,
-    scope: &mut EnvScope,
-    state: &mut PevalState,
-) {
+fn bind_residual_pattern(ctx: &PevalCtx<'_>, pat: &MatchPattern, scope: &mut EnvScope) {
     for vid in pat.variables() {
-        bind_residual(Some(vid), &declared_name(ctx, vid), scope, state);
-    }
-}
-
-/// Bind a variable that the residual declares too.
-fn bind_residual(id: Option<VarId>, name: &str, scope: &mut EnvScope, state: &mut PevalState) {
-    if !name.is_empty() {
-        state.declare(scope, name);
-        let value = AbsVal::Unknown(Some(format!("${name}")));
-        scope.set_named(id, Some(name), value);
+        let name = declared_name(ctx, vid);
+        if !name.is_empty() {
+            scope.set_named(
+                Some(vid),
+                Some(&name),
+                AbsVal::Unknown(Some(format!("${name}"))),
+            );
+        }
     }
 }
 
@@ -3962,7 +3719,7 @@ fn eval_destructuring(
             "{keyword} {source} = {}",
             format_binding_rhs(&val.to_nu_expr())
         ));
-        bind_residual_pattern(ctx, pat, scope, state);
+        bind_residual_pattern(ctx, pat, scope);
     }
     if keyword == "mut" {
         for vid in pat.variables() {
@@ -3998,26 +3755,6 @@ fn input_pipeline(working_set: &StateWorkingSet<'_>, in_var: VarId, block: &Bloc
             })
         })
         .unwrap_or(0)
-}
-
-/// Whether the last command in a block is one that never gives a value, such as `print`.
-fn ends_without_output(ctx: &PevalCtx<'_>, body: &Expression) -> bool {
-    let Expr::Block(id) = &body.expr else {
-        return false;
-    };
-    let block = ctx.prog.working_set.get_block(*id);
-    let last = block.pipelines.last().and_then(|p| p.elements.last());
-    last.is_some_and(|element| match &element.expr.expr {
-        Expr::Call(call) => {
-            let decl = ctx.prog.working_set.get_decl(call.decl_id);
-            let types = decl.signature().input_output_types;
-            !types.is_empty()
-                && types
-                    .iter()
-                    .all(|(_, output)| *output == nu_protocol::Type::Nothing)
-        }
-        _ => false,
-    })
 }
 
 fn eval_for(
@@ -4083,8 +3820,7 @@ fn eval_for(
             } else {
                 unroll_scope.set_named(vid, vname.as_deref(), AbsVal::Known(item));
             }
-            unroll_state.names.read = state.names.read.clone();
-            let last = eval_expr(
+            eval_expr(
                 ctx,
                 body_e,
                 None,
@@ -4096,24 +3832,6 @@ fn eval_for(
             if unroll_state.unresolved_loop_jump {
                 bailed = true;
                 break;
-            }
-            // The last statement of the body is only a value here, and may still print something.
-            if let AbsVal::Unknown(Some(text)) = last
-                && unroll_state.flow.is_next()
-                && !unroll_state.is_emitted()
-            {
-                if !emit_stmt {
-                    bailed = true;
-                    break;
-                }
-                // A loop has no output, but the last statement of a script does.
-                unroll_state
-                    .statements
-                    .push(if ends_without_output(ctx, body_e) {
-                        text
-                    } else {
-                        format!("{text} | ignore")
-                    });
             }
             match &unroll_state.flow {
                 ControlFlow::Next => {}
@@ -4151,22 +3869,19 @@ fn eval_for(
     let iter_str = iter_val.to_nu_expr();
     let loop_guard = join_guard(guard, &format!("for {iter_str}"));
     let mut loop_scope = scope.clone();
-    let outside = state.enter_block();
     if let Some(pat) = pattern {
-        bind_residual_pattern(ctx, pat, &mut loop_scope, state);
+        bind_residual_pattern(ctx, pat, &mut loop_scope);
     } else {
-        bind_residual(vid, vn, &mut loop_scope, state);
+        loop_scope.set_named(vid, Some(vn), AbsVal::Unknown(Some(format!("${vn}"))));
     }
     let prev_loop_jump = state.unresolved_loop_jump;
-    let (body_txt, flow) =
+    let (body_txt, _) =
         eval_expr_to_block_text(ctx, body_e, &mut loop_scope, Some(&loop_guard), state);
-    state.note_return(&flow);
     state.unresolved_loop_jump = prev_loop_jump;
     scope.invalidate_env_from_branch(&loop_scope);
-    state.names = outside;
     let residual = format!("for {vn} in ({iter_str}) {{ {body_txt} }}");
     if emit_stmt {
-        state.emit(residual.clone());
+        state.statements.push(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4198,14 +3913,13 @@ fn eval_while(
     let loop_guard = join_guard(guard, &format!("while {cond_str}"));
     let mut loop_scope = scope.clone();
     let prev_loop_jump = state.unresolved_loop_jump;
-    let (body_txt, flow) =
+    let (body_txt, _) =
         eval_expr_to_block_text(ctx, body_e, &mut loop_scope, Some(&loop_guard), state);
-    state.note_return(&flow);
     state.unresolved_loop_jump = prev_loop_jump;
     scope.invalidate_env_from_branch(&loop_scope);
     let residual = format!("while ({cond_str}) {{ {body_txt} }}");
     if emit_stmt {
-        state.emit(residual.clone());
+        state.statements.push(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4225,14 +3939,13 @@ fn eval_loop(
     let loop_guard = join_guard(guard, "loop");
     let mut loop_scope = scope.clone();
     let prev_loop_jump = state.unresolved_loop_jump;
-    let (body_txt, flow) =
+    let (body_txt, _) =
         eval_expr_to_block_text(ctx, body_e, &mut loop_scope, Some(&loop_guard), state);
-    state.note_return(&flow);
     state.unresolved_loop_jump = prev_loop_jump;
     scope.invalidate_env_from_branch(&loop_scope);
     let residual = format!("loop {{ {body_txt} }}");
     if emit_stmt {
-        state.emit(residual.clone());
+        state.statements.push(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4270,7 +3983,6 @@ fn eval_try(
         };
         let (catch_txt, cf) = if let Expr::Closure(bid) = unwrapped.expr {
             let orig = ctx.prog.span_text(unwrapped.span);
-            let outside = state.enter_block();
             let blk = ctx.prog.working_set.get_block(bid).clone();
             for p in blk
                 .signature
@@ -4278,14 +3990,17 @@ fn eval_try(
                 .iter()
                 .chain(blk.signature.optional_positional.iter())
             {
-                bind_residual(p.var_id, &p.name, &mut catch_scope, state);
+                catch_scope.set_named(
+                    p.var_id,
+                    Some(&p.name),
+                    AbsVal::Unknown(Some(format!("${}", p.name))),
+                );
             }
             for (_, pat) in &blk.parameter_patterns {
-                bind_residual_pattern(ctx, pat, &mut catch_scope, state);
+                bind_residual_pattern(ctx, pat, &mut catch_scope);
             }
             let (txt, cf) =
                 eval_block_id_to_text(ctx, bid, &mut catch_scope, None, Some(&catch_guard), state);
-            state.names = outside;
             let wrapped = if let Some(header) = extract_closure_param_header(&orig) {
                 format!("{{ {header} {txt} }}")
             } else {
@@ -4321,13 +4036,11 @@ fn eval_try(
     if try_escapes && !catch_flow.is_next() {
         state.flow = combine_branch_flows(&[&try_flow, &catch_flow], source.clone());
     } else {
-        state.note_return(&try_flow);
-        state.note_return(&catch_flow);
         if try_escapes || !catch_flow.is_next() {
             state.may_exit_guard = Some(join_guard(state.may_exit_guard.as_deref(), "try"));
         }
         if emit_stmt {
-            state.emit(source.clone());
+            state.statements.push(source.clone());
         }
     }
 
@@ -4829,8 +4542,6 @@ fn assemble_residual_script(
 enum RunChildOutcome {
     Folded(Value),
     EmittedStatements,
-    /// The script as one expression, where its value is used.
-    Expression(String),
     Unfoldable,
 }
 
@@ -4848,7 +4559,7 @@ fn eval_run_child(
     emit_stmt: bool,
     state: &mut PevalState,
 ) -> RunChildOutcome {
-    let child_engine = build_plan_engine(Some(child_path), ctx.nu_lib_dirs);
+    let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
     let child_prog =
         parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_scope = EnvScope {
@@ -4870,14 +4581,7 @@ fn eval_run_child(
         inlining: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
     };
-    if child_prog.depends_on_host {
-        let name = child_path.file_name().unwrap_or_default();
-        child_state.push_unsupported(format!(
-            "`{}` does not parse, or what it imports depends on `$nu`, which a plan doesn't know",
-            name.to_string_lossy()
-        ));
-    }
-    let (child_last, child_emitted) = if let Some(main_id) = child_prog.entrypoint_decl {
+    let (child_last, _) = if let Some(main_id) = child_prog.entrypoint_decl {
         let sig = child_prog.working_set.get_decl(main_id).signature();
         if let [param] = sig.required_positional.as_slice() {
             child_scope.set_named(
@@ -4886,14 +4590,13 @@ fn eval_run_child(
                 AbsVal::Known(child_usage.clone()),
             );
         } else {
-            bind_signature_params(&child_prog, &sig, &serde_json::Map::new(), &mut child_scope);
+            bind_signature_params(&sig, &serde_json::Map::new(), &mut child_scope);
         }
         if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
             child_ctx.inlining.insert(main_id);
             eval_def_body(
                 &mut child_ctx,
                 bid,
-                true,
                 &mut child_scope,
                 pipe_in,
                 guard,
@@ -4916,15 +4619,10 @@ fn eval_run_child(
             emit_stmt,
         )
     };
-    let (child_val, child_emitted) = match std::mem::take(&mut child_state.flow) {
-        ControlFlow::Return(rv) => (rv, false),
-        ControlFlow::Next => (child_last, child_emitted),
-        ControlFlow::ReturnStmt { stmt, .. } => {
-            child_state.open_return = true;
-            (AbsVal::Unknown(Some(stmt)), false)
-        }
-        ControlFlow::Diverge(stmt) => (AbsVal::Unknown(Some(stmt)), false),
-        _ => (AbsVal::Unknown(None), true),
+    let child_val = match std::mem::take(&mut child_state.flow) {
+        ControlFlow::Return(rv) => rv,
+        ControlFlow::Next => child_last,
+        _ => AbsVal::Unknown(None),
     };
     let child_had_calls = !child_state.calls.is_empty();
     let child_had_reqs = !child_state.missing_requirements.is_empty();
@@ -4959,43 +4657,12 @@ fn eval_run_child(
         && !has_unsupported
         && !child_missing_mise
         && !child_reads_in
-        && child_state.statements.is_empty()
         && let AbsVal::Known(v) = child_val
     {
         return RunChildOutcome::Folded(v);
     }
-    let ends_with_text = matches!(child_val, AbsVal::Unknown(Some(_)));
-    let has_text = !child_state.statements.is_empty() || ends_with_text;
-    let as_value = !emit_stmt && !child_had_calls && !child_had_reqs && !child_reads_in;
-    if (emit_stmt || as_value) && !has_unsupported && has_text {
-        let mut body = child_state.statements;
-        // What the script ends with is its output.
-        match &child_val {
-            _ if child_emitted => {}
-            AbsVal::Known(value) if value.is_nothing() && !child_state.open_return && emit_stmt => {
-            }
-            AbsVal::Known(_) | AbsVal::Unknown(Some(_)) => body.push(child_val.to_nu_expr()),
-            _ => {}
-        }
-        if as_value {
-            return RunChildOutcome::Expression(format!("do {{ {} }}", body.join("; ")));
-        }
-        let declared = &state.names.declared;
-        let hides = child_state
-            .names
-            .declared
-            .keys()
-            .any(|name| declared.contains_key(name));
-        if child_state.open_return || hides {
-            state
-                .statements
-                .push(format!("do {{ {} }}", body.join("; ")));
-            return RunChildOutcome::EmittedStatements;
-        }
-        state.statements.extend(body);
-        for name in child_state.names.declared.keys() {
-            state.declare(caller_scope, name);
-        }
+    if emit_stmt && !has_unsupported && !child_state.statements.is_empty() {
+        state.statements.extend(child_state.statements);
         return RunChildOutcome::EmittedStatements;
     }
     RunChildOutcome::Unfoldable

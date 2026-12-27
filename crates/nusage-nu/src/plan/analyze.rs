@@ -15,7 +15,7 @@ use super::catalog::{
 };
 use super::{
     CalleeSource, ConstFunction, EffectEntry, EnvRead, Gate, MiseTaskCall, ParsedProgram,
-    PlanDiagnostic, RequirementEntry, StaticAudit, ToolAudit, build_plan_engine,
+    PlanDiagnostic, RequirementEntry, StaticAudit, ToolAudit, build_engine,
     called_script_requirements, lookup_callee_source, parse_program_with_header, push_requirement,
     resolve_run_script,
 };
@@ -1140,7 +1140,7 @@ fn audit_run_child(
     guard: Option<&str>,
     state: &mut AuditState,
 ) {
-    let child_engine = build_plan_engine(Some(child_path), ctx.nu_lib_dirs);
+    let child_engine = build_engine(Some(child_path), ctx.nu_lib_dirs);
     let child_prog =
         parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_state = AuditState::default();
