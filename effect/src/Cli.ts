@@ -20,7 +20,7 @@ export interface ModelArgs {
   readonly protocol?: string | undefined
 }
 
-/** Print the command model of a script, tree, spec or public Mise task as NUON or JSON */
+/** Show what a script accepts and returns: its commands, parameters, types and outputs */
 export const model: Command<ModelArgs, Reports.Model.Model> = {
   name: "model",
   selects: ["--json"],
@@ -62,7 +62,7 @@ export interface ExplainArgs {
   readonly mise?: boolean | undefined
 }
 
-/** Explain argument tokens, origins and validation as JSON without running the script or task */
+/** Show what one call would receive: each value, where it came from and what is wrong */
 export const explain: Command<ExplainArgs, Reports.ExplainReport.ExplainReport> = {
   name: "explain",
   selects: [],
@@ -116,7 +116,7 @@ export interface PlanArgs {
   readonly strict?: boolean | undefined
 }
 
-/** Statically audit effects, capability requirements, external authorities, mise tools, and `@const` purity, and partially evaluate a script into its tri-state `Analysis` and canonical residual Nushell program */
+/** Show what one call would do: its effects, what it requires and the program left to run */
 export const plan: Command<PlanArgs, Reports.PlanReport.PlanReport> = {
   name: "plan",
   selects: [],
@@ -153,7 +153,7 @@ export interface InspectArgs {
   readonly spec?: ReadonlyArray<string> | undefined
 }
 
-/** Inspect a script's resolved calls and findings as JSON, without running it */
+/** List the scripts a script calls and what handles each of its commands, as JSON */
 export const inspect: Command<InspectArgs, Reports.Inspection.Inspection> = {
   name: "inspect",
   selects: [],
@@ -200,7 +200,7 @@ export interface ObserveArgs {
   readonly stdin_null?: boolean | undefined
 }
 
-/** Execute a script, `.kdl` wrapper target, or Mise task and stream JSON Lines events. */
+/** Run a script, wrapper or Mise task and stream its output as JSON Lines events */
 export const observe: Command<ObserveArgs, Reports.ObserveEvent.ObserveEvent> = {
   name: "observe",
   selects: [],

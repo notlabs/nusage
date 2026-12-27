@@ -4,7 +4,7 @@
 
 use usage_rs::{Args, Run, Subcommands};
 
-/// Extract canonical Usage specs, protocol mappings, overlays, and JSON Schemas from API definitions or live endpoints
+/// Turn an API definition or a live endpoint into a usage spec, mapping and schemas
 #[derive(Args)]
 pub struct Extract {
     #[usage(subcommand)]
