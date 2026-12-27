@@ -1,11 +1,13 @@
 alias "attr usage" = echo
 
-# A value as an argv word: a datetime in ISO 8601, anything else as Nushell writes it.
-def "nus word" []: any -> string {
-    if ($in | describe --detailed | get type) == datetime {
-        $in | format date "%+"
-    } else {
-        $in | into string
+# A value as an argv word: a datetime in ISO 8601, a glob as it is, for Nushell to expand as it
+# does in a call of the binary itself, and anything else as Nushell writes it.
+def "nus word" []: any -> oneof<string, glob> {
+    let value = $in
+    match ($value | describe --detailed | get type) {
+        datetime => ($value | format date "%+")
+        glob => $value
+        _ => ($value | into string)
     }
 }
 
@@ -15,9 +17,9 @@ def "nus argv" [
     positionals: list<any>, flags: record, scoped: record = {}
     --forward: list<any>  # The remaining words belong to the invoked command.
     --separate            # Its first argument requires a literal --.
-    --rows: list<list<string>>
+    --rows: list<list<any>>
     --separator: string
-]: nothing -> list<string> {
+]: nothing -> list<any> {
     let words = $positionals | compact | each { nus word }
     let argv = ($scoped | nus flag-words) ++ $words ++ ($flags | nus flag-words)
     if $rows != null {
@@ -35,7 +37,7 @@ def "nus argv" [
     if $separate and ($tail | is-not-empty) { $argv ++ [--] ++ $tail } else { $argv ++ $tail }
 }
 
-def "nus flag-words" []: record -> list<string> {
+def "nus flag-words" []: record -> list<any> {
     $in | transpose name value | each {|flag|
         match ($flag.value | describe --detailed | get type) {
             # `--color=`, whose value goes in the same word, is `--color` without one.
@@ -46,7 +48,7 @@ def "nus flag-words" []: record -> list<string> {
                 let attached = $flag.name | str ends-with '='
                 [$flag.value] | flatten | each {|value|
                     let word = $value | nus word
-                    if $attached { [($flag.name + $word)] } else { [$flag.name $word] }
+                    if $attached { [$"($flag.name)($word)"] } else { [$flag.name $word] }
                 } | flatten
             }
         }
@@ -203,21 +205,24 @@ export def "vcs evolog" [
 }
 
 # Send revisions
+@usage 'flag "-f --force"'
 @usage 'flag "--force-with-lease" value_optional=#true require_equals=#true help="Unless the remote moved" { arg "[REF]" }'
 @usage 'flag "--abbrev" value_optional=#true require_equals=#true { arg (int)"[N]" }'
 @usage 'flag "--sign" value_optional=#true help="Sign with this key" { arg "[KEY]" }'
-@usage 'arg "[args]..." double_dash="preserve"'
+@usage 'arg (glob)"[args]..." double_dash="preserve"'
 export def "vcs push" [
-    ...args: string,
+    ...args: glob,
     --repository (-R): string,                # Where to work
+    --force (-f),
     --force-with-lease: oneof<bool, string>,  # Unless the remote moved (`true` for no value)
     --abbrev: oneof<bool, int>,               # `true` for no value
     --sign: oneof<bool, string>,              # Sign with this key (`true` for no value)
 ]: nothing -> string {
     ^vcs push ...(nus argv [] {
         --repository: $repository
-        "--force-with-lease=": $force_with_lease
-        "--abbrev=": (if ($abbrev | describe) == bool { $abbrev } else { ([$abbrev] | compact) })
-        --sign: $sign
+        --force: $force
+        "--force-with-lease=": (if ($force_with_lease | describe) == bool and $force_with_lease { $force_with_lease } else { ([$force_with_lease] | compact) })
+        "--abbrev=": (if ($abbrev | describe) == bool and $abbrev { $abbrev } else { ([$abbrev] | compact) })
+        --sign: (if ($sign | describe) == bool and $sign { $sign } else { ([$sign] | compact) })
     } --forward [...$args])
 }

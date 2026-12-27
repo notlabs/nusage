@@ -783,18 +783,21 @@ fn row_field(section: &str, param: &Param) -> Expr {
 /// The helper spells a flag by its value's type, an `int` as a count and a `bool` as a switch, so a valued flag of a type other than text goes as the list of its value, empty when absent, which it spells `--flag value`.
 /// A repeatable one goes as the list of its values, whether the caller gave one or a list.
 fn flag_value(param: &Param, var: Expr) -> Result<Expr, SyntaxError> {
+    // `true` stays the switch it stands for, and `false` is a value: `--rebase=false` is not the absence of `--rebase`.
+    if matches!(param.kind, ParamKind::Valued) && !param.clause && value_optional(param) {
+        return Ok(Expr::Group(Box::new(Expr::If {
+            cond: Box::new(Expr::Raw(format!(
+                "(${0} | describe) == bool and ${0}",
+                param.var
+            ))),
+            then: Box::new(var.clone()),
+            otherwise: Box::new(single_value(var)?),
+        })));
+    }
     if matches!(param.ty.as_str(), "string" | "path") {
         return Ok(var);
     }
     match param.kind {
-        // `true` stays the switch it stands for.
-        ParamKind::Valued if !param.clause && value_optional(param) => {
-            Ok(Expr::Group(Box::new(Expr::If {
-                cond: Box::new(Expr::Raw(format!("(${} | describe) == bool", param.var))),
-                then: Box::new(var.clone()),
-                otherwise: Box::new(single_value(var)?),
-            })))
-        }
         ParamKind::Valued => single_value(var),
         ParamKind::Repeated => Ok(Expr::Group(Box::new(Expr::Pipeline(vec![
             Expr::List(vec![var]),

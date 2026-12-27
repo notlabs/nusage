@@ -14,10 +14,11 @@ cmd "evolog" help="Show how a change evolved" {
     flag "-G --no-graph" help="A flat list, not a graph"
 }
 cmd "push" help="Send revisions" {
+    flag "-f --force"
     // A value that can be left out, in a word of its own when it is there and typed as a number.
     flag "--force-with-lease" value_optional=#true require_equals=#true help="Unless the remote moved" { arg "[REF]" }
     flag "--abbrev" value_optional=#true require_equals=#true { arg (int)"[N]" }
     flag "--sign" value_optional=#true help="Sign with this key" { arg "[KEY]" }
     // The operands come last, for a binary that reads no flags after the first of them.
-    arg "[args]..." double_dash="preserve"
+    arg (glob)"[args]..." double_dash="preserve"
 }

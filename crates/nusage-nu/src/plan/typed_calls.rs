@@ -1,12 +1,13 @@
 //! Calls of a generated command that Nushell accepts and a script does not mean.
 //!
 //! The root of a generated module is a `def --wrapped`, so a misspelled `jj stauts` parses and fails only when it runs.
-//! A repeatable flag given twice parses too, and Nushell silently keeps only the last value.
+//! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, and a flag whose value is optional takes the next word for it.
 
 use std::collections::HashSet;
 
 use nu_protocol::ast::{Argument, Call, Expr, Expression, Traverse};
-use nu_protocol::{DeclId, SyntaxShape, Value, did_you_mean};
+use nu_protocol::engine::Command;
+use nu_protocol::{DeclId, Span, SyntaxShape, Value, did_you_mean};
 use nusage_spec::forward::Forward;
 
 use super::analyze::static_literal_string;
@@ -26,15 +27,20 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
     calls
         .into_iter()
         .flat_map(|(expr, call)| {
-            [unknown_word(prog, call), repeated_flag(prog, call)]
-                .into_iter()
-                .flatten()
-                .map(|(code, message)| PlanDiagnostic {
-                    level: "error".into(),
-                    code: code.into(),
-                    message,
-                    line: prog.line_of(expr.span),
-                })
+            [
+                unknown_word(prog, call),
+                repeated_flag(prog, call),
+                next_word_taken(prog, call),
+                dropped_dashes(prog, expr, call),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|(code, message)| PlanDiagnostic {
+                level: "error".into(),
+                code: code.into(),
+                message,
+                line: prog.line_of(expr.span),
+            })
         })
         .collect()
 }
@@ -113,27 +119,139 @@ fn forward(value: &Value) -> Option<Forward> {
     }
 }
 
-/// A flag that takes a list, given more than once.
+/// The declarations of the Usage spec that a generated command carries, which start with `node` and hold `property`, written here without the quotes that its value can have.
+fn declared(decl: &dyn Command, node: &str, property: &str) -> Vec<String> {
+    fn texts(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String { val, .. } => found.push(val.clone()),
+            Value::List { vals, .. } => vals.iter().for_each(|val| texts(val, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (name, value) in decl.attributes() {
+        if name == "usage" {
+            texts(&value, &mut found);
+        }
+    }
+    found.retain(|text| {
+        // The properties of the node itself, and not those of what it holds.
+        let own = text.split(" {\n").next().unwrap_or(text);
+        own.strip_prefix(node)
+            .is_some_and(|rest| rest.starts_with(' '))
+            && own.split(' ').any(|word| word.replace('"', "") == property)
+    });
+    found
+}
+
+/// A flag that takes a list, or a switch of a binary, given more than once.
 fn repeated_flag(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
-    let mut seen = HashSet::new();
-    let long = call.arguments.iter().find_map(|arg| match arg {
-        Argument::Named((long, _, Some(_))) => {
-            (!seen.insert(long.item.as_str())).then_some(&long.item)
-        }
-        _ => None,
-    })?;
     let signature = decl.signature();
-    let shape = signature.get_long_flag(long)?.arg?;
-    takes_list(&shape).then(|| {
-        (
-            "repeated_flag",
-            format!(
-                "`{}` has `--{long}` more than once, and Nushell keeps only the last; write `--{long} [a b]`",
-                decl.name()
-            ),
-        )
+    let mut seen = HashSet::new();
+    call.arguments.iter().find_map(|arg| {
+        let Argument::Named((long, short, value)) = arg else {
+            return None;
+        };
+        // A flag with only a short name has no long one.
+        let short = short.as_ref().map(|short| short.item.as_str());
+        let key = if long.item.is_empty() { short? } else { &long.item };
+        if seen.insert(key) {
+            return None;
+        }
+        let name = decl.name();
+        if value.is_none() {
+            let generated = !declared(decl, "arg", "double_dash=preserve").is_empty();
+            return generated.then(|| {
+                (
+                    "repeated_flag",
+                    format!("`{name}` has `{}` more than once, and Nushell counts it once; call the binary: `^{name}`", spelled(key)),
+                )
+            });
+        }
+        let shape = signature.get_long_flag(&long.item)?.arg?;
+        takes_list(&shape).then(|| {
+            (
+                "repeated_flag",
+                format!("`{name}` has `--{key}` more than once, and Nushell keeps only the last; write `--{key} [a b]`"),
+            )
+        })
     })
+}
+
+fn spelled(name: &str) -> String {
+    let dashes = if name.chars().count() == 1 { "-" } else { "--" };
+    format!("{dashes}{name}")
+}
+
+/// The word after a flag whose value is optional and only ever attached, as in `git push --force-with-lease origin`: an operand to the binary, and the flag's value to Nushell.
+fn next_word_taken(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    let attached: Vec<String> = declared(decl, "flag", "value_optional=#true")
+        .into_iter()
+        .filter(|text| text.contains(" require_equals=#true"))
+        .collect();
+    call.arguments.iter().find_map(|arg| {
+        let Argument::Named((long, _, Some(value))) = arg else {
+            return None;
+        };
+        let flag = format!("--{}", long.item);
+        // `true` is the flag without a value, and what a variable holds is known only when it runs.
+        if matches!(value.expr, Expr::Bool(_))
+            || !attached.iter().any(|text| {
+                text.split([' ', '"']).any(|word| word == flag)
+            })
+        {
+            return None;
+        }
+        let word = static_literal_string(value)?;
+        let between = prog.span_text(Span::new(long.span.start, value.span.start));
+        (!between.ends_with('=')).then(|| {
+            (
+                "next_word_taken",
+                format!(
+                    "`{}` takes `{word}` for the value of `{flag}`; write `{flag}={word}` if it is, and `{flag} true {word}` if not",
+                    decl.name()
+                ),
+            )
+        })
+    })
+}
+
+/// A bare `--`, which a binary can need to tell a path from a revision: `git checkout -- main`.
+fn dropped_dashes(
+    prog: &ParsedProgram<'_>,
+    expr: &Expression,
+    call: &Call,
+) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    if declared(decl, "arg", "double_dash=preserve").is_empty() {
+        return None;
+    }
+    let mut spans: Vec<Span> = call.arguments.iter().map(Argument::span).collect();
+    spans.sort_by_key(|span| span.start);
+    spans.push(Span::new(expr.span.end, expr.span.end));
+    let mut from = call.head.end;
+    for span in spans {
+        if span.start > from {
+            let gap = prog.span_text(Span::new(from, span.start));
+            let bare = gap
+                .lines()
+                .filter_map(|line| line.split('#').next())
+                .any(|line| line.split_whitespace().any(|word| word == "--"));
+            if bare {
+                return Some((
+                    "dropped_dashes",
+                    format!(
+                        "Nushell drops the `--` of `{}`; write `\"--\"` to pass it on",
+                        decl.name()
+                    ),
+                ));
+            }
+        }
+        from = from.max(span.end);
+    }
+    None
 }
 
 fn takes_list(shape: &SyntaxShape) -> bool {

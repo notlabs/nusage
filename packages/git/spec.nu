@@ -36,7 +36,7 @@ def options []: string -> list<record> {
             let last = $found | last
             $found | drop | append ($last | update help { append ($line | str trim) })
         } else if $line =~ '^ {4}-' {
-            $found | append (if $line =~ '^.{25} \S' {
+            $found | append (if $line =~ '^.{24}  \S' {
                 {option: ($line | str substring 4..24 | str trim), help: [($line | str substring 26..)]}
             } else {
                 {option: ($line | str trim), help: []}
@@ -85,10 +85,9 @@ def command [words: list<string>, help: string, subcommands: list<record> = []]:
     let names = $options.long | compact
     let flags = $options | each {|option| flags $option $names } | flatten | uniq-by args
     let synopsis = said ...$words -h | split row "\n\n" | first
-    # Where an operand can be a path, Nushell expands a leading `~` in it as it does for `^git`.
-    let type = if $synopsis =~ '<(path|pathspec|file|directory|repository|repo|worktree)' { "path" } else { "string" }
+    # A glob is what Nushell makes of the words of `^git`: `~` is expanded and a URL is left alone.
     # Some commands take every word after the first operand for one too, so the options go before it.
-    let operands = node arg [{value: "[args]...", type: $type}] {double_dash: preserve}
+    let operands = node arg [{value: "[args]...", type: glob}] {double_dash: preserve}
     node cmd [$name] (if ($help | is-empty) { {} } else { {help: $help} }) [
         (node long_help [($"($help)\n\n($synopsis)" | str trim)])
         ...$flags

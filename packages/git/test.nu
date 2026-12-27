@@ -69,6 +69,8 @@ assert equal (script 'git ls-remote --tags --refs upstream | get name') [light v
 assert equal (script 'git ls-remote --tags upstream "v*" | get name') [v1.0.0]
 assert equal (script 'git ls-remote upstream | get name') [HEAD main light v1.0.0]
 assert equal (script 'git ls-remote --tags upstream "none*"') []
+# An address stays as it is, quoted or not.
+assert equal (script $"git ls-remote --tags --refs file://($remote) | get name") [light v1.0.0]
 
 # A side branch, merged.
 assert equal (script 'git branch side; git branch | select name current') [[name current]; [main true] [side false]]
@@ -106,6 +108,9 @@ assert equal (script 'git ls-files') [kept.txt "moved ü.txt"]
 ^git remote add --fetch origin $remote o+e>| ignore
 assert equal (script 'git push --quiet --force-with-lease true --set-upstream origin main; git branch | where current | get upstream') [origin/main]
 assert equal (^git -C $remote rev-parse main) (^git rev-parse main)
+assert equal (script 'git branch tracked origin/main') []
+assert equal (script 'git tag light main --force') []
+assert equal (^git rev-parse light) (^git rev-parse main)
 ^git switch --quiet --create fork v1.0.0
 assert equal (script 'git pull --quiet --no-rebase --no-edit upstream main; ^git rev-parse HEAD') (^git rev-parse main)
 ^git switch --quiet main
@@ -152,6 +157,31 @@ cd $tree
 assert equal (script 'git branch | where current | select ref name oid') [[ref name oid]; [HEAD HEAD $first]]
 cd $repo
 
+# What is no UTF-8, no date, and no ref.
+let odd = $dir | path join "odd\nname"
+^git clone --quiet --depth 1 $"file://($remote)" $odd e>| ignore
+cd $odd
+assert equal (script 'git log | get refs.0') [HEAD refs/heads/main refs/remotes/origin/main refs/remotes/origin/HEAD]
+assert equal (script 'git branch | get worktree') [$odd]
+0x[63 61 66 e9 0a] | save message
+let tree = ^git rev-parse HEAD^{tree}
+let undated = $"tree ($tree)\nauthor A Person <person@example.com>\ncommitter A Person <person@example.com> 1700000000 +0000\n\ncaf"
+| into binary
+| append 0x[e9 0a]
+| bytes collect
+| ^git hash-object -t commit -w --stdin --literally
+^git update-ref refs/heads/odd $undated
+let odd_commit = script 'git log odd' | first
+assert equal ($odd_commit | select subject author.date) {subject: "caf\u{fffd}", author.date: null}
+assert equal (script 'git for-each-ref refs/heads/odd | get subject') ["caf\u{fffd}"]
+rm message
+1..40 | each {|n| $"line ($n)" } | str join "\n" | save --force kept.txt
+^git add kept.txt
+^git commit --quiet --message Long
+41..80 | each {|n| $"line ($n * 1000) changed" } | str join "\n" | save --force kept.txt
+assert equal (script 'git diff --break-rewrites true | get status') [modified]
+cd $repo
+
 let config = script 'git config list --global'
 assert equal ($config | where name in [user.name core.valueless] | select name value scope) [
     [name value scope];
@@ -162,9 +192,10 @@ assert equal ($config | where name in [user.name core.valueless] | select name v
 assert equal (script 'git config get user.name') "A Person"
 assert equal (script '[(git rev-parse HEAD) (^git rev-parse HEAD)] | uniq | length') 1
 
-# Every option that a command completes is one of the spec, unless it is hidden there.
+# Every option that a command completes is one of the spec, unless it is hidden there, and has a value
+# if Git says so with a `=`.
 def commands [cmd: record, words: list<string>]: nothing -> list<record> {
-    [{words: $words, long: ($cmd.flags | each {|flag| $flag.long | append ($flag.negate? | default [] | str trim --left --char "-") } | flatten), hidden: ($cmd.hide? | default false)}]
+    [{words: $words, long: ($cmd.flags | each {|flag| $flag.long | append ($flag.negate? | default [] | str trim --left --char "-") } | flatten), valued: ($cmd.flags | where {|flag| $flag.arg? != null } | get long | flatten), hidden: ($cmd.hide? | default false)}]
     | append ($cmd.subcommands | transpose word cmd | each {|sub| commands $sub.cmd ($words | append $sub.word) } | flatten)
 }
 let known = commands (^usage generate json --file ($env.FILE_PWD | path join dist git.usage.kdl) | from json | get cmd) []
@@ -177,9 +208,11 @@ let missing = $known | par-each --keep-order {|command|
         $completed.stdout
         | split row --regex '\s+'
         | where $it starts-with "--" and $it != "--"
-        | str trim --char "-"
-        | str trim --right --char "="
-        | where $it not-in $command.long
+        | str trim --left --char "-"
+        | where {|option|
+            let long = $option | str trim --right --char "="
+            $long not-in $command.long or ($option ends-with "=" and $long not-in $command.valued)
+        }
         | each {|option| $"($command.words | str join ' ') --($option)" }
     }
 } | flatten

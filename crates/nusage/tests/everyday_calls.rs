@@ -22,7 +22,11 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// `nus check` on a script that loads the fixture's module and makes one call.
 fn check(dir: &Path, call: &str) -> Output {
-    let module = nusage_nu::word(&fixture().join("expected/repo.nu").to_string_lossy());
+    check_with(&fixture().join("expected/repo.nu"), dir, call)
+}
+
+fn check_with(module: &Path, dir: &Path, call: &str) -> Output {
+    let module = nusage_nu::word(&module.to_string_lossy());
     let script = dir.join("script.nu");
     fs::write(&script, format!("use {module} *\n{call}\n")).unwrap();
     Command::new(env!("CARGO_BIN_EXE_nus"))
@@ -103,6 +107,45 @@ fn check_reports_what_a_shell_would_hand_to_the_binary() {
         assert!(!out.status.success(), "{call} passed");
         assert!(stderr.contains(finding), "{call}: {stderr}");
         assert!(stderr.contains("line 2"), "{call}: {stderr}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Nushell takes these words for something else than the binary would, without a word about it.
+#[test]
+fn check_reports_what_nushell_would_change() {
+    let dir = temp_dir("changes");
+    let module = fixture().join("../binary-args/expected/vcs.nu");
+    for call in [
+        "vcs push --force-with-lease=main origin",
+        "vcs push --force-with-lease true origin",
+        "let lease = 'main'; vcs push --force-with-lease $lease origin",
+        // The binary takes the next word too.
+        "vcs push --sign key origin",
+        "vcs push origin \"--\" main",
+        "vcs push origin -f # -- not a word of the call",
+    ] {
+        let out = check_with(&module, &dir, call);
+        assert!(out.status.success(), "{call}: {out:?}");
+    }
+    for (call, finding) in [
+        (
+            "vcs push --force-with-lease origin",
+            "`vcs push` takes `origin` for the value of `--force-with-lease`; write `--force-with-lease=origin` if it is, and `--force-with-lease true origin` if not",
+        ),
+        (
+            "vcs push origin -- main",
+            "Nushell drops the `--` of `vcs push`; write `\"--\"` to pass it on",
+        ),
+        (
+            "vcs push -ff origin",
+            "`vcs push` has `--force` more than once, and Nushell counts it once; call the binary: `^vcs push`",
+        ),
+    ] {
+        let out = check_with(&module, &dir, call);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call} passed");
+        assert!(stderr.contains(finding), "{call}: {stderr}");
     }
     fs::remove_dir_all(dir).unwrap();
 }

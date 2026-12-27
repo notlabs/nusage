@@ -1,5 +1,7 @@
 // What the listing commands return, read from the formats Git keeps stable for scripts. Git has no
 // JSON, so most ask for fields that end in NUL, which no field can hold, and decode them here.
+// A repository can hold any bytes. `decode` puts a � for those that aren't UTF-8, so that one such
+// name or message doesn't cost the rest, and a date that is none is null.
 //
 // The options left out of a typed command are those that print something else, such as
 // `git branch --show-current`. They belong to `^git`, and `nus check` reports them.
@@ -9,7 +11,8 @@ cmd "ls-remote" {
     // Asked for by itself, it stays a ref of its own.
     output ("table<ref: string, name: string, oid: string, peeled: oneof<string, nothing>>")"refs" default=#true {
         nusage-decode #"""
-            lines | parse "{oid}\t{ref}"
+            into binary | decode utf-8
+            | lines | parse "{oid}\t{ref}"
             | group-by { $in.ref | str replace --regex '\^\{\}$' "" } --to-table
             | each {|group|
                 let ref = $group.items | first
@@ -28,12 +31,19 @@ cmd "ls-remote" {
 
 cmd "for-each-ref" {
     output ("table<ref: string, name: string, oid: string, type: string, peeled: oneof<string, nothing>, upstream: oneof<string, nothing>, date: oneof<datetime, nothing>, subject: string>")"refs" {
-        nusage-args "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(upstream:short)%00%(creatordate:iso-strict)%00%(contents:subject)"
+        nusage-args "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(upstream:short)%00%(creatordate:iso-strict)%00%(contents:subject)%00"
         nusage-decode #"""
-            lines | split column "\u{0}" ref name oid type peeled upstream date subject
-            | update peeled { if $in != "" { $in } }
-            | update upstream { if $in != "" { $in } }
-            | update date { if $in != "" { into datetime } }
+            into binary | decode utf-8
+            | split row "\u{0}" | drop 1 | chunks 8 | each {|field| {
+                ref: ($field.0 | str trim)
+                name: $field.1
+                oid: $field.2
+                type: $field.3
+                peeled: (if $field.4 != "" { $field.4 })
+                upstream: (if $field.5 != "" { $field.5 })
+                date: (try { $field.6 | into datetime })
+                subject: $field.7
+            } }
             """#
     }
     flag --shell hide=#true
@@ -45,17 +55,27 @@ cmd "for-each-ref" {
     flag --no-format hide=#true
 }
 
-// `git branch <name>` still creates a branch, and lists none.
+// `git branch <name>` still creates a branch, and lists none. What it says about that has no NUL.
 cmd "branch" {
-    output ("table<ref: string, name: string, oid: string, current: bool, upstream: oneof<string, nothing>, worktree: oneof<string, nothing>, date: datetime, subject: string>")"branches" {
-        nusage-args "--no-column" "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(worktreepath)%00%(creatordate:iso-strict)%00%(contents:subject)"
+    output ("table<ref: string, name: string, oid: string, current: bool, upstream: oneof<string, nothing>, worktree: oneof<string, nothing>, date: oneof<datetime, nothing>, subject: string>")"branches" {
+        nusage-args "--no-column" "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(worktreepath)%00%(creatordate:iso-strict)%00%(contents:subject)%00"
         // Without a branch, Git describes the state of HEAD in the place of a name, in the user's language.
         nusage-decode #"""
-            lines | split column "\u{0}" ref name oid current upstream worktree date subject
-            | update current { $in == "*" }
-            | update upstream { if $in != "" { $in } }
-            | update worktree { if $in != "" { $in } }
-            | each {|row| if $row.ref starts-with "refs/" { $row } else { $row | merge {ref: HEAD, name: HEAD} } }
+            into binary | decode utf-8
+            | split row "\u{0}" | drop 1 | chunks 8 | each {|field|
+                let ref = $field.0 | str trim
+                let on_branch = $ref starts-with "refs/"
+                {
+                    ref: (if $on_branch { $ref } else { "HEAD" })
+                    name: (if $on_branch { $field.1 } else { "HEAD" })
+                    oid: $field.2
+                    current: ($field.3 == "*")
+                    upstream: (if $field.4 != "" { $field.4 })
+                    worktree: (if $field.5 != "" { $field.5 })
+                    date: (try { $field.6 | into datetime })
+                    subject: $field.7
+                }
+            }
             """#
     }
     flag "-v --verbose" hide=#true
@@ -68,6 +88,7 @@ cmd "branch" {
     // These say what they did, or answer something else.
     flag "-d --delete" hide=#true
     flag -D hide=#true
+    flag --delete-merged hide=#true
     flag "-m --move" hide=#true
     flag -M hide=#true
     flag "-c --copy" hide=#true
@@ -84,11 +105,18 @@ cmd "branch" {
 // `git tag <name>` still creates a tag, and lists none.
 cmd "tag" {
     output ("table<ref: string, name: string, oid: string, type: string, peeled: oneof<string, nothing>, date: oneof<datetime, nothing>, subject: string>")"tags" {
-        nusage-args "--no-column" "--format" "%(refname)%00%(refname:strip=2)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(creatordate:iso-strict)%00%(contents:subject)"
+        nusage-args "--no-column" "--format" "%(refname)%00%(refname:strip=2)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(creatordate:iso-strict)%00%(contents:subject)%00"
         nusage-decode #"""
-            lines | split column "\u{0}" ref name oid type peeled date subject
-            | update peeled { if $in != "" { $in } }
-            | update date { if $in != "" { into datetime } }
+            into binary | decode utf-8
+            | split row "\u{0}" | drop 1 | chunks 7 | each {|field| {
+                ref: ($field.0 | str trim)
+                name: $field.1
+                oid: $field.2
+                type: $field.3
+                peeled: (if $field.4 != "" { $field.4 })
+                date: (try { $field.5 | into datetime })
+                subject: $field.6
+            } }
             """#
     }
     flag -n hide=#true
@@ -102,15 +130,17 @@ cmd "tag" {
 
 // The commits themselves. What a commit changed, and a graph, are text: `^git log --patch`.
 cmd "log" {
-    output ("table<oid: string, parents: list<string>, author: record<name: string, email: string, date: datetime>, committer: record<name: string, email: string, date: datetime>, refs: list<string>, subject: string, body: string>")"commits" {
+    output ("table<oid: string, parents: list<string>, author: record<name: string, email: string, date: oneof<datetime, nothing>>, committer: record<name: string, email: string, date: oneof<datetime, nothing>>, refs: list<string>, subject: string, body: string>")"commits" {
         nusage-args "--no-show-signature" "--decorate=full" "-z" "--format=tformat:%H%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%D%x00%s%x00%b"
         nusage-decode #"""
-            split row "\u{0}" | drop 1 | chunks 11 | each {|field| {
+            into binary | decode utf-8
+            | split row "\u{0}" | drop 1 | chunks 11 | each {|field| {
                 oid: $field.0
                 parents: ($field.1 | split row " " | compact --empty)
-                author: {name: $field.2, email: $field.3, date: ($field.4 | into datetime)}
-                committer: {name: $field.5, email: $field.6, date: ($field.7 | into datetime)}
-                refs: ($field.8 | str replace --all "tag: " "" | split row --regex ", | -> " | compact --empty)
+                author: {name: $field.2, email: $field.3, date: (try { $field.4 | into datetime })}
+                committer: {name: $field.5, email: $field.6, date: (try { $field.7 | into datetime })}
+                # `grafted` and `replaced` are no refs.
+                refs: ($field.8 | str replace --all "tag: " "" | split row --regex ", | -> " | where $it == HEAD or $it starts-with "refs/")
                 subject: $field.9
                 body: ($field.10 | str trim --right)
             } }
@@ -180,10 +210,12 @@ cmd "diff" {
     output ("table<path: string, status: string, from: oneof<string, nothing>>")"files" {
         nusage-args "--name-status" "-z"
         nusage-decode #"""
-            parse --regex '(?<code>(?![RC]\d)[^\x00]+)\x00(?<path>[^\x00]+)\x00|(?<moved>[RC])\d+\x00(?<from>[^\x00]+)\x00(?<to>[^\x00]+)\x00'
+            into binary | decode utf-8
+            | parse --regex '(?<code>(?![RC]\d)[^\x00]+)\x00(?<path>[^\x00]+)\x00|(?<moved>[RC])\d+\x00(?<from>[^\x00]+)\x00(?<to>[^\x00]+)\x00'
             | each {|file|
                 let moved = $file.moved | is-not-empty
-                let code = if $moved { $file.moved } else { $file.code }
+                # `M` can have a score too, with `--break-rewrites`.
+                let code = if $moved { $file.moved } else { $file.code | str replace --regex '\d+$' "" }
                 {
                     path: (if $moved { $file.to } else { $file.path })
                     status: ({M: modified, T: "type changed", A: added, D: deleted, R: renamed, C: copied, U: unmerged} | get --optional $code | default $code)
@@ -255,7 +287,8 @@ cmd "status" {
     output ("table<path: string, index: oneof<string, nothing>, worktree: oneof<string, nothing>, conflict: bool, from: oneof<string, nothing>>")"files" {
         nusage-args "--porcelain=v1" "--null" "--no-branch" "--no-show-stash"
         nusage-decode #"""
-            parse --regex '(?<code>[^RC\x00]{2}) (?<path>[^\x00]+)\x00|(?<moved>[^\x00]{2}) (?<to>[^\x00]+)\x00(?<from>[^\x00]+)\x00'
+            into binary | decode utf-8
+            | parse --regex '(?<code>[^RC\x00]{2}) (?<path>[^\x00]+)\x00|(?<moved>[^\x00]{2}) (?<to>[^\x00]+)\x00(?<from>[^\x00]+)\x00'
             | each {|file|
                 let moved = $file.moved | is-not-empty
                 let code = if $moved { $file.moved } else { $file.code }
@@ -272,6 +305,9 @@ cmd "status" {
     }
     flag "-v --verbose" hide=#true
     flag "-s --short" hide=#true
+    flag "-b --branch" hide=#true
+    flag --no-branch hide=#true
+    flag --show-stash hide=#true
     flag --ahead-behind hide=#true
     flag --no-porcelain hide=#true
     flag --long hide=#true
@@ -282,7 +318,7 @@ cmd "status" {
 cmd "ls-files" {
     output ("list<string>")"paths" {
         nusage-args "-z"
-        nusage-decode #"split row "\u{0}" | drop 1"#
+        nusage-decode #"into binary | decode utf-8 | split row "\u{0}" | drop 1"#
     }
     flag -t hide=#true
     flag -v hide=#true
@@ -302,7 +338,7 @@ cmd "ls-tree" {
     output ("table<path: string, type: string, mode: string, oid: string>")"entries" {
         // Its `--format` quotes a path as for people, whatever `-z` says.
         nusage-args "-z"
-        nusage-decode #"parse --regex '(?<mode>\d+) (?<type>\w+) (?<oid>\w+)\t(?<path>[^\x00]+)\x00' | select path type mode oid"#
+        nusage-decode #"into binary | decode utf-8 | parse --regex '(?<mode>\d+) (?<type>\w+) (?<oid>\w+)\t(?<path>[^\x00]+)\x00' | select path type mode oid"#
     }
     flag --format hide=#true
     flag "-l --long" hide=#true
@@ -320,13 +356,16 @@ cmd "config" {
             nusage-args "--null" "--show-scope" "--show-origin"
             // A name without a value, as in `[core] bare`, is true to Git, and not the same as an empty one.
             nusage-decode #"""
-                split row "\u{0}" | drop 1 | chunks 3 | each {|field|
+                into binary | decode utf-8
+                | split row "\u{0}" | drop 1 | chunks 3 | each {|field|
                     let value = $field.2 | split row --number 2 "\n"
                     {name: $value.0, value: $value.1?, scope: $field.0, origin: $field.1}
                 }
                 """#
         }
         flag --name-only hide=#true
+        flag --show-names hide=#true
+        flag --no-show-names hide=#true
     }
 }
 
@@ -335,7 +374,8 @@ cmd "worktree" {
         output ("table<path: string, oid: oneof<string, nothing>, branch: oneof<string, nothing>, bare: bool, detached: bool, locked: bool, prunable: bool>")"worktrees" {
             nusage-args "--porcelain" "-z"
             nusage-decode #"""
-                split row "\u{0}\u{0}" | compact --empty | each {|worktree|
+                into binary | decode utf-8
+                | split row "\u{0}\u{0}" | compact --empty | each {|worktree|
                     let of = $worktree | split row "\u{0}" | each { split row --number 2 " " | {name: $in.0, value: ($in.1? | default "")} } | transpose --header-row --as-record
                     {
                         path: $of.worktree
@@ -358,7 +398,8 @@ cmd "stash" {
         output ("table<name: string, oid: string, date: datetime, subject: string>")"stashes" {
             nusage-args "-z" "--format=tformat:%gd%x00%H%x00%cI%x00%gs"
             nusage-decode #"""
-                split row "\u{0}" | drop 1 | chunks 4 | each {|field| {name: $field.0, oid: $field.1, date: $field.2, subject: $field.3} }
+                into binary | decode utf-8
+                | split row "\u{0}" | drop 1 | chunks 4 | each {|field| {name: $field.0, oid: $field.1, date: $field.2, subject: $field.3} }
                 """#
         }
     }
