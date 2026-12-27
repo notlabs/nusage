@@ -23,8 +23,6 @@ env:
   MBX_DISABLE: "1"
   MISE_TASK_CACHE: "off"
   MISE_LOCKED: "true"
-  # Skip the hook that assembles the project graph, which nothing here needs.
-  NUSAGE_GRAPH_ACTIVE: "1"
 
 jobs:
   tag:
@@ -181,15 +179,6 @@ jobs:
         with:
           ref: refs/tags/${{ needs.plan.outputs.tag }}
           persist-credentials: false
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        with:
-          auto_update: true
-          minimum_release_age: 0s
-          install: false
-          env: false
-          export_path: false
-          cache: false
-      - run: mise plugins link --force nusage-graph ./graph/plugin
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
           auto_update: true

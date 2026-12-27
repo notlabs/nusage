@@ -28,9 +28,6 @@ env:
   MBX_DISABLE: "1"
   MISE_TASK_CACHE: "off"
   MISE_LOCKED: "true"
-  # Release assembly rewrites Cargo.toml before cargo update refreshes Cargo.lock; skip graph
-  # discovery hooks so cargo wrappers do not reject the transient lock mismatch.
-  NUSAGE_GRAPH_ACTIVE: "1"
 
 jobs:
   # The release, as a draft.
@@ -89,7 +86,7 @@ jobs:
     runs-on: ${{ needs.draft.outputs.os }}
     timeout-minutes: 60
     env:
-      # Loads `mise.release.toml`: only the locked build toolchain, and no build of nusage first.
+      # Loads `mise.release.toml`: only the locked build toolchain.
       MISE_ENV: release
     permissions:
       contents: write
@@ -101,16 +98,6 @@ jobs:
           persist-credentials: false
       # Install only the locked release build toolchain on each runner platform so cross-OS
       # runners do not try to install Linux-only dev bootstrap tools.
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        with:
-          auto_update: true
-          minimum_release_age: 0s
-          install: false
-          env: false
-          export_path: false
-          cache: false
-      - shell: bash
-        run: mise plugins link --force nusage-graph ./graph/plugin
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
           auto_update: true

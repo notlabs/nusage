@@ -25,8 +25,7 @@ permissions: {}
 env:
   MBX_DISABLE: "1"
   MISE_LOCKED: "true"
-  NUSAGE_GRAPH_ACTIVE: "1"
-  # Loads `mise.release.toml`: only the locked build toolchain, and no build of nusage first.
+  # Loads `mise.release.toml`: only the locked build toolchain.
   MISE_ENV: release
   CARGO_INCREMENTAL: "0"
 
@@ -48,17 +47,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The plugin has to be there before mise loads the project to install from it.
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        with:
-          auto_update: true
-          minimum_release_age: 0s
-          install: false
-          env: false
-          export_path: false
-          cache: false
-      - shell: bash
-        run: mise plugins link --force nusage-graph ./graph/plugin
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
           auto_update: true

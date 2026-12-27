@@ -1,5 +1,4 @@
-# Fixture edits select these checks without propagating through the Cargo library edges.
-[_.nusage.project]
+# A project of its own, so that an edit here selects these checks and not those of the crates that use `nusage`.
 
 [tasks.check]
 depends = ["//crates/nusage:test", "//crates/nusage:verify-fixtures"]

@@ -1,0 +1,32 @@
+# The checks of every crate, which each crate's `mise.toml` includes.
+# Mise reads from `Cargo.toml` which crates depend on which, and `^` is the files of those that a crate depends on.
+
+# nextest runs the tests of every file at once, where `cargo test` runs one file at a time.
+# Nextest skips doc tests. Add a Cargo step when the first Rust example lands.
+[test]
+run = "cargo nextest run --locked --no-tests=pass"
+# Tests run scripts. Their traces are not for the collector that the environment may name.
+env.OTEL_SDK_DISABLED = "true"
+sources = ["**/*", "^**/*", "../../Cargo.toml", "../../Cargo.lock", "../../.cargo/**", "../../.mise/conf.d/rust.toml", "../tasks.toml"]
+outputs = []
+# These change what Cargo builds.
+cache = { enabled = true, env = ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "RUSTFLAGS"] }
+
+[clippy]
+run = "cargo clippy --quiet --all-targets --locked -- -D warnings"
+sources = ["**/*", "^**/*", "../../Cargo.toml", "../../Cargo.lock", "../../.cargo/**", "../../.mise/conf.d/rust.toml", "../tasks.toml"]
+outputs = []
+cache = { enabled = true, env = ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "RUSTFLAGS"] }
+
+[doc]
+run = "cargo doc --quiet --no-deps --locked"
+env.RUSTDOCFLAGS = "-D warnings"
+sources = ["**/*", "^**/*", "../../Cargo.toml", "../../Cargo.lock", "../../.cargo/**", "../../.mise/conf.d/rust.toml", "../tasks.toml"]
+outputs = []
+cache = { enabled = true, env = ["CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "RUSTFLAGS"] }
+
+[check]
+depends = [":test", ":clippy", ":doc"]
+
+["check:platform"]
+depends = [":test", ":clippy"]

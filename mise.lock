@@ -154,42 +154,6 @@ url = "https://github.com/notlabs/nusage/releases/download/v0.1.2-dev.249/nus-v0
 url_api = "https://api.github.com/repos/notlabs/nusage/releases/assets/707529458"
 provenance = "github-attestations"
 
-[[tools."http:nutest"]]
-version = "1.2.0"
-backend = "http:nutest"
-specifiers = ["1.2.0"]
-
-[tools."http:nutest".options]
-strip_components = "1"
-
-[tools."http:nutest"."platforms.linux-arm64"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.linux-arm64-musl"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.linux-x64"]
-checksum = "blake3:398882761e8f4d8f06195a3660dd9fa78e47a743b582647a9fb069575864a43c"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.linux-x64-musl"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.macos-arm64"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.macos-x64"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
-[tools."http:nutest"."platforms.windows-x64"]
-checksum = "sha256:55d45a66cd2505f73df797c51a064b4d416a4500023afd356562c0d9b85322bb"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-
 [[tools."http:usage-source"]]
 version = "7.6.0"
 backend = "http:usage-source"

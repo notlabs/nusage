@@ -710,13 +710,10 @@ The root tests run `mise run usage:sync --check` to verify the CLI, source corpu
 External CLI specs and overlays live colocated inside their owning `bri` slices rather than in a central catalog.
 The built `target/install/bin/nus` is on the development PATH; `//:build` refreshes it.
 
-Link the development plugin with `mise plugins link nusage-graph ./graph/plugin`.
-The first `mise tasks ls --all` refuses once while writing the graph.
-Run it again to list the tasks.
 Run `mise run //:build` to install the local binaries, then `mise install --monorepo` for the remaining tools.
 The build runs `cargo build --workspace --locked` once and copies the workspace's binary artifacts from Cargo's JSON messages into `target/install/bin`, including Nushell plugins.
 Mise tracks the Cargo workspace inputs and installed binaries so an unchanged build is skipped.
-The local binaries are build products on PATH; `[deps.nus]` refreshes them through `//:build`.
+The local binaries are build products on PATH.
 The user-facing `share/nusage.toml` still installs the released tool. Run tasks normally:
 
 ```sh
@@ -726,25 +723,13 @@ mise run //crates/nusage-spec:check
 Run the pipeline locally with `mise run ci` before pushing.
 The first run is cold; reruns reuse the container and its warm tool and Cargo caches.
 
-The environment plugin discovers `//graph/...:provider` tasks, runs them under Nu, and projects their records into ignored crate task fragments and `.mise/conf.d/_projects.toml`.
-A changed project graph is written and the command refuses with `project graph changed; run the command again`; the next command reads it.
-Mise caches the hook's result against provider input records in its env cache.
-This needs a session key, supplied automatically by `mise activate` and inside `mise exec` and tasks.
-A bare shell without activation recomputes the graph on every command.
-Set `MISE_ENV_CACHE=0` to force a recompute; the plugin has no cache of its own.
-`//graph:check` validates provider JSON Lines against the output contract through `nus validate` after the tool is built.
+Mise reads the crates and their dependencies from `Cargo.toml`, and `[monorepo.projects]` in `mise.toml` states those of the other projects.
+`mise tasks graph` lists them, and `mise run --affected check` checks only the projects that a change affects.
+Every crate includes the checks in `crates/tasks.toml`.
+A task that runs the built `nus` has `//:build` in its `depends`.
 
 Each crate's check runs its tests, Clippy and documentation checks, with transitive Cargo inputs; the `nusage` crate's also holds `nus` to the fixtures.
 `mise run //...:check` checks every project; `//:build` installs the distributed binaries.
 
 Mr Boxington manages build targets under the ignored `.cache/mbx-targets` directory.
 The repository's discovery exclusions, `target` among them, keep build artifacts out of the project graph.
-
-Infrastructure tests are co-located `*_test.nu` suites run by Nutest; each config root owns its test task and declares its inputs:
-
-```sh
-mise run //:test
-```
-
-`//graph:test`, included in the root check, tests the affected-selection matrix in isolated JJ workspaces with independent Git baselines.
-It inspects `--affected-json` and forgets each workspace and removes its temporary directory after success or failure.

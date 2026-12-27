@@ -114,8 +114,8 @@ def measure [builds: table, shared: record, rounds: int, calls: int]: nothing ->
     } | flatten
 }
 
-# Pitchfork starts a bridge in the caller's directory and through mise, which in this project would
-# first bring its dependencies up to date.
+# Pitchfork starts a bridge in the caller's directory and through mise, which
+# would load this project first.
 cd $work
 let measured = try {
     let builds = $builds | each { start-mcp-bridge $upstream }
