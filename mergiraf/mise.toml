@@ -2,7 +2,6 @@
 # with the patches beside it applied: patches/ teaches it Nushell, which it does not know yet.
 # `build` writes the binary into target/install/bin beside the local tools.
 # The project `nu:mergiraf`.
-[_.nusage.project]
 
 [tools]
 # The source as crates.io serves it, with its checksum; the version is the one the patches

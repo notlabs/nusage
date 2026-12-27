@@ -1,24 +1,62 @@
-min_version = "2026.11.4"
+min_version = "2026.12.8"
 monorepo_root = true
 include = ["share/nusage.toml"]
 
-# The repository root is the project `nu:root`. Its shell autoload loads a file the user's
-# Nushell resolves; it names no file here.
-[_.nusage.project]
-dynamic = ["share/nushell/autoload/nus.nu"]
-
 [settings]
 experimental = true
-env_cache = true
-env_cache_ttl = "24h"
 
 [monorepo]
-config_roots = ["[!.]*", "[!.]*/[!.]*", "[!.]*/[!.]*/[!.]*"]
+config_roots = ["actions", "crates/*", "crates/nusage/fixtures", "effect", "mergiraf", "packages", "packages/*"]
+# Only `//:check` reads these, and CI always runs it.
+affected_ignore = [
+  "./*.md",
+  "./.actrc",
+  "./.gitattributes",
+  "./.rumdl.toml",
+  "./.ryl.toml",
+  "./.taplo.toml",
+  "./jj.toml",
+  "./release-plz.toml",
+  "./renovate.json",
+  ".agents/**",
+  ".github/**",
+  ".vscode/**",
+]
 
-# Freshness belongs to the workspace build task.
-[deps.nus]
-auto = true
-run = "mise run --no-deps //:build"
+# Mise reads the crates and what they depend on from `Cargo.toml`. These are the other projects.
+# `mise tasks graph` lists all of them.
+
+# It owns the files outside every other project. A change to one also selects the checks that run the built `nus`,
+# as `//:build` is a task of the root.
+[monorepo.projects."nu:root"]
+root = "."
+
+[monorepo.projects."nu:actions"]
+root = "actions"
+
+[monorepo.projects."nu:effect"]
+root = "effect"
+depends_add = ["cargo:nusage"]
+
+[monorepo.projects."nu:fixtures"]
+root = "crates/nusage/fixtures"
+depends_add = ["cargo:nusage"]
+
+[monorepo.projects."nu:mergiraf"]
+root = "mergiraf"
+depends_add = ["nu:actions"]
+
+[monorepo.projects."nu:packages"]
+root = "packages"
+depends_add = ["cargo:nusage"]
+
+[monorepo.projects."nu:git"]
+root = "packages/git"
+depends_add = ["cargo:nusage"]
+
+[monorepo.projects."nu:jj"]
+root = "packages/jj"
+depends_add = ["cargo:nusage", "cargo:clap-usage"]
 
 [task_config]
 includes = [".mise/tasks", ".config/mise/tasks"]
@@ -44,7 +82,6 @@ docker-compose = "5.8.1"
 
 [env]
 _.path = ["{{config_root}}/target/install/bin"]
-_.nusage-graph = {}
 # Keep managed target links inside the discovery boundary by default, while preserving
 # machine-level MBX_TARGET_ROOT (e.g. a dedicated build-cache disk across git worktrees).
 MBX_TARGET_ROOT = { default = "{{config_root}}/.cache/mbx-targets" }
@@ -60,15 +97,9 @@ depends = [{ task = "*:scope:check", optional = true }]
 description = "The root's own checks"
 depends = [":lint", ":test", ":scopes:check"]
 
-[tools."http:nutest"]
-version = "1.2.0"
-url = "https://github.com/vyadh/nutest/releases/download/v1.2.0/nutest-1.2.0.zip"
-strip_components = 1
-bin_path = "."
-
 [tasks.test]
-description = "Check Usage versions and run graph and provider Nutest suites"
-depends = ["//graph:test", ":usage:sync --check"]
+description = "Check that every file names the same Usage version"
+depends = [":usage:sync --check"]
 
 # The released nusage for this user: fragments of the global mise config that
 # `mise dot apply` links into place.

@@ -1,8 +1,6 @@
 # jj with typed commands: `jj log` is a table. jj's own archives, and a module generated from its
 # Usage spec, which is read from the source of the same release, and the overlays here, which say
 # what each command returns.
-[_.nusage.project]
-depends_add = ["cargo:clap-usage"]
 
 # The release that is packaged. `//packages:upgrade` moves it.
 [tools]
@@ -23,7 +21,7 @@ outputs = ["dist/jj.usage.kdl"]
 
 [tasks.module]
 description = "Generate jj's typed commands"
-depends = [":spec"]
+depends = ["//:build", ":spec"]
 run = "nus generate --overlay schemas.overlay.kdl --overlay typed.overlay.kdl dist/jj.usage.kdl > dist/jj.nu"
 sources = ["*.kdl", "dist/jj.usage.kdl", "../../target/install/bin/nus"]
 outputs = ["dist/jj.nu"]

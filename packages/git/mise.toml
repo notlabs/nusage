@@ -4,14 +4,13 @@
 # The program is the user's own, and here the one on PATH: the runner's, which GitHub keeps new.
 # It can't be one of `[tools]`. Mise calls `git` itself, and a shim of that name, which Mise makes
 # for each Git it installs, has it start itself without end, in every folder.
-[_.nusage.project]
-depends_add = []
 
 [task_config]
 cache = { enabled = true }
 
 [tasks.spec]
 description = "Write Git's Usage spec from the options that its commands print"
+depends = ["//:build"]
 run = "mkdir -p dist && nus spec.nu --out dist/git.usage.kdl"
 # Another Git is another spec.
 cache = { enabled = false }
