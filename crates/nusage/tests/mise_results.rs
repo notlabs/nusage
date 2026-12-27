@@ -750,7 +750,7 @@ export def count [usage] { {all: 2} }
 }
 
 /// Mise's task directory can have a `mod.nu` and other programs beside its scripts.
-/// They are not commands of that tree, so neither its errors nor a file in it that can't be read changes what they return.
+/// Nus runs none of them, so neither the errors of that tree nor a file in it that can't be read changes what they return.
 #[cfg(unix)]
 #[test]
 fn a_program_beside_a_script_tree_takes_nothing_from_it() {
@@ -783,12 +783,18 @@ fn a_program_beside_a_script_tree_takes_nothing_from_it() {
     );
     // Nushell runs this one, and it declares nothing.
     write("nu.nu", "#!/usr/bin/env nu\nprint plain\n");
+    // A `#USAGE` line makes this one a command of the tree, but nus still doesn't run it.
+    write(
+        "nu_usage.nu",
+        "#!/usr/bin/env nu\n#USAGE output \"json\" framing=\"json\" default=#true\nprint '{\"n\":1}'\n",
+    );
     let project = [
         ("show", "show.nu"),
         ("version", "version"),
         ("twin", "show"),
         ("text", "text"),
         ("nu", "nu.nu"),
+        ("nu_usage", "nu_usage.nu"),
     ]
     .map(|(task, file)| format!("[tasks.{task}]\nfile = \"tasks/{file}\"\n"))
     .concat();
@@ -805,8 +811,10 @@ fn a_program_beside_a_script_tree_takes_nothing_from_it() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let programs = "(mise run version) (mise run twin) (mise run text) (mise run nu)";
-    let results = serde_json::json!([{"version": "1.2"}, {"version": "1.2"}, "plain", "plain"]);
+    let programs =
+        "(mise run version) (mise run twin) (mise run text) (mise run nu) (mise run nu_usage)";
+    let results =
+        serde_json::json!([{"version": "1.2"}, {"version": "1.2"}, "plain", "plain", {"n": 1}]);
 
     let (shown, stderr) = run("(mise run show a)");
     assert_eq!(

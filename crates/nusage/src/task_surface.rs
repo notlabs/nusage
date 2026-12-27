@@ -29,7 +29,13 @@ pub(crate) fn backing_declarations(
     if !prefix.is_root() && script.extension().is_none_or(|ext| ext != "nu") {
         return Ok(None);
     }
-    let assembled = nusage_spec::declare_in(&root, &nusage_spec::Texts::new(), facts)?;
+    let mut assembled = nusage_spec::declare_in(&root, &nusage_spec::Texts::new(), facts)?;
+    // Only nus gives a script the errors and input of the commands above it. Another program has its own.
+    if !crate::calls::is_nusage_script(script) {
+        let own = |path: &CommandPath| path.words().starts_with(prefix.words());
+        assembled.errors.retain(|path, _| own(path));
+        assembled.inputs.retain(|path, _| own(path));
+    }
     Ok(assembled
         .headers
         .contains_key(&prefix)
