@@ -147,9 +147,9 @@ impl ResolvedTask {
                     task::supply_template(&mut facts, task, &path, &src);
                     match crate::task_surface::backing_declarations(&path, &facts) {
                         Ok(backing) => backing,
-                        // nus refuses to run a script of a tree it can't read. Any other program still runs.
-                        Err(why) if crate::calls::names_nusage(&src) => return Err(why.to_string()),
-                        Err(_) => None,
+                        // Another program still runs a script of a tree that nus can't read and refuses.
+                        Err(_) if crate::calls::names_other_program(&src) => None,
+                        Err(why) => return Err(why.to_string()),
                     }
                 }
                 _ => None,

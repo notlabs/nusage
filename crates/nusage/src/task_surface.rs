@@ -30,8 +30,10 @@ pub(crate) fn backing_declarations(
         return Ok(None);
     }
     let mut assembled = nusage_spec::declare_in(&root, &nusage_spec::Texts::new(), facts)?;
-    // Only nus gives a script the errors and input of the commands above it. Another program has its own.
-    if !crate::calls::is_nusage_script(script) {
+    // Only nus gives a script the errors and input of the commands above it. One that another program runs has its own.
+    if std::fs::read_to_string(script)
+        .is_ok_and(|source| crate::calls::names_other_program(&source))
+    {
         let own = |path: &CommandPath| path.words().starts_with(prefix.words());
         assembled.errors.retain(|path, _| own(path));
         assembled.inputs.retain(|path, _| own(path));

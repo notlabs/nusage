@@ -842,6 +842,63 @@ fn a_program_beside_a_script_tree_takes_nothing_from_it() {
     assert!(stderr.contains("draft.nu"), "{stderr}");
 }
 
+/// A module that implements a command of its parent needs no shebang, and neither does a script with a sidecar.
+/// Both run with the errors of the parent, so a typed call returns them.
+#[cfg(unix)]
+#[test]
+fn a_module_without_a_shebang_returns_the_errors_of_its_parent() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let tasks = dir.join("tasks");
+    fs::create_dir(&tasks).unwrap();
+    let output = r#"output "json" framing="json" default=#true"#;
+    for (name, text) in [
+        (
+            "mod.nu",
+            format!(
+                "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n#USAGE cmd \"impl\" {{ {output}; }}\n#NUSAGE nusage-error \"NotFound\"\nexport use impl.nu\n"
+            ),
+        ),
+        (
+            "impl.nu",
+            "export def main [usage] { {_tag: \"Err\", error: {_tag: \"NotFound\", data: \"impl\"}} }\n"
+                .to_owned(),
+        ),
+        (
+            "side.nu",
+            "{_tag: \"Err\", error: {_tag: \"NotFound\", data: \"side\"}}\n".to_owned(),
+        ),
+        (".side.nu.usage.kdl", format!("{output}\n")),
+    ] {
+        let path = tasks.join(name);
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Without the setting, `sh` runs a file that has no shebang.
+    let project = ["impl", "side"]
+        .map(|task| format!("[tasks.{task}]\nfile = \"tasks/{task}.nu\"\nshell = \"nus\"\n"))
+        .concat()
+        + "[settings]\nuse_file_shell_for_executable_tasks = true\n";
+    fs::write(
+        dir.join("caller.nu"),
+        "#!/usr/bin/env nus\n[(mise run impl) (mise run side)] | to json --raw\n",
+    )
+    .unwrap();
+    let out = caller(dir, &project).arg("caller.nu").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let results: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        results,
+        serde_json::json!([
+            {"_tag": "Err", "error": {"_tag": "NotFound", "data": "impl"}},
+            {"_tag": "Err", "error": {"_tag": "NotFound", "data": "side"}},
+        ]),
+        "{out:?}"
+    );
+}
+
 /// Typed and untyped declared errors keep the same types and JSON schemas in a Mise task's model as in its script's model.
 #[cfg(unix)]
 #[test]
