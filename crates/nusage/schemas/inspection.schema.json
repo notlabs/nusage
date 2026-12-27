@@ -10,11 +10,12 @@
     "calls",
     "findings",
     "header",
-    "module_error"
+    "module_error",
+    "syntax_errors"
   ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "script": {
       "type": "string",
       "description": "Absolute path of the caller."
@@ -111,6 +112,32 @@
         "null"
       ],
       "description": "Package or module resolution failure, including tool version mismatches in nested callees. Null when preparation succeeds."
+    },
+    "syntax_errors": {
+      "type": "array",
+      "description": "What the Nushell parser reports in the script, such as syntax and type errors. Errors that only follow from `header` or `module_error` are left out.",
+      "items": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "line"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "One-based line in the script."
+          }
+        }
+      }
     },
     "error_diagnostics": {
       "type": "array",

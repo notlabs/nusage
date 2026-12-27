@@ -915,9 +915,9 @@ impl Run for Observe {
 /// List the scripts a script calls and what handles each of its commands, as JSON
 ///
 /// The same analysis as the interpreter and language server, without running the script.
-/// It does not say whether a script is correct: what Nushell's parser reports, such as a syntax or type error, is a finding of `check` only.
+/// It succeeds whatever it finds. Use `check` to fail on an error.
 /// Calls are resolved command shadows, not a complete dependency graph; paths are absolute and finding spans are UTF-8 byte offsets.
-/// Header and call findings remain structured data in the result.
+/// Header, call, syntax and type errors are structured data in the result.
 #[derive(Args)]
 #[usage(output(
     "json",

@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A typed `mise run` of a `nus` script returns the errors that the `mod.nu` above it declares. Its result now has the `_tag` of a command with errors, also when the script declares none itself.
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
+- `nus inspect` lists the syntax and type errors that Nushell's parser reports, in `syntax_errors`. Its `schema_version` is now 2.
 - `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.
 - `nus check` accepts an error guard that leaves the loop iteration with `break` or `continue`.
 - `nus check` reads a standalone script's header without a shebang and explains when a plain `nu` shebang leaves `$usage` or `$mise` unbound.

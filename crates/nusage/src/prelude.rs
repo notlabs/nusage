@@ -225,7 +225,7 @@ pub struct Analysis {
     pub header: Option<Diagnostic>,
     /// Why the script cannot have a module its calls name ([`crate::modules`]), which the interpreter would refuse it for.
     pub modules: Option<String>,
-    /// Nushell syntax and type diagnostics from the shared parse pass.
+    /// Nushell syntax and type diagnostics from the shared parse pass, without those that only follow from `header` or `modules`.
     pub syntax_errors: Vec<nusage_nu::ScriptCheckError>,
     /// Shared diagnostics for usage fields, typed errors and outputs.
     pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
@@ -584,6 +584,9 @@ fn analyze_with_cache_in_env_and_host(
         {
             *line = line.saturating_sub(1).max(1);
         }
+    } else if header.is_some() || modules.is_some() {
+        // Line 1 is the generated one, which a failed header or module leaves incomplete: that failure is the finding.
+        syntax_errors.retain(|err| err.line != 1);
     }
     Ok(Analysis {
         handlers,
