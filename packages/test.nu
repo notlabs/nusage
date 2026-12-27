@@ -50,6 +50,7 @@ cd tool/dist/upload
 "export def tool [] { 1 }\n" | save tool.nu
 {
     version: "2.1.0"
+    bin: [tool]
     artifact: [
         {path: archives/tool.zip, url: "https://example.com/tool.zip"}
     ]
@@ -77,6 +78,49 @@ let older = [
     {tag_name: tool-v2.1.0-9, assets: $signed}
 ]
 assert equal (do $unreleased $older) (do $next 11)
+
+# A module without a program types the one that PATH has.
+rm --recursive tool
+mkdir there/bin installs/packslip-there/3.0.0 there/dist
+cd there
+"#!/bin/sh\necho \"hello $1\"\n" | save bin/there
+^chmod +x bin/there
+"export def main [name: string]: nothing -> record<said: string> { {said: (^there $name)} }\n" | save there.nu
+let pack = {
+    ^nus ($here | path join pack.nu) there.nu --version 3.0.0 --requires 2.5 | ignore
+    open --raw dist/upload/there-3.0.0.tar.gz | hash sha256
+}
+let digest = do $pack
+cd dist
+^packslip keygen --out key o+e>| ignore
+^packslip create --manifest upload/release.toml --project example.com/there --url-base https://example.com --key key --no-log --out . o+e>| ignore
+let statement = ^packslip show packslip.sigstore.json | from json
+assert equal ($statement.predicate.artifacts | first | select bin? requires.bin) {
+    bin: null
+    requires.bin: [{name: there, min: "2.5"}]
+}
+# Mise unpacks it into the directory that it then puts on PATH.
+let install = $root | path join installs packslip-there 3.0.0
+^tar -xzf upload/there-3.0.0.tar.gz -C $install
+$statement | to json | save ($install | path join .mise-packslip.json)
+"#!/usr/bin/env nus\n[(there ana).said (^there bo)] | to json --raw\n" | save ($root | path join there.nu)
+with-env {PATH: ($env.PATH | prepend [$install ($root | path join there bin)])} {
+    assert equal (^nus ($root | path join there.nu) | from json) ["hello ana" "hello bo"]
+}
+
+# Its releases are counted like those of an upstream program, and packing the same module again makes no new one.
+cd ..
+sleep 1100ms
+"export def main [name: string]: nothing -> record<said: string> { {said: (^there $name)} }\n" | save --force there.nu
+assert equal (do $pack) $digest
+cd $root
+let assets = ls there/dist/upload | each {|file| {name: ($file.name | path basename), digest: $"sha256:(open --raw $file.name | hash sha256)"} }
+assert equal (do $unreleased []) [
+    {name: there, version: "3.0.0-1"}
+]
+assert equal (do $unreleased [
+    {tag_name: there-v3.0.0-1, assets: $assets}
+]) []
 cd $here
 rm --recursive $root
 print "a package is packed, found by nus and released once"

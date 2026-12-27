@@ -1,0 +1,6 @@
+# `false` leaves the flag out, as an absent switch.
+{
+    cmd: [push],
+    invoke: "vcs push origin main --force-with-lease main --abbrev 7 --sign false",
+    argv: [push, "--force-with-lease=main", "--abbrev=7", origin, main],
+}

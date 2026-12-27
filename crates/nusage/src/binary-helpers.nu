@@ -36,7 +36,8 @@ def "nus argv" [
 def "nus flag-words" []: record -> list<string> {
     $in | transpose name value | each {|flag|
         match ($flag.value | describe --detailed | get type) {
-            bool => (if $flag.value { [$flag.name] } else { [] })
+            # `--color=`, whose value goes in the same word, is `--color` without one.
+            bool => (if $flag.value { [($flag.name | str trim --right --char '=')] } else { [] })
             int => (0..<$flag.value | each { $flag.name })
             nothing => []
             _ => {

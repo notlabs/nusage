@@ -49,5 +49,23 @@
       [usage, "output \"json\" framing=\"jsonl\" {
         schema #\"{\"type\": \"object\", \"required\": [\"commit_id\", \"author\"], \"properties\": {\"commit_id\": {\"type\": \"string\"}, \"author\": {\"type\": \"object\", \"required\": [\"name\", \"timestamp\"], \"properties\": {\"name\": {\"type\": \"string\"}, \"timestamp\": {\"type\": \"string\", \"format\": \"date-time\"}}}}}\"#
     }"]
+    ]],
+  ["vcs push",   {
+      nothing: [
+        [parameter_name,   parameter_type, syntax_shape,          is_optional, short_flag, description,                                     completion, parameter_default];
+        [null,             input,          nothing,               false,       null,       null,                                            null,       null],
+        [args,             rest,           string,                true,        null,       "",                                              null,       null],
+        [repository,       named,          string,                true,        R,          "Where to work",                                 null,       null],
+        [force-with-lease, named,          "oneof<bool, string>", true,        null,       "Unless the remote moved (`true` for no value)", null,       null],
+        [abbrev,           named,          "oneof<bool, int>",    true,        null,       "`true` for no value",                           null,       null],
+        [sign,             named,          "oneof<bool, string>", true,        null,       "Sign with this key (`true` for no value)",      null,       null],
+        [null,             output,         string,                false,       null,       null,                                            null,       null]
+      ]
+    },                                                                                                            [
+      [name,  value];
+      [usage, "flag \"--force-with-lease\" value_optional=#true require_equals=#true help=\"Unless the remote moved\" { arg \"[REF]\" }"],
+      [usage, "flag \"--abbrev\" value_optional=#true require_equals=#true { arg (int)\"[N]\" }"],
+      [usage, "flag \"--sign\" value_optional=#true help=\"Sign with this key\" { arg \"[KEY]\" }"],
+      [usage, "arg \"[args]...\" double_dash=\"preserve\""]
     ]]
 ]

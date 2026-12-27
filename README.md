@@ -503,10 +503,31 @@ A package of an upstream program has versions such as `0.48.0-2`, the second rel
 With `prerelease = true`, `0.48.0` is the newest of them.
 Without `minimum_release_age = "0s"`, Mise passes over releases from the last 24 hours.
 
+The package of Git has the module alone, and types the `git` that is already on `PATH`.
+Mise warns when that is older than 2.36.
+
+```toml
+[tools]
+"packslip:github.com/notlabs/nusage/git" = { version = "2.56", prerelease = true, minimum_release_age = "0s" }
+```
+
+`ls-remote`, `log`, `status`, `diff`, `branch`, `tag`, `for-each-ref`, `ls-tree`, `worktree list`, `stash list` and `config list` return tables, and `ls-files` a list of paths.
+`config list` needs Git 2.46.
+`git ls-remote --tags --refs upstream | get name` is a list of the tags in a remote.
+Other commands return their text, and most still have their options checked.
+
+- An option that prints something else, such as `git log --oneline`, needs `^git`. So does a command from outside Git, such as `^git lfs`. `nus check` reports both.
+- An option before the command, as in `git -C dir status`, gets you the text. Use `cd` first to get the table.
+- Nushell drops a bare `--`, so quote it: `git log "--" README.md`.
+
+Mise runs the `choices run=…` of a task before it puts the project's tools on `PATH`.
+Start such a command with `mise exec --`, as in `choices run="mise exec -- nus tags.nu"`.
+
 `nus` finds a module by its command.
 It looks along `PATH`, passing over Mise's shims and wrappers and scripts whose first line names `nus` as the interpreter.
 If the first program left is from a package, the module is the one that the package's Packslip manifest declares as a resource of the kind `nu-module` with the name of the command.
 Any other program, including a `nu` or `sh` script, hides the package's module.
+A package without a program types whichever one of that name is on `PATH`, unless another package has both.
 `NUS_MODULES` names a module by its path and comes before the installed ones, for example to try one that isn't released: `$env.NUS_MODULES = "{jj: '/path/to/jj.nu'}"`.
 
 Suppose the package's `greet hello [sun moon]` runs `^greet 'sun,moon'` and returns a record with a `message` field.
@@ -523,7 +544,7 @@ $"wrapped ($reply.message)"
 ```
 
 The folders in `packages/` are the packages of this repository.
-To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and either a script or the repository that releases the program.
+To add one, make a folder with a `pack` task that calls `packages/pack.nu` with the module and one of three things: a script, the repository that releases the program, or the version that a program its users already have must be.
 `mise run //packages/jj:pack` writes to `packages/jj/dist` what would be released.
 Every day `.github/workflows/packages.yml` packs each for the newest release of its program, and releases those that changed.
 

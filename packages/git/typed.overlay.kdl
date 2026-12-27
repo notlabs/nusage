@@ -1,0 +1,365 @@
+// What the listing commands return, read from the formats Git keeps stable for scripts. Git has no
+// JSON, so most ask for fields that end in NUL, which no field can hold, and decode them here.
+//
+// The options left out of a typed command are those that print something else, such as
+// `git branch --show-current`. They belong to `^git`, and `nus check` reports them.
+
+cmd "ls-remote" {
+    // A tag's `refs/tags/v1^{}` is the commit it points at, and becomes the `peeled` of `refs/tags/v1`.
+    // Asked for by itself, it stays a ref of its own.
+    output ("table<ref: string, name: string, oid: string, peeled: oneof<string, nothing>>")"refs" default=#true {
+        nusage-decode #"""
+            lines | parse "{oid}\t{ref}"
+            | group-by { $in.ref | str replace --regex '\^\{\}$' "" } --to-table
+            | each {|group|
+                let ref = $group.items | first
+                {
+                    ref: $ref.ref
+                    name: ($ref.ref | str replace --regex '^refs/((heads|tags|remotes)/)?' "")
+                    oid: $ref.oid
+                    peeled: ($group.items | get 1?.oid?)
+                }
+            }
+            """#
+    }
+    flag --symref hide=#true
+    flag --get-url hide=#true
+}
+
+cmd "for-each-ref" {
+    output ("table<ref: string, name: string, oid: string, type: string, peeled: oneof<string, nothing>, upstream: oneof<string, nothing>, date: oneof<datetime, nothing>, subject: string>")"refs" {
+        nusage-args "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(upstream:short)%00%(creatordate:iso-strict)%00%(contents:subject)"
+        nusage-decode #"""
+            lines | split column "\u{0}" ref name oid type peeled upstream date subject
+            | update peeled { if $in != "" { $in } }
+            | update upstream { if $in != "" { $in } }
+            | update date { if $in != "" { into datetime } }
+            """#
+    }
+    flag --shell hide=#true
+    flag --perl hide=#true
+    flag --python hide=#true
+    flag --tcl hide=#true
+    flag --color hide=#true
+    flag --no-color hide=#true
+    flag --no-format hide=#true
+}
+
+// `git branch <name>` still creates a branch, and lists none.
+cmd "branch" {
+    output ("table<ref: string, name: string, oid: string, current: bool, upstream: oneof<string, nothing>, worktree: oneof<string, nothing>, date: datetime, subject: string>")"branches" {
+        nusage-args "--no-column" "--format" "%(refname)%00%(refname:short)%00%(objectname)%00%(HEAD)%00%(upstream:short)%00%(worktreepath)%00%(creatordate:iso-strict)%00%(contents:subject)"
+        // Without a branch, Git describes the state of HEAD in the place of a name, in the user's language.
+        nusage-decode #"""
+            lines | split column "\u{0}" ref name oid current upstream worktree date subject
+            | update current { $in == "*" }
+            | update upstream { if $in != "" { $in } }
+            | update worktree { if $in != "" { $in } }
+            | each {|row| if $row.ref starts-with "refs/" { $row } else { $row | merge {ref: HEAD, name: HEAD} } }
+            """#
+    }
+    flag "-v --verbose" hide=#true
+    flag --abbrev hide=#true
+    flag --no-abbrev hide=#true
+    flag --color hide=#true
+    flag --no-color hide=#true
+    flag --column hide=#true
+    flag --no-format hide=#true
+    // These say what they did, or answer something else.
+    flag "-d --delete" hide=#true
+    flag -D hide=#true
+    flag "-m --move" hide=#true
+    flag -M hide=#true
+    flag "-c --copy" hide=#true
+    flag -C hide=#true
+    flag --show-current hide=#true
+    flag --edit-description hide=#true
+    flag "-u --set-upstream-to" hide=#true
+    flag --no-set-upstream-to hide=#true
+    flag --unset-upstream hide=#true
+    flag "-t --track" hide=#true
+    flag --no-track hide=#true
+}
+
+// `git tag <name>` still creates a tag, and lists none.
+cmd "tag" {
+    output ("table<ref: string, name: string, oid: string, type: string, peeled: oneof<string, nothing>, date: oneof<datetime, nothing>, subject: string>")"tags" {
+        nusage-args "--no-column" "--format" "%(refname)%00%(refname:strip=2)%00%(objectname)%00%(objecttype)%00%(*objectname)%00%(creatordate:iso-strict)%00%(contents:subject)"
+        nusage-decode #"""
+            lines | split column "\u{0}" ref name oid type peeled date subject
+            | update peeled { if $in != "" { $in } }
+            | update date { if $in != "" { into datetime } }
+            """#
+    }
+    flag -n hide=#true
+    flag --column hide=#true
+    flag --color hide=#true
+    flag --no-color hide=#true
+    flag --no-format hide=#true
+    flag "-d --delete" hide=#true
+    flag "-v --verify" hide=#true
+}
+
+// The commits themselves. What a commit changed, and a graph, are text: `^git log --patch`.
+cmd "log" {
+    output ("table<oid: string, parents: list<string>, author: record<name: string, email: string, date: datetime>, committer: record<name: string, email: string, date: datetime>, refs: list<string>, subject: string, body: string>")"commits" {
+        nusage-args "--no-show-signature" "--decorate=full" "-z" "--format=tformat:%H%x00%P%x00%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%D%x00%s%x00%b"
+        nusage-decode #"""
+            split row "\u{0}" | drop 1 | chunks 11 | each {|field| {
+                oid: $field.0
+                parents: ($field.1 | split row " " | compact --empty)
+                author: {name: $field.2, email: $field.3, date: ($field.4 | into datetime)}
+                committer: {name: $field.5, email: $field.6, date: ($field.7 | into datetime)}
+                refs: ($field.8 | str replace --all "tag: " "" | split row --regex ", | -> " | compact --empty)
+                subject: $field.9
+                body: ($field.10 | str trim --right)
+            } }
+            """#
+    }
+    flag "-q --quiet" hide=#true
+    flag --source hide=#true
+    flag --i-still-use-this hide=#true
+    flag --no-decorate hide=#true
+    flag -L hide=#true
+
+    // `git log` keeps the options that choose and order commits out of the table it prints.
+    // These are from `git help rev-list` and, for the ones that look into the changes, `git help diff`.
+    flag "-n --max-count" help="Limit the number of commits" { arg ("oneof<int, string>")"<number>" }
+    flag --skip help="Skip a number of commits before starting to show them" { arg ("oneof<int, string>")"<number>" }
+    flag --since help="Show commits more recent than a date" { arg (string)"<date>" }
+    flag --after help="Show commits more recent than a date" { arg (string)"<date>" }
+    flag --since-as-filter help="Show all commits more recent than a date, without stopping at the first older one" { arg (string)"<date>" }
+    flag --until help="Show commits older than a date" { arg (string)"<date>" }
+    flag --before help="Show commits older than a date" { arg (string)"<date>" }
+    flag --author var=#true help="Limit to commits whose author matches" { arg (string)"<pattern>" }
+    flag --committer var=#true help="Limit to commits whose committer matches" { arg (string)"<pattern>" }
+    flag --grep var=#true help="Limit to commits whose message matches" { arg (string)"<pattern>" }
+    flag --all-match help="Limit to commits that match every --grep"
+    flag --invert-grep help="Limit to commits that match no --grep"
+    flag "-i --regexp-ignore-case" help="Match the patterns regardless of case"
+    flag --basic-regexp help="Read the patterns as basic regular expressions"
+    flag "-E --extended-regexp" help="Read the patterns as extended regular expressions"
+    flag "-F --fixed-strings" help="Read the patterns as fixed strings"
+    flag "-P --perl-regexp" help="Read the patterns as Perl regular expressions"
+    flag --merges help="Show only merges"
+    flag --no-merges help="Show no merges"
+    flag --min-parents require_equals=#true help="Show commits with at least this many parents" { arg ("oneof<int, string>")"<number>" }
+    flag --max-parents require_equals=#true help="Show commits with at most this many parents" { arg ("oneof<int, string>")"<number>" }
+    flag --first-parent help="Follow only the first parent of a merge"
+    flag --exclude-first-parent-only help="Follow only the first parent when finding commits to exclude"
+    flag --all help="Start from every ref and HEAD"
+    flag --branches value_optional=#true require_equals=#true help="Start from the branches, or those that match" { arg (string)"[pattern]" }
+    flag --tags value_optional=#true require_equals=#true help="Start from the tags, or those that match" { arg (string)"[pattern]" }
+    flag --remotes value_optional=#true require_equals=#true help="Start from the remote-tracking branches, or those that match" { arg (string)"[pattern]" }
+    flag --glob var=#true require_equals=#true help="Start from the refs that match" { arg (string)"<pattern>" }
+    flag --ignore-missing help="Ignore an object that doesn't exist"
+    flag --cherry-pick help="Leave out commits that make the same change as one on the other side"
+    flag --cherry-mark help="Mark commits that make the same change, which this list doesn't show" hide=#true
+    flag --left-only help="Show only commits of the left side of a symmetric difference"
+    flag --right-only help="Show only commits of the right side of a symmetric difference"
+    flag --follow help="Continue the history of one file beyond renames"
+    flag --full-history help="Don't prune the history of a path"
+    flag --dense help="Show only the commits selected and those with a meaningful history"
+    flag --sparse help="Show all commits of the simplified history"
+    flag --simplify-merges help="Leave out needless merges of a full history"
+    flag --simplify-by-decoration help="Show only commits that a branch or tag points at"
+    flag --show-pulls help="Include merges that brought a change to the branch"
+    flag --ancestry-path value_optional=#true require_equals=#true help="Show only commits between the ends of the range" { arg (string)"[commit]" }
+    flag --date-order help="Show no parent before its children, and otherwise order by commit date"
+    flag --author-date-order help="Show no parent before its children, and otherwise order by author date"
+    flag --topo-order help="Show no parent before its children, and don't mix lines of history"
+    flag --reverse help="Show the chosen commits from oldest to newest"
+    flag -S help="Limit to commits that change how often a string occurs" { arg (string)"<string>" }
+    flag -G help="Limit to commits whose changed lines match" { arg (string)"<regex>" }
+    flag --pickaxe-regex help="Read the string of -S as a regular expression"
+    flag --diff-filter require_equals=#true help="Limit to commits with files that were added (A), deleted (D), modified (M) and so on" { arg (string)"<filter>" }
+}
+
+// The changed files of a diff. The changes themselves are text: `^git diff`.
+cmd "diff" {
+    output ("table<path: string, status: string, from: oneof<string, nothing>>")"files" {
+        nusage-args "--name-status" "-z"
+        nusage-decode #"""
+            parse --regex '(?<code>(?![RC]\d)[^\x00]+)\x00(?<path>[^\x00]+)\x00|(?<moved>[RC])\d+\x00(?<from>[^\x00]+)\x00(?<to>[^\x00]+)\x00'
+            | each {|file|
+                let moved = $file.moved | is-not-empty
+                let code = if $moved { $file.moved } else { $file.code }
+                {
+                    path: (if $moved { $file.to } else { $file.path })
+                    status: ({M: modified, T: "type changed", A: added, D: deleted, R: renamed, C: copied, U: unmerged} | get --optional $code | default $code)
+                    from: (if $moved { $file.from })
+                }
+            }
+            """#
+    }
+    // From `git help diff`, as the table is that of every command that shows a diff.
+    flag --cached help="Compare with the index instead of the working tree"
+    flag --staged help="Compare with the index instead of the working tree"
+    flag --merge-base help="Compare with the merge base of the two commits"
+
+    // A difference is an exit code of 1 to these, and so an error to a typed command.
+    flag --no-index hide=#true
+    flag --exit-code hide=#true
+    flag --quiet hide=#true
+
+    flag "-p --patch" hide=#true
+    flag "-s --no-patch" hide=#true
+    flag -u hide=#true
+    flag "-U --unified" hide=#true
+    flag "-W --function-context" hide=#true
+    flag --raw hide=#true
+    flag --patch-with-raw hide=#true
+    flag --patch-with-stat hide=#true
+    flag --numstat hide=#true
+    flag --shortstat hide=#true
+    flag "-X --dirstat" hide=#true
+    flag --cumulative hide=#true
+    flag --dirstat-by-file hide=#true
+    flag --check hide=#true
+    flag --summary hide=#true
+    flag --name-only hide=#true
+    flag --stat hide=#true
+    flag --stat-width hide=#true
+    flag --stat-name-width hide=#true
+    flag --stat-graph-width hide=#true
+    flag --stat-count hide=#true
+    flag --compact-summary hide=#true
+    flag --binary hide=#true
+    flag --full-index hide=#true
+    flag --color hide=#true
+    flag --no-color hide=#true
+    flag --ws-error-highlight hide=#true
+    flag --abbrev hide=#true
+    flag --no-abbrev hide=#true
+    flag --src-prefix hide=#true
+    flag --dst-prefix hide=#true
+    flag --line-prefix hide=#true
+    flag --no-prefix hide=#true
+    flag --default-prefix hide=#true
+    flag --inter-hunk-context hide=#true
+    flag --output-indicator-new hide=#true
+    flag --output-indicator-old hide=#true
+    flag --output-indicator-context hide=#true
+    flag --word-diff hide=#true
+    flag --word-diff-regex hide=#true
+    flag --color-words hide=#true
+    flag --color-moved hide=#true
+    flag --no-color-moved hide=#true
+    flag --color-moved-ws hide=#true
+    flag --no-color-moved-ws hide=#true
+    flag --submodule hide=#true
+    flag --output hide=#true
+}
+
+cmd "status" {
+    output ("table<path: string, index: oneof<string, nothing>, worktree: oneof<string, nothing>, conflict: bool, from: oneof<string, nothing>>")"files" {
+        nusage-args "--porcelain=v1" "--null" "--no-branch" "--no-show-stash"
+        nusage-decode #"""
+            parse --regex '(?<code>[^RC\x00]{2}) (?<path>[^\x00]+)\x00|(?<moved>[^\x00]{2}) (?<to>[^\x00]+)\x00(?<from>[^\x00]+)\x00'
+            | each {|file|
+                let moved = $file.moved | is-not-empty
+                let code = if $moved { $file.moved } else { $file.code }
+                let states = {M: modified, T: "type changed", A: added, D: deleted, R: renamed, C: copied, U: unmerged, "?": untracked, "!": ignored}
+                {
+                    path: (if $moved { $file.to } else { $file.path })
+                    index: ($states | get --optional ($code | str substring 0..0))
+                    worktree: ($states | get --optional ($code | str substring 1..1))
+                    conflict: ($code in [DD AU UD UA DU AA UU])
+                    from: (if $moved { $file.from })
+                }
+            }
+            """#
+    }
+    flag "-v --verbose" hide=#true
+    flag "-s --short" hide=#true
+    flag --ahead-behind hide=#true
+    flag --no-porcelain hide=#true
+    flag --long hide=#true
+    flag --column hide=#true
+    flag --no-column hide=#true
+}
+
+cmd "ls-files" {
+    output ("list<string>")"paths" {
+        nusage-args "-z"
+        nusage-decode #"split row "\u{0}" | drop 1"#
+    }
+    flag -t hide=#true
+    flag -v hide=#true
+    flag -f hide=#true
+    flag "-s --stage" hide=#true
+    flag "-u --unmerged" hide=#true
+    flag --resolve-undo hide=#true
+    flag --eol hide=#true
+    flag --debug hide=#true
+    flag --abbrev hide=#true
+    flag --no-abbrev hide=#true
+    flag --format hide=#true
+    flag --no-format hide=#true
+}
+
+cmd "ls-tree" {
+    output ("table<path: string, type: string, mode: string, oid: string>")"entries" {
+        // Its `--format` quotes a path as for people, whatever `-z` says.
+        nusage-args "-z"
+        nusage-decode #"parse --regex '(?<mode>\d+) (?<type>\w+) (?<oid>\w+)\t(?<path>[^\x00]+)\x00' | select path type mode oid"#
+    }
+    flag --format hide=#true
+    flag "-l --long" hide=#true
+    flag --name-only hide=#true
+    flag --name-status hide=#true
+    flag --object-only hide=#true
+    flag --abbrev hide=#true
+    flag --no-abbrev hide=#true
+    flag --no-format hide=#true
+}
+
+cmd "config" {
+    cmd "list" {
+        output ("table<name: string, value: oneof<string, nothing>, scope: string, origin: string>")"values" {
+            nusage-args "--null" "--show-scope" "--show-origin"
+            // A name without a value, as in `[core] bare`, is true to Git, and not the same as an empty one.
+            nusage-decode #"""
+                split row "\u{0}" | drop 1 | chunks 3 | each {|field|
+                    let value = $field.2 | split row --number 2 "\n"
+                    {name: $value.0, value: $value.1?, scope: $field.0, origin: $field.1}
+                }
+                """#
+        }
+        flag --name-only hide=#true
+    }
+}
+
+cmd "worktree" {
+    cmd "list" {
+        output ("table<path: string, oid: oneof<string, nothing>, branch: oneof<string, nothing>, bare: bool, detached: bool, locked: bool, prunable: bool>")"worktrees" {
+            nusage-args "--porcelain" "-z"
+            nusage-decode #"""
+                split row "\u{0}\u{0}" | compact --empty | each {|worktree|
+                    let of = $worktree | split row "\u{0}" | each { split row --number 2 " " | {name: $in.0, value: ($in.1? | default "")} } | transpose --header-row --as-record
+                    {
+                        path: $of.worktree
+                        oid: $of.HEAD?
+                        branch: (if $of.branch? != null { $of.branch | str replace --regex '^refs/heads/' "" })
+                        bare: ("bare" in $of)
+                        detached: ("detached" in $of)
+                        locked: ("locked" in $of)
+                        prunable: ("prunable" in $of)
+                    }
+                }
+                """#
+        }
+        flag "-v --verbose" hide=#true
+    }
+}
+
+cmd "stash" {
+    cmd "list" {
+        output ("table<name: string, oid: string, date: datetime, subject: string>")"stashes" {
+            nusage-args "-z" "--format=tformat:%gd%x00%H%x00%cI%x00%gs"
+            nusage-decode #"""
+                split row "\u{0}" | drop 1 | chunks 4 | each {|field| {name: $field.0, oid: $field.1, date: $field.2, subject: $field.3} }
+                """#
+        }
+    }
+}

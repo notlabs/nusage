@@ -5,6 +5,7 @@
 #USAGE flag "--version <version>" required=#true help="The version of the program"
 #USAGE flag "--upstream <repo>" help="The GitHub repository that releases the program, such as `jj-vcs/jj`, as `v<version>`"
 #USAGE flag "--archives <regex>" default="." help="Which files of the upstream release are the program's archives"
+#USAGE flag "--requires <version>" help="Pack the module alone, for a program that its users have, of this version or a later one"
 #USAGE flag "--dist <dir>" default="dist"
 let command = $usage.args.module | path parse | get stem
 let version = $usage.flags.version
@@ -35,6 +36,7 @@ let release: record = if $usage.flags.upstream != null {
     }
     cp $usage.args.module ($dist | path join upload $"($command).nu")
     {
+        bin: [$command]
         artifact: $archives
         resource: [
             ($module | insert asset $"upload/($command).nu")
@@ -50,6 +52,7 @@ let release: record = if $usage.flags.upstream != null {
     let archive = $"($command)-($version).tar.gz"
     ^tar -czf ($dist | path join upload $archive) -C $files $command $"($command).nu"
     {
+        bin: [$command]
         artifact: [
             {
                 path: $"upload/($archive)"
@@ -60,15 +63,39 @@ let release: record = if $usage.flags.upstream != null {
             ($module | insert archive $"($command).nu")
         ]
     }
+} else if $usage.flags.requires != null {
+
+    # A release has to have an artifact, so the module is in one. Its bytes say whether the module
+    # changed since the last release, so they can't have the time of this run in them.
+    let files = $dist | path join files
+    rm --recursive --force $files
+    mkdir $files
+    cp $usage.args.module ($files | path join $"($command).nu")
+    touch --modified --timestamp 2000-01-01T00:00:00Z ($files | path join $"($command).nu")
+    let archive = $"($command)-($version).tar.gz"
+    ^tar -czf ($dist | path join upload $archive) -C $files $"($command).nu"
+    {
+        artifact: [
+            {
+                path: $"upload/($archive)"
+                portable: true
+                requires: {
+                    bin: [
+                        {name: $command, min: $usage.flags.requires}
+                    ]
+                }
+            }
+        ]
+        resource: [
+            ($module | insert archive $"($command).nu")
+        ]
+    }
 } else {
     error make --unspanned {
-        msg: "a package needs a script of its own or an `--upstream` that has the program"
+        msg: "a package needs a script of its own, an `--upstream` that has the program, or the version it `--requires` of its users' own"
     }
 }
-{
-    version: $version
-    bin: [$command]
-}
+{version: $version}
 | merge $release
 | to toml
 | save ($dist | path join upload release.toml)

@@ -38,7 +38,8 @@ def "nus argv" [
 def "nus flag-words" []: record -> list<string> {
     $in | transpose name value | each {|flag|
         match ($flag.value | describe --detailed | get type) {
-            bool => (if $flag.value { [$flag.name] } else { [] })
+            # `--color=`, whose value goes in the same word, is `--color` without one.
+            bool => (if $flag.value { [($flag.name | str trim --right --char '=')] } else { [] })
             int => (0..<$flag.value | each { $flag.name })
             nothing => []
             _ => {
@@ -199,4 +200,24 @@ export def "vcs evolog" [
 ]: nothing -> table<commit_id: string, operation: oneof<record<time: record<start: datetime>>, nothing>> {
     let text = nus output vcs { ^vcs evolog --no-graph --template "json(self) ++ \"\\n\"" ...(nus argv [] {--repository: $repository}) }
     nus decoded $text "{\"type\":\"object\",\"required\":[\"commit_id\",\"operation\"],\"properties\":{\"commit_id\":{\"type\":\"string\"},\"operation\":{\"anyOf\":[{\"type\":\"object\",\"required\":[\"time\"],\"properties\":{\"time\":{\"type\":\"object\",\"required\":[\"start\"],\"properties\":{\"start\":{\"type\":\"string\",\"format\":\"date-time\"}}}}},{\"type\":\"null\"}]}}}" { from json --objects | each --keep-empty { update operation {|row| if $row.operation == null { null } else { $row.operation | into datetime time.start } } } } --lines
+}
+
+# Send revisions
+@usage 'flag "--force-with-lease" value_optional=#true require_equals=#true help="Unless the remote moved" { arg "[REF]" }'
+@usage 'flag "--abbrev" value_optional=#true require_equals=#true { arg (int)"[N]" }'
+@usage 'flag "--sign" value_optional=#true help="Sign with this key" { arg "[KEY]" }'
+@usage 'arg "[args]..." double_dash="preserve"'
+export def "vcs push" [
+    ...args: string,
+    --repository (-R): string,                # Where to work
+    --force-with-lease: oneof<bool, string>,  # Unless the remote moved (`true` for no value)
+    --abbrev: oneof<bool, int>,               # `true` for no value
+    --sign: oneof<bool, string>,              # Sign with this key (`true` for no value)
+]: nothing -> string {
+    ^vcs push ...(nus argv [] {
+        --repository: $repository
+        "--force-with-lease=": $force_with_lease
+        "--abbrev=": (if ($abbrev | describe) == bool { $abbrev } else { ([$abbrev] | compact) })
+        --sign: $sign
+    } --forward [...$args])
 }

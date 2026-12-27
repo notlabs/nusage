@@ -18,6 +18,7 @@ use nusage_spec::forward::Forward;
 
 use crate::common::{
     SPEC_COMPLETER, Target, aliases, attr_usage_alias, doc_of, nu_params, usage_attrs,
+    value_optional,
 };
 
 /// The fixed helpers every binary and service module carries.
@@ -786,6 +787,14 @@ fn flag_value(param: &Param, var: Expr) -> Result<Expr, SyntaxError> {
         return Ok(var);
     }
     match param.kind {
+        // `true` stays the switch it stands for.
+        ParamKind::Valued if !param.clause && value_optional(param) => {
+            Ok(Expr::Group(Box::new(Expr::If {
+                cond: Box::new(Expr::Raw(format!("(${} | describe) == bool", param.var))),
+                then: Box::new(var.clone()),
+                otherwise: Box::new(single_value(var)?),
+            })))
+        }
         ParamKind::Valued => single_value(var),
         ParamKind::Repeated => Ok(Expr::Group(Box::new(Expr::Pipeline(vec![
             Expr::List(vec![var]),
