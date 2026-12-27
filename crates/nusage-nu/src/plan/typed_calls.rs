@@ -1,7 +1,7 @@
 //! Calls of a generated command that Nushell accepts and a script does not mean.
 //!
 //! The root of a generated module is a `def --wrapped`, so a misspelled `jj stauts` parses and fails only when it runs.
-//! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, quotes inside a word stay in it, and a flag whose value is optional takes the next word for it.
+//! Others parse to something else than the binary would make of the same words, silently: a flag given twice counts once, a bare `--` is dropped, quotes inside a word stay in it, a flag whose value is optional takes the next word for it, and a list with an error in it is text.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -41,6 +41,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
                 interpolated_pattern(prog, call),
                 unexpanded_home(prog, call),
                 quotes_inside(prog, call),
+                list_as_text(prog, call),
             ]
             .into_iter()
             .flatten()
@@ -268,6 +269,9 @@ fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'stat
         let (Argument::Positional(value) | Argument::Spread(value)) = arg else {
             return None;
         };
+        if text_list(prog, decl, arg).is_some() {
+            return None;
+        }
         words(value).into_iter().filter(pattern).find_map(|value| {
             let word = Word::new(prog, value)?;
             // `^git` too leaves the quotes in the words of a list.
@@ -347,6 +351,9 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
         return None;
     }
     let (value, advice) = call.arguments.iter().find_map(|arg| {
+        if text_list(prog, decl, arg).is_some() {
+            return None;
+        }
         let (value, before) = match arg {
             Argument::Positional(value) => (value, ""),
             Argument::Named((long, _, Some(value))) => {
@@ -394,6 +401,71 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             prog.span_text(value.span)
         ),
     ))
+}
+
+/// A list that Nushell takes for text, `--message [k $typo]`: where a value can also be a string, that is what a list with an error in it becomes, and an operand is never a list.
+fn list_as_text(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    let value = call
+        .arguments
+        .iter()
+        .find_map(|arg| text_list(prog, decl, arg).map(|value| (value, arg)));
+    let (value, arg) = value?;
+    let list = prog.span_text(value.span);
+    let advice = if matches!(arg, Argument::Named(_)) {
+        "check the variables in it, and quote `true`, `false`, `null` and a word that starts with code".to_string()
+    } else {
+        format!("write `...{list}` for the words in it, or quote all of it")
+    };
+    Some((
+        "list_as_text",
+        format!(
+            "`{}` gets `{list}` as one text and not as a list; {advice}",
+            decl.name()
+        ),
+    ))
+}
+
+/// The value of an argument that is written as a list and that Nushell read as text.
+fn text_list<'a>(
+    prog: &ParsedProgram<'_>,
+    decl: &dyn Command,
+    arg: &'a Argument,
+) -> Option<&'a Expression> {
+    let (value, operand) = match arg {
+        Argument::Named((long, short, Some(value))) => {
+            let signature = decl.signature();
+            let flag = match short {
+                Some(short) if long.item.is_empty() => {
+                    signature.get_short_flag(short.item.chars().next()?)
+                }
+                _ => signature.get_long_flag(&long.item),
+            };
+            if !takes_list(&flag?.arg?) {
+                return None;
+            }
+            (value, false)
+        }
+        Argument::Positional(value)
+            if decl.attributes().iter().any(|(name, _)| name == "usage") =>
+        {
+            (value, true)
+        }
+        _ => return None,
+    };
+    // A list that Nushell reads as one is no word.
+    let word = Word::new(prog, value)?;
+    let words = list_words(&word.text)?;
+    // One word in brackets is a pattern, as `[ab]`.
+    let pattern = operand && words < 2 && word.code.is_empty() && !word.text.contains('$');
+    (!pattern).then_some(value)
+}
+
+/// How many words are between the brackets of a list, or nothing for what isn't a single list, such as `[a-z][0-9]` and `"[a b]"`.
+fn list_words(text: &str) -> Option<usize> {
+    let inside = text.strip_prefix('[')?.strip_suffix(']')?;
+    let (tokens, error) = nu_parser::lex(inside.as_bytes(), 0, b"\n\r,", &[], true);
+    error.is_none().then_some(tokens.len())
 }
 
 const QUOTE_ALL: &str = "quote all of it";

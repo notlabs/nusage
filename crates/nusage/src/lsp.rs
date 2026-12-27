@@ -1363,6 +1363,7 @@ fn apply_change_to_text(buf: &mut String, change: &Json, encoding: Encoding) {
 fn normalize_nu_diagnostics(document: &Document, raw: Vec<Json>, encoding: Encoding) -> Vec<Json> {
     let first = document.line_0_range(encoding);
     raw.into_iter()
+        .filter(|diagnostic| !only_in_the_editor(document, diagnostic, encoding))
         .filter_map(|mut diagnostic| {
             if document.analysis.is_some() && line_of(&diagnostic["range"]) == Some(0) {
                 let severity = diagnostic
@@ -1382,6 +1383,29 @@ fn normalize_nu_diagnostics(document: &Document, raw: Vec<Json>, encoding: Encod
             Some(diagnostic)
         })
         .collect()
+}
+
+/// Whether `nu --lsp` found an error in a module only because it reads the module with the script's own commands in scope: a script's `first` is then the one the module calls, which it isn't in a run.
+/// `nu --lsp` puts an error of another file at the end of the document.
+/// The analysis reads modules as a run does, so an error at that place that it doesn't have is such a one.
+fn only_in_the_editor(document: &Document, diagnostic: &Json, encoding: Encoding) -> bool {
+    let Some(analysis) = &document.analysis else {
+        return false;
+    };
+    let seen = document.seen();
+    let (line, text) = seen.split('\n').enumerate().last().unwrap_or_default();
+    let end = json!({"line": line, "character": units(text, encoding)});
+    let range = &diagnostic["range"];
+    if diagnostic["severity"] != 1 || range["start"] != end || range["end"] != end {
+        return false;
+    }
+    let message = diagnostic["message"].as_str().unwrap_or_default();
+    // Nushell can add what the error's label says after a colon.
+    let headline = message.split(": ").next().unwrap_or_default();
+    !analysis
+        .syntax_errors
+        .iter()
+        .any(|err| err.message.contains(headline))
 }
 
 fn doc_depends_on_path(doc: &Document, analysis: &Analysis, changed_abs: &Path) -> bool {

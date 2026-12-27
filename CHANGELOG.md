@@ -148,6 +148,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An answer that breaks off is an error in a generated HTTP client. It used to pass for an empty one.
 - The URL in the errors of a generated HTTP client hides the values in the query, which include the token of a service with `query` authentication, and a user and password in `<SERVICE>_URL`.
 - When Nushell is configured in Mise with `[wrappers.nu]` but not yet installed, `nus nu` and `#!/usr/bin/env nus` scripts now pass through to Mise's shim so Mise installs Nushell and runs it instead of failing with a loop error.
+- `nus plan` reports the syntax errors that `nus check` does, and `--strict` fails on them. It used to call a script with an unclosed quote pure.
+- `nus check` and `nus lsp` no longer find errors in the module of a package when the script defines a command that the module calls, such as `first`. Such a script always ran.
+- `nus check` reports a list that Nushell takes for text, such as `git commit --message [k $typo]` and `git add [a b]`.
+- A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
+  Generate the client again to get this.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

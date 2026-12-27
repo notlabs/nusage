@@ -11,14 +11,16 @@ def "nus protocol-post" [protocol: string, service: string, endpoint: string, cr
     }
     let shown = $url | nus shown-url $url
     let data = $payload | to json -r
-    let started = date now
-    let response = try {
-        http post --full --allow-errors --raw --max-time $limit --content-type "application/json" --headers $creds.headers $url $data
-    } catch {|err|
-        nus http-error $err
+    let sent = timeit --output {
+        try {
+            http post --full --allow-errors --raw --max-time $limit --content-type "application/json" --headers $creds.headers $url $data
+        } catch {|err|
+            nus http-error $err
+        }
     }
+    let response = $sent.output
     let prefix = $service | str uppercase | str replace --all "-" "_"
-    let failure = nus http-failure $response post $prefix $started $limit
+    let failure = nus http-failure $response post $prefix $sent.time $limit
     if $failure != null {
         error make --unspanned {msg: $"($protocol) POST ($shown) failed: ($failure.reason)"}
     }

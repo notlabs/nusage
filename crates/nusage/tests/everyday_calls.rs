@@ -111,6 +111,57 @@ fn check_reports_what_a_shell_would_hand_to_the_binary() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A list with an error in it is a string to Nushell, where the value can also be one.
+#[test]
+fn check_reports_a_list_that_is_text() {
+    let dir = temp_dir("lists");
+    let vcs = fixture().join("../binary-args/expected/vcs.nu");
+    let repo = fixture().join("expected/repo.nu");
+    for (module, call) in [
+        (
+            &repo,
+            "let id = 'b'; repo describe -m [a $id ($id) $\"($id)..c\" \"true\"]",
+        ),
+        (&repo, "repo describe -m [a, \"b ] c\", 5]"),
+        (&repo, "repo describe -m \"[a $id]\""),
+        (&repo, "repo describe -m [a]b"),
+        (&vcs, "vcs push [ab] [a-z][0-9] ...[a b]"),
+    ] {
+        let out = check_with(module, &dir, call);
+        assert!(out.status.success(), "{call}: {out:?}");
+    }
+    for (module, call, finding) in [
+        (
+            &repo,
+            "repo describe -m [a $typo]",
+            "`repo describe` gets `[a $typo]` as one text and not as a list; check the variables in it, and quote `true`, `false`, `null` and a word that starts with code",
+        ),
+        (
+            &repo,
+            "let id = 'b'; repo describe --message=[($id)..c a]",
+            "`repo describe` gets `[($id)..c a]` as one text",
+        ),
+        (
+            &repo,
+            "repo describe -m [true \"*.log\"]",
+            "`repo describe` gets `[true \"*.log\"]` as one text",
+        ),
+        (
+            &vcs,
+            "let dir = 'a'; vcs push [$dir \"b c\"]",
+            "`vcs push` gets `[$dir \"b c\"]` as one text and not as a list; write `...[$dir \"b c\"]` for the words in it, or quote all of it",
+        ),
+    ] {
+        let out = check_with(module, &dir, call);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call} passed");
+        assert!(stderr.contains(finding), "{call}: {stderr}");
+        // One finding for one mistake.
+        assert!(!stderr.contains("quotes_inside"), "{call}: {stderr}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Nushell takes these words for something else than the binary would, without a word about it.
 #[test]
 fn check_reports_what_nushell_would_change() {

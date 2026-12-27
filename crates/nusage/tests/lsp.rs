@@ -633,7 +633,7 @@ fn package(name: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("greet")).unwrap();
     std::fs::write(
         dir.join("greet/mod.nu"),
-        "export def \"greet twice\" [n: int]: nothing -> int { $n * 2 }\n",
+        "export def \"greet twice\" [n: int]: nothing -> int { [($n * 2)] | first }\n",
     )
     .unwrap();
     std::fs::write(
@@ -677,6 +677,53 @@ fn a_call_is_checked_against_the_module_its_word_names() {
             .any(|(line, message)| *line == 0 && message.contains("greeter 1.3.0")),
         "{other:?}"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The module `greet` calls `first`: Nushell's own, also for a script that has a `first`, as the module is loaded before the script in a run.
+#[test]
+fn a_script_with_its_own_first_leaves_the_module_nushells() {
+    let root = package("first");
+    let vars = [
+        (
+            "NUS_MODULES",
+            format!("{{greet: '{}'}}", root.join("greet").display()),
+        ),
+        ("NUS_TOOLS", "{greeter: '1.2.0'}".to_string()),
+    ];
+    let script = root.join("script.nu");
+    let helper = root.join("helper.nu");
+    std::fs::write(&helper, "#!/usr/bin/env nus\nprint (greet twice 4)\n").unwrap();
+    let calls = [
+        "print (greet twice 3)\n".to_string(),
+        // Here only the called script's definition imports the module.
+        format!("nu {}\n", helper.display()),
+    ];
+    for call in calls {
+        let text = format!("#!/usr/bin/env nus\ndef first [a: string] {{ $a }}\n{call}");
+        std::fs::write(&script, &text).unwrap();
+        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .envs(vars.iter().map(|(key, value)| (key, value)))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !said.contains("Missing required"),
+                "{args:?} {call}: {said}"
+            );
+            assert!(
+                out.status.success() || args.contains(&"plan"),
+                "{args:?} {call}: {said}"
+            );
+        }
+        let (_, diagnostics) = session_with(&["lsp"], &vars, &text, None, &[]);
+        let said = said(&diagnostics);
+        assert!(said.is_empty(), "{call}: {said:?}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

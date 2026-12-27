@@ -947,6 +947,31 @@ pub(crate) fn parse_program_with_header<'a>(
     parse_program_inner(engine_state, source, header_source, file, true)
 }
 
+/// Parse the prelude alone first, so that the modules it imports don't see the commands the script defines.
+/// Nushell declares a file's commands before it reads the file's first `use`, and a module resolves its calls among them: a script with its own `first` would change what `first` is in the module.
+/// A run gives the script to Nushell after the prelude, so there the module never sees them.
+/// Nushell finds a module it has read already when the script is parsed after this.
+fn load_prelude_modules(working_set: &mut StateWorkingSet, preamble: &str, source: &str) {
+    let line = source.lines().next().unwrap_or_default();
+    let start = working_set.next_span_start();
+    let own = Span::new(start, start + preamble.len() + line.len());
+    working_set.enter_scope();
+    nu_parser::parse(
+        working_set,
+        None,
+        format!("{preamble}{line}").as_bytes(),
+        false,
+    );
+    working_set.exit_scope();
+    // What is wrong with the line itself is found again with the script. What is wrong in a module isn't.
+    working_set
+        .parse_errors
+        .retain(|err| !own.contains_span(err.span()));
+    working_set
+        .parse_warnings
+        .retain(|warning| !own.contains_span(warning.span()));
+}
+
 fn parse_program_inner<'a>(
     engine_state: &'a EngineState,
     source: &str,
@@ -973,6 +998,9 @@ fn parse_program_inner<'a>(
     } else {
         (VarId::new(usize::MAX), VarId::new(usize::MAX))
     };
+    if has_synthetic_prelude {
+        load_prelude_modules(&mut working_set, preamble, source);
+    }
     let base_offset = working_set.next_span_start();
     let fname = file.map(|f| f.to_string_lossy().into_owned());
     let root_block = nu_parser::parse(
@@ -1378,6 +1406,20 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         );
     }
 
+    // The parser recovers from an error, so what it made of the script is not what the author wrote.
+    let syntax_errors = check_program_syntax(
+        &program,
+        program.has_synthetic_prelude,
+        false,
+        &crate::UsageCheckFields::default(),
+    );
+    let has_syntax_errors = !syntax_errors.is_empty();
+    diagnostics.extend(syntax_errors.into_iter().map(|error| PlanDiagnostic {
+        level: "error".into(),
+        code: error.code.into(),
+        message: error.message,
+        line: error.line,
+    }));
     diagnostics.extend(errors::check_program_errors_with_header(
         &program,
         header_source,
@@ -1463,6 +1505,9 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             unsupported_reasons.push(reason);
         }
     };
+    if has_syntax_errors {
+        push_unsupported("the script does not parse".into());
+    }
     if program.entrypoint_decl.is_none()
         && let Some(handler) = input.invocation.as_ref().and_then(|i| i.handler.as_ref())
     {

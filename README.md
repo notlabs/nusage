@@ -467,6 +467,8 @@ Call them as you would call the CLI:
   Nushell keeps only the last value of a flag given twice, which `nus check` reports.
 - A flag whose value is optional takes `true` for no value: `git push --force-with-lease true origin`.
   Without it, Nushell takes `origin` for the value. `nus check` reports that when the CLI itself needs a `=`, and such a flag given twice.
+- Quote `true`, `false` and `null` in a list, as in `jj describe -m [a "true"]`.
+  With one of them in it, or a variable that doesn't exist, the list is text to Nushell. `nus check` reports that.
 - When several commands claim an alias, Usage's rule decides: a command's name first, then the first command that declares the alias.
 - Only a CLI with subcommands passes unknown words on. Its text output isn't decoded.
 - `nus check` reports a misspelled command, such as `jj stauts`, in a script.
@@ -528,7 +530,7 @@ Other commands return their text, and most still have their options checked.
 - Options reach Git before the operands, in the order that Git lists them. Where another order matters, as in `git grep --not -e a`, use `^git`.
 - A name or message that isn't UTF-8 has `�` for the bytes that aren't.
 
-`nus check` reports the unquoted `--`, the interpolated pattern, the `~/` in an option's value, the quotes inside a word and the repeated switch. Run it on a script before you use it.
+`nus check` reports the unquoted `--`, the interpolated pattern, the `~/` in an option's value, the quotes inside a word, the list that is text and the repeated switch. Run it on a script before you use it.
 
 Mise runs the `choices run=…` of a task before it puts the project's tools on `PATH`.
 Start such a command with `mise exec --`, as in `choices run="mise exec -- nus tags.nu"`.
