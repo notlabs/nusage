@@ -13,6 +13,8 @@ const PARTIAL = [
 const ASKED = {config: [config --get], diff: [diff --no-index]}
 # Values that are a number, for `--depth 1` as well as `--depth $depth`.
 const NUMBERS = [n number num depth count]
+# Values that name something on this machine, where Nushell expands `~` as in a call of `^git`.
+const PATHS = [file path dir directory template-directory gitdir]
 # A similarity such as `50%` is not, though the table says `<n>`.
 const SIMILARITY = [break-rewrites find-copies find-renames]
 
@@ -68,13 +70,11 @@ def flags [option: record, names: list<string>]: nothing -> list<record> {
         return [(node flag [$spelling] (if $negation != null { {negate: $negation} } else { {} } | merge $help))]
     }
     let word = $option.value | str replace --all --regex '[^A-Za-z0-9]+' "-" | str trim --char "-" | default --empty value
-    let type = if $word in $NUMBERS and $option.long not-in $SIMILARITY { "oneof<int, string>" } else { "string" }
+    let type = if $word in $NUMBERS and $option.long not-in $SIMILARITY { "oneof<int, string>" } else if $word in $PATHS { "path" } else { "string" }
     let flag = if $option.value starts-with "[=" {
         node flag [$spelling] ({value_optional: true, require_equals: true} | merge $help) [(node arg [{value: $"[($word)]", type: $type}])]
     } else {
         # The table doesn't say whether several add up or the last one counts, so that is left to Git.
-        # A word of its own is a glob, as an operand is.
-        let type = if $type == string { "glob" } else { $type }
         node flag [$spelling] ({var: true} | merge $help) [(node arg [{value: $"<($word)>", type: $type}])]
     }
     [$flag] | append (if $negation != null { node flag [$negation] {help: $"Undo ($long)"} })
@@ -87,9 +87,10 @@ def command [words: list<string>, help: string, subcommands: list<record> = []]:
     let names = $options.long | compact
     let flags = $options | each {|option| flags $option $names } | flatten | uniq-by args
     let synopsis = said ...$words -h | split row "\n\n" | first
-    # A glob is what Nushell makes of the words of `^git`: `~` is expanded and a URL is left alone.
+    # A glob is what Nushell makes of the words of `^git`: `~` and `*.md` are expanded and a URL is left alone.
+    # `true` is none, as in `git config set core.bare true`.
     # Some commands take every word after the first operand for one too, so the options go before it.
-    let operands = node arg [{value: "[args]...", type: glob}] {double_dash: preserve}
+    let operands = node arg [{value: "[args]...", type: "oneof<glob, bool>"}] {double_dash: preserve}
     node cmd [$name] (if ($help | is-empty) { {} } else { {help: $help} }) [
         (node long_help [($"($help)\n\n($synopsis)" | str trim)])
         ...$flags

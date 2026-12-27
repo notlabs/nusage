@@ -226,10 +226,6 @@ pub fn nu_params(param: &Param, target: Target) -> Result<Vec<NuParam>, SyntaxEr
             short: param.short,
             // `--message hello` as the binary takes it, or `--message [a b]` for several.
             ty: Some(Type::new(match target {
-                // A glob takes any word, `[a b]` too, so the list comes first. What is in one is as it is written.
-                Target::Binary if param.ty.as_str() == "glob" => {
-                    "oneof<list<string>, glob>".to_string()
-                }
                 Target::Binary => format!("oneof<{ty}, list<{ty}>>", ty = param.ty.as_str()),
                 Target::Script | Target::Service | Target::Call => {
                     format!("list<{}>", param.ty.as_str())

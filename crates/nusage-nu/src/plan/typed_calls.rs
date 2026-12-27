@@ -32,6 +32,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
                 repeated_flag(prog, call),
                 next_word_taken(prog, call),
                 dropped_dashes(prog, expr, call),
+                interpolated_pattern(prog, call),
             ]
             .into_iter()
             .flatten()
@@ -230,6 +231,33 @@ fn next_word_taken(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static st
                 ),
             )
         })
+    })
+}
+
+/// A pattern in an interpolated operand, `$"($dir)/*.md"`: one word to `^git`, and to Nushell a glob that a command's parameter gets expanded.
+fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
+    let decl = prog.working_set.get_decl(call.decl_id);
+    call.arguments.iter().find_map(|arg| {
+        let Argument::Positional(value) = arg else {
+            return None;
+        };
+        let Expr::GlobInterpolation(parts, _) = &value.expr else {
+            return None;
+        };
+        let word = prog.span_text(value.span);
+        let pattern = parts
+            .iter()
+            .any(|part| matches!(&part.expr, Expr::String(text) if text.contains(['*', '?', '['])));
+        (word.starts_with('$') && pattern && !declared(decl, "arg", "double_dash=preserve").is_empty())
+            .then(|| {
+                (
+                    "interpolated_pattern",
+                    format!(
+                        "Nushell expands the pattern in `{word}` for `{}`; write `({word})` to pass it as it is",
+                        decl.name()
+                    ),
+                )
+            })
     })
 }
 

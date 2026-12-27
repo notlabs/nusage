@@ -202,7 +202,7 @@ cmd "log" {
     flag -S help="Limit to commits that change how often a string occurs" { arg (string)"<string>" }
     flag -G help="Limit to commits whose changed lines match" { arg (string)"<regex>" }
     flag --pickaxe-regex help="Read the string of -S as a regular expression"
-    flag --diff-filter require_equals=#true help="Limit to commits with files that were added (A), deleted (D), modified (M) and so on" { arg (string)"<filter>" }
+    flag --diff-filter var=#true require_equals=#true help="Limit to commits with files that were added (A), deleted (D), modified (M) and so on" { arg (string)"<filter>" }
 }
 
 // The changed files of a diff. The changes themselves are text: `^git diff`.
@@ -403,4 +403,9 @@ cmd "stash" {
                 """#
         }
     }
+}
+
+// Its table calls it a string, and it starts the path of every file that is written.
+cmd "checkout-index" {
+    flag --prefix var=#true { arg (path)"<string>" }
 }

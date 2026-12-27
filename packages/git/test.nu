@@ -77,6 +77,18 @@ assert equal (script $"git ls-remote --tags --refs file://($remote) | get name")
 assert equal (script 'git tag noted --file ~/message; git tag --list noted | get subject') ["From a file"]
 ^git tag --delete noted | ignore
 
+# A pattern goes on as it is written, unless it is an operand of its own, and `true` is a word too.
+assert equal (script 'git config set test.on true; ^git config get test.on') "true"
+^git checkout-index --all $"--prefix=($dir)/plain/"
+assert equal (script 'git checkout-index --all --prefix ~/typed/; ls ~/typed | get name | path basename') (ls ($dir | path join plain) | get name | path basename)
+"" | save x.log
+"" | save y.log
+"" | save z.txt
+assert equal (script 'git ls-files --others --exclude=*.log') [z.txt]
+assert equal (script 'git ls-files --others --exclude *.log') [z.txt]
+assert equal (script 'git ls-files --others *.log') [x.log y.log]
+rm x.log y.log z.txt
+
 # A side branch, merged.
 assert equal (script 'git branch side; git branch | select name current') [[name current]; [main true] [side false]]
 ^git switch --quiet side
@@ -98,6 +110,7 @@ assert equal ($oldest.author | select name email) {name: "A Person", email: pers
 assert equal ($oldest.author.date | describe) datetime
 assert equal (script 'git log --max-count 1 --no-merges --grep [Second nothing] | get subject') [Second]
 assert equal (script 'git log --branches=si* --first-parent | get subject | first') Second
+assert equal (script 'git log --diff-filter [A R] | get subject | sort') [Second "The first, with | and ü"]
 assert equal (script 'git log v1.0.0..side | get subject') [Second]
 assert equal (script 'git log v1.0.0..v1.0.0') []
 assert equal (script 'git diff v1.0.0 HEAD') [

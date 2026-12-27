@@ -123,6 +123,7 @@ fn check_reports_what_nushell_would_change() {
         "vcs push --force-with-lease null origin",
         // Named in the help of a flag with an optional value.
         "vcs push --port 5 origin",
+        "let dir = 'a'; vcs push $\"($dir)/b\" ($\"($dir)/*\") *.md \"*.md\" true",
         // The binary takes the next word too.
         "vcs push --sign key origin",
         "vcs push origin \"--\" main",
@@ -143,6 +144,10 @@ fn check_reports_what_nushell_would_change() {
         (
             "vcs push --force-with-lease=a --force-with-lease=b origin",
             "`vcs push` has `--force-with-lease` more than once, and Nushell keeps only the last; call the binary: `^vcs push`",
+        ),
+        (
+            "let dir = 'a'; vcs push $\"($dir)/*\"",
+            "Nushell expands the pattern in `$\"($dir)/*\"` for `vcs push`; write `($\"($dir)/*\")` to pass it as it is",
         ),
         (
             "vcs push origin -- main",

@@ -47,8 +47,9 @@ def "nus flag-words" []: record -> list<any> {
             _ => {
                 let attached = $flag.name | str ends-with '='
                 [$flag.value] | flatten | each {|value|
-                    let word = $value | nus word
-                    if $attached { [$"($flag.name)($word)"] } else { [$flag.name $word] }
+                    # A glob stays the word it is written as: several would be one value and operands.
+                    let word = $value | nus word | into string
+                    if $attached { [($flag.name + $word)] } else { [$flag.name $word] }
                 } | flatten
             }
         }

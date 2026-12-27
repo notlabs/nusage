@@ -47,8 +47,9 @@ def "nus flag-words" []: record -> list<any> {
             _ => {
                 let attached = $flag.name | str ends-with '='
                 [$flag.value] | flatten | each {|value|
-                    let word = $value | nus word
-                    if $attached { [$"($flag.name)($word)"] } else { [$flag.name $word] }
+                    # A glob stays the word it is written as: several would be one value and operands.
+                    let word = $value | nus word | into string
+                    if $attached { [($flag.name + $word)] } else { [$flag.name $word] }
                 } | flatten
             }
         }
@@ -209,18 +210,16 @@ export def "vcs evolog" [
 @usage 'flag "--force-with-lease" value_optional=#true require_equals=#true help="Unless the remote moved" { arg "[REF]" }'
 @usage 'flag "--host" value_optional=#true require_equals=#true help="Used with --port too" { arg "[HOST]" }'
 @usage 'flag "--port <PORT>"'
-@usage 'flag "--file" var=#true { arg (glob)"<FILE>" }'
 @usage 'flag "--abbrev" value_optional=#true require_equals=#true { arg (int)"[N]" }'
 @usage 'flag "--sign" value_optional=#true help="Sign with this key" { arg "[KEY]" }'
-@usage 'arg (glob)"[args]..." double_dash="preserve"'
+@usage 'arg ("oneof<glob, bool>")"[args]..." double_dash="preserve"'
 export def "vcs push" [
-    ...args: glob,
+    ...args: oneof<glob, bool>,
     --repository (-R): string,                # Where to work
     --force (-f),
     --force-with-lease: oneof<bool, string>,  # Unless the remote moved (`true` for no value)
     --host: oneof<bool, string>,              # Used with --port too (`true` for no value)
     --port: string,
-    --file: oneof<list<string>, glob>,
     --abbrev: oneof<bool, int>,               # `true` for no value
     --sign: oneof<bool, string>,              # Sign with this key (`true` for no value)
 ]: nothing -> string {
@@ -230,7 +229,6 @@ export def "vcs push" [
         "--force-with-lease=": (if ($force_with_lease | describe) == bool and $force_with_lease { $force_with_lease } else { ([$force_with_lease] | compact) })
         "--host=": (if ($host | describe) == bool and $host { $host } else { ([$host] | compact) })
         --port: $port
-        --file: ([$file] | flatten | compact)
         "--abbrev=": (if ($abbrev | describe) == bool and $abbrev { $abbrev } else { ([$abbrev] | compact) })
         --sign: (if ($sign | describe) == bool and $sign { $sign } else { ([$sign] | compact) })
     } --forward [...$args])
