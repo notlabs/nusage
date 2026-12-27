@@ -15,7 +15,7 @@ use nu_protocol::ast::{
     Operator, PathMember, Pattern, PipelineRedirection, RecordItem, RedirectionSource,
     RedirectionTarget,
 };
-use nu_protocol::{DeclId, IN_VARIABLE_ID, Value, VarId};
+use nu_protocol::{DeclId, IN_VARIABLE_ID, Span, Value, VarId};
 use nusage_spec::CommandPath;
 use nusage_spec::errors::{
     CommandErrors, effective_errors, parse_attr_tag, parse_catalog_kdl, parse_script_header_errors,
@@ -23,7 +23,7 @@ use nusage_spec::errors::{
 
 use super::analyze::static_literal_string;
 use super::catalog::EffectCatalog;
-use super::{ParsedProgram, PlanDiagnostic};
+use super::{Fix, Matched, ParsedProgram, PlanDiagnostic};
 #[cfg(test)]
 use super::{build_engine, parse_program_with_header};
 
@@ -91,6 +91,8 @@ enum TagCheck {
 struct ErrorChecker<'a> {
     prog: &'a ParsedProgram<'a>,
     catalog: &'a EffectCatalog,
+    /// Bytes in the script as written, without the prelude that stands in for its first line.
+    script_len: usize,
     /// Active declared error tags for the handler currently being checked.
     active_errors: BTreeSet<String>,
     local_fn_returns: HashMap<DeclId, ResultInfo>,
@@ -113,6 +115,7 @@ pub(crate) fn check_program_errors_with_header(
     let mut checker = ErrorChecker {
         prog,
         catalog,
+        script_len: header_source.len(),
         active_errors: root_errors.clone(),
         local_fn_returns: HashMap::new(),
         do_return_stack: Vec::new(),
@@ -749,6 +752,17 @@ fn mentioned_tags(scrutinee: &Scrutinee, pattern: &Pattern) -> BTreeSet<String> 
 }
 
 impl ErrorChecker<'_> {
+    /// The bytes of `span` in the script as written.
+    /// What the checker parses differs from it only at the start, by the prelude.
+    fn in_script(&self, span: Span) -> Option<std::ops::Range<usize>> {
+        let start = self.prog.base_offset + self.prog.preamble_len;
+        let end = start + self.prog.orig_source.len();
+        if span.start < start || span.end > end {
+            return None;
+        }
+        Some(self.script_len.checked_sub(end - span.start)?..self.script_len - (end - span.end))
+    }
+
     fn is_helper_def(&self, decl_id: DeclId) -> bool {
         let decl = self.prog.working_set.get_decl(decl_id);
         if decl.block_id().is_none() || self.prog.is_prelude_decl(decl_id) {
@@ -1184,6 +1198,7 @@ impl ErrorChecker<'_> {
                         rv.command
                     ),
                     line: rv.line,
+                    fix: None,
                 });
             }
         }
@@ -1238,6 +1253,7 @@ impl ErrorChecker<'_> {
                 rv.command
             ),
             line: rv.line,
+            fix: None,
         });
     }
 
@@ -1254,6 +1270,7 @@ impl ErrorChecker<'_> {
                 rv.command
             ),
             line: rv.line,
+            fix: None,
         });
     }
 
@@ -1274,6 +1291,7 @@ impl ErrorChecker<'_> {
                     rv.command
                 ),
                 line,
+                fix: None,
             });
         }
     }
@@ -1341,6 +1359,7 @@ impl ErrorChecker<'_> {
                             rv.command
                         ),
                         line: rv.line,
+                        fix: None,
                     });
                 }
                 self.report_child_locals(&inner);
@@ -1641,6 +1660,7 @@ impl ErrorChecker<'_> {
                                     rv.command
                                 ),
                                 line: rv.line,
+                                fix: None,
                             });
                         }
                     }
@@ -1654,9 +1674,8 @@ impl ErrorChecker<'_> {
                 let scrutinee =
                     scrut_expr.and_then(|s| self.resolve_scrutinee(s, scope, piped, policy));
                 if let Some(arms) = arms_expr {
-                    if let (Some(scrut), Expr::MatchBlock(arm_list)) = (scrutinee, &arms.expr) {
-                        return self
-                            .check_match_arms(&scrut, matched, arm_list, line, scope, policy);
+                    if let (Some(scrut), Expr::MatchBlock(_)) = (scrutinee, &arms.expr) {
+                        return self.check_match_arms(&scrut, matched, arms, line, scope, policy);
                     }
                     // Normal non-Result match: walk all arms in cloned scopes and intersect consumption.
                     if let Expr::MatchBlock(arm_list) = &arms.expr {
@@ -1758,6 +1777,7 @@ impl ErrorChecker<'_> {
                                 rv.command
                             ),
                             line,
+                            fix: None,
                         });
                     }
                 }
@@ -2014,6 +2034,7 @@ impl ErrorChecker<'_> {
                         rv.command
                     ),
                     line,
+                    fix: None,
                 });
             }
         }
@@ -2398,11 +2419,14 @@ impl ErrorChecker<'_> {
         &mut self,
         scrutinee: &Scrutinee,
         matched: Option<VarId>,
-        arms: &[MatchArm],
+        block: &Expression,
         match_line: usize,
         scope: &mut Scope,
         policy: ReturnPolicy,
     ) -> Option<ResultInfo> {
+        let Expr::MatchBlock(arms) = &block.expr else {
+            return None;
+        };
         let mut left = Outcomes::of(scrutinee);
         let mut unknown_tags: Vec<(String, usize)> = Vec::new();
         let mut branch_outcomes: Vec<(Scope, Option<ResultInfo>)> = Vec::new();
@@ -2451,6 +2475,7 @@ impl ErrorChecker<'_> {
                     "match arm references undeclared error variant `{tag}` for `{cmd_name}` (declared: [{known}])"
                 ),
                 line,
+                fix: None,
             });
         }
 
@@ -2467,10 +2492,11 @@ impl ErrorChecker<'_> {
                     _ => format!("error variants [{tags}]"),
                 });
             }
-            let matched_on = match scrutinee {
-                Scrutinee::Result { .. } => "Result",
-                Scrutinee::ResultTag { .. } => "Result `_tag`",
-                Scrutinee::ErrRecord(_) | Scrutinee::ErrTag(_) => "error",
+            let (matched_on, matched) = match scrutinee {
+                Scrutinee::Result { .. } => ("Result", Matched::Result),
+                Scrutinee::ResultTag { .. } => ("Result `_tag`", Matched::ResultTag),
+                Scrutinee::ErrRecord(_) => ("error", Matched::Error),
+                Scrutinee::ErrTag(_) => ("error", Matched::ErrorTag),
             };
             self.diagnostics.push(PlanDiagnostic {
                 level: "error".into(),
@@ -2480,6 +2506,12 @@ impl ErrorChecker<'_> {
                     missing.join(" and ")
                 ),
                 line: match_line,
+                fix: self.in_script(block.span).map(|block| Fix::AddArms {
+                    block,
+                    matched,
+                    ok: left.ok,
+                    errors: left.errors.iter().cloned().collect(),
+                }),
             });
         }
 
@@ -2997,6 +3029,9 @@ impl ErrorChecker<'_> {
                     missing.join(", ")
                 ),
                 line: rv.line,
+                fix: Some(Fix::DeclareErrors(
+                    missing.iter().map(ToString::to_string).collect(),
+                )),
             });
         }
     }
@@ -3019,6 +3054,7 @@ impl ErrorChecker<'_> {
                 rv.info.command
             ),
             line: rv.info.line,
+            fix: None,
         });
     }
 }

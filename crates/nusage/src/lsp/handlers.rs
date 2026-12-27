@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use nu_protocol::Type;
 use nu_protocol::ast::PathMember;
 use nusage_model::{Command, Completer, HandlerView, Param, ParamKind};
+use nusage_nu::plan::{Fix, Matched};
 
 use super::*;
 
@@ -525,15 +526,23 @@ impl State {
 
         let mut actions = Vec::new();
 
-        // 1 & 2. Quick-fixes from static typed-error diagnostics (`non_exhaustive_result_match`, `undeclared_propagated_error`).
+        // 1 & 2. Quick-fixes of the typed-error diagnostics that carry one.
         for diag in &analysis.error_diagnostics {
             let diag_line = diag.line.saturating_sub(1);
-            match diag.code.as_str() {
-                "non_exhaustive_result_match" => {
+            match &diag.fix {
+                // In a script that does not parse, the block can end anywhere.
+                Some(Fix::AddArms { .. }) if !analysis.syntax_errors.is_empty() => {}
+                Some(Fix::AddArms {
+                    block,
+                    matched,
+                    ok,
+                    errors,
+                }) => {
                     if let Some(action) = quickfix_non_exhaustive_match(
                         uri,
                         document,
-                        diag,
+                        block,
+                        &missing_arms(*matched, *ok, errors),
                         diag_line,
                         req_start_line,
                         req_end_line,
@@ -543,7 +552,7 @@ impl State {
                         actions.push(action);
                     }
                 }
-                "undeclared_propagated_error" => {
+                Some(Fix::DeclareErrors(tags)) => {
                     let overlaps = (diag_line >= req_start_line && diag_line <= req_end_line)
                         || context_diags.iter().any(|d| {
                             d.get("code").and_then(Json::as_str)
@@ -553,7 +562,7 @@ impl State {
                         && let Some(action) = quickfix_undeclared_propagated_error(
                             uri,
                             document,
-                            diag,
+                            tags,
                             &context_diags,
                             self.encoding,
                         )
@@ -561,7 +570,7 @@ impl State {
                         actions.push(action);
                     }
                 }
-                _ => {}
+                None => {}
             }
         }
 
@@ -1068,15 +1077,16 @@ fn describe_header_node(
 fn quickfix_non_exhaustive_match(
     uri: &str,
     document: &Document,
-    diag: &nusage_nu::plan::PlanDiagnostic,
+    block: &std::ops::Range<usize>,
+    missing: &[MissingArm],
     diag_line: usize,
     req_start_line: usize,
     req_end_line: usize,
     context_diags: &[Json],
     encoding: Encoding,
 ) -> Option<Json> {
-    let block = find_match_block_span(&document.text, diag_line)?;
-    let close_pos = document.position(block.close_brace, encoding);
+    let close_brace = block.end - 1;
+    let close_pos = document.position(close_brace, encoding);
     let close_line = close_pos["line"].as_u64().unwrap_or(diag_line as u64) as usize;
     let overlaps = (req_start_line <= close_line && req_end_line >= diag_line)
         || context_diags.iter().any(|d| {
@@ -1087,19 +1097,8 @@ fn quickfix_non_exhaustive_match(
         return None;
     }
 
-    let block_body = document.text.get(block.open_brace..block.close_brace)?;
-    let missing = parse_missing_match_arms(&diag.message, block_body, document.line(diag_line));
-    if missing.arms.is_empty() {
-        return None;
-    }
-
-    let (insert_offset, new_text) = format_match_arm_insertion(
-        &document.text,
-        block.open_brace,
-        block.close_brace,
-        diag_line,
-        &missing.arms,
-    );
+    let (insert_offset, new_text) =
+        format_match_arm_insertion(&document.text, block.start, close_brace, diag_line, missing);
     let pos = document.position(insert_offset, encoding);
     let matched_diags: Vec<Json> = context_diags
         .iter()
@@ -1110,7 +1109,8 @@ fn quickfix_non_exhaustive_match(
         .cloned()
         .collect();
 
-    let title = format!("Insert missing match arms ({})", missing.labels.join(", "));
+    let labels: Vec<&str> = missing.iter().map(|arm| arm.label.as_str()).collect();
+    let title = format!("Insert missing match arms ({})", labels.join(", "));
     let mut action = json!({
         "title": title,
         "kind": "quickfix",
@@ -1130,236 +1130,49 @@ fn quickfix_non_exhaustive_match(
     Some(action)
 }
 
-struct MatchBlockSpan {
-    open_brace: usize,
-    close_brace: usize,
+struct MissingArm {
+    label: String,
+    text: String,
 }
 
-fn find_match_block_span(source: &str, match_line: usize) -> Option<MatchBlockSpan> {
-    let line_start: usize = source
-        .split_inclusive('\n')
-        .take(match_line)
-        .map(str::len)
-        .sum();
-    let tail = source.get(line_start..)?;
-    let line_end = tail.find('\n').unwrap_or(tail.len());
-    let line = &tail[..line_end];
-
-    // Locate all `match` keywords on `match_line` (outside strings and comments).
-    // Withhold edits when there are zero or multiple `match` expressions on the same line.
-    let match_offsets = find_match_keywords_in_line(line);
-    if match_offsets.len() != 1 {
-        return None;
-    }
-
-    // Advance past `match` and its scrutinee expression to locate the actual match body `{`.
-    let mut i = match_offsets[0] + "match".len();
-    let bytes = tail.as_bytes();
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
-    if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r' | b'#' | b';') {
-        return None;
-    }
-
-    // Skip one scrutinee expression: parenthesized/bracketed/record literal, string, or variable/word path.
-    i = skip_scrutinee(bytes, i)?;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'{') {
-        return None;
-    }
-    let open_brace = line_start + i;
-    let close_rel = find_matching_close_brace(bytes, i)?;
-    let close_brace = line_start + close_rel;
-    let body = source.get(open_brace + 1..close_brace)?;
-    // Sanity check: a match block is either empty or contains at least one `=>` arm.
-    if !body.trim().is_empty() && !body.contains("=>") {
-        return None;
-    }
-    Some(MatchBlockSpan {
-        open_brace,
-        close_brace,
-    })
-}
-
-fn find_match_keywords_in_line(line: &str) -> Vec<usize> {
-    let bytes = line.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => break,
-            b'"' | b'\'' | b'`' => {
-                i = skip_quoted(bytes, i);
-            }
-            b'm' if bytes[i..].starts_with(b"match") => {
-                let before_ok =
-                    i == 0 || (!is_ident(bytes[i - 1]) && !matches!(bytes[i - 1], b'$' | b'.'));
-                let after = i + 5;
-                let after_ok = after == bytes.len() || !is_ident(bytes[after]);
-                if before_ok && after_ok {
-                    found.push(i);
-                    i = after;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    found
-}
-
-fn skip_quoted(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if quote == b'"' && bytes[i] == b'\\' {
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        if bytes[i] == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
-    let mut i = start + 1;
-    let mut depth = 1usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' | b'\'' | b'`' => {
-                i = skip_quoted(bytes, i);
-            }
-            b if b == open => {
-                depth += 1;
-                i += 1;
-            }
-            b if b == close => {
-                depth -= 1;
-                i += 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn skip_scrutinee(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = match bytes.get(start)? {
-        b'(' => skip_balanced(bytes, start, b'(', b')')?,
-        b'[' => skip_balanced(bytes, start, b'[', b']')?,
-        b'{' => skip_balanced(bytes, start, b'{', b'}')?,
-        b'"' | b'\'' | b'`' => skip_quoted(bytes, start),
-        _ => {
-            let mut j = start;
-            while j < bytes.len()
-                && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b'{' | b';' | b'#')
-            {
-                j += 1;
-            }
-            if j == start {
-                return None;
-            }
-            j
-        }
-    };
-    // Consume any trailing cell-path suffix (e.g. `(gate check).error._tag`).
-    while bytes.get(i) == Some(&b'.') {
-        i += 1;
-        while i < bytes.len()
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-' | b'?'))
-        {
-            i += 1;
-        }
-    }
-    Some(i)
-}
-
-fn find_matching_close_brace(bytes: &[u8], open_idx: usize) -> Option<usize> {
-    skip_balanced(bytes, open_idx, b'{', b'}').map(|end| end - 1)
-}
-
-struct MissingMatchArms {
-    labels: Vec<String>,
-    arms: Vec<String>,
-}
-
-fn parse_missing_match_arms(
-    message: &str,
-    block_body: &str,
-    match_line_text: &str,
-) -> MissingMatchArms {
-    let mut labels = Vec::new();
+/// The arms that a `match` lacks, as patterns for what it looks at.
+fn missing_arms(matched: Matched, ok: bool, errors: &[String]) -> Vec<MissingArm> {
     let mut arms = Vec::new();
-
-    if message.starts_with("non-exhaustive match on Result `_tag`") {
-        let missing_section = message
-            .split_once(": missing ")
-            .map(|(_, r)| r)
-            .unwrap_or("");
-        if missing_section.starts_with("Ok") {
-            labels.push("Ok".into());
-            arms.push("\"Ok\" => null".into());
+    let mut add = |label: &str, text: String| {
+        arms.push(MissingArm {
+            label: label.to_string(),
+            text,
+        });
+    };
+    if ok {
+        match matched {
+            Matched::ResultTag => add("Ok", "\"Ok\" => null".into()),
+            _ => add("Ok", "{ _tag: \"Ok\", value: $value } => $value".into()),
         }
-        if missing_section.contains("Err") {
-            labels.push("Err".into());
-            arms.push("\"Err\" => { error make {msg: \"unhandled Err\"} }".into());
-        }
-        return MissingMatchArms { labels, arms };
     }
-
-    if message.starts_with("non-exhaustive match on error from ") {
-        let tags = extract_bracketed_tags(message);
-        let is_tag_string = match_line_text.contains("._tag")
-            || (!block_body.contains("_tag:")
-                && block_body.contains("=>")
-                && block_body.contains('"'));
-        for tag in tags {
-            labels.push(tag.clone());
-            if is_tag_string {
-                arms.push(format!(
-                    "{tag:?} => {{ error make {{msg: \"unhandled {tag}\"}} }}"
-                ));
-            } else {
-                arms.push(format!(
-                    "{{ _tag: {tag:?}, data: $data }} => {{ error make {{msg: \"unhandled {tag}\"}} }}"
-                ));
+    if matched == Matched::ResultTag {
+        if !errors.is_empty() {
+            add(
+                "Err",
+                "\"Err\" => { error make {msg: \"unhandled Err\"} }".into(),
+            );
+        }
+        return arms;
+    }
+    for tag in errors {
+        let pattern = match matched {
+            Matched::ErrorTag => format!("{tag:?}"),
+            Matched::Error => format!("{{ _tag: {tag:?}, data: $data }}"),
+            Matched::Result | Matched::ResultTag => {
+                format!("{{ _tag: \"Err\", error: {{ _tag: {tag:?}, data: $data }} }}")
             }
-        }
-        return MissingMatchArms { labels, arms };
+        };
+        add(
+            tag,
+            format!("{pattern} => {{ error make {{msg: \"unhandled {tag}\"}} }}"),
+        );
     }
-
-    // Standard `match $r { ... }` on full Result record.
-    let missing_section = message
-        .split_once(": missing ")
-        .map(|(_, r)| r)
-        .unwrap_or("");
-    if missing_section.starts_with("Ok") {
-        labels.push("Ok".into());
-        arms.push("{ _tag: \"Ok\", value: $value } => $value".into());
-    }
-    for tag in extract_bracketed_tags(missing_section) {
-        labels.push(tag.clone());
-        arms.push(format!(
-            "{{ _tag: \"Err\", error: {{ _tag: {tag:?}, data: $data }} }} => {{ error make {{msg: \"unhandled {tag}\"}} }}"
-        ));
-    }
-    MissingMatchArms { labels, arms }
+    arms
 }
 
 fn format_match_arm_insertion(
@@ -1367,7 +1180,7 @@ fn format_match_arm_insertion(
     open_brace: usize,
     close_brace: usize,
     match_line: usize,
-    arms: &[String],
+    arms: &[MissingArm],
 ) -> (usize, String) {
     let match_line_text = source.split('\n').nth(match_line).unwrap_or("");
     let match_indent: String = match_line_text
@@ -1397,7 +1210,7 @@ fn format_match_arm_insertion(
             let mut insertion = String::new();
             for arm in arms {
                 insertion.push_str(&arm_indent);
-                insertion.push_str(arm);
+                insertion.push_str(&arm.text);
                 insertion.push('\n');
             }
             (close_line_start, insertion)
@@ -1405,7 +1218,7 @@ fn format_match_arm_insertion(
             let mut insertion = String::from("\n");
             for arm in arms {
                 insertion.push_str(&arm_indent);
-                insertion.push_str(arm);
+                insertion.push_str(&arm.text);
                 insertion.push('\n');
             }
             insertion.push_str(&match_indent);
@@ -1416,7 +1229,7 @@ fn format_match_arm_insertion(
         let mut insertion = String::from("\n");
         for arm in arms {
             insertion.push_str(&arm_indent);
-            insertion.push_str(arm);
+            insertion.push_str(&arm.text);
             insertion.push('\n');
         }
         insertion.push_str(&match_indent);
@@ -1427,15 +1240,10 @@ fn format_match_arm_insertion(
 fn quickfix_undeclared_propagated_error(
     uri: &str,
     document: &Document,
-    diag: &nusage_nu::plan::PlanDiagnostic,
+    tags: &[String],
     context_diags: &[Json],
     encoding: Encoding,
 ) -> Option<Json> {
-    let tags = extract_bracketed_tags(&diag.message);
-    if tags.is_empty() {
-        return None;
-    }
-
     // Place `#NUSAGE nusage-error "<Tag>"` after existing `#NUSAGE` or `#USAGE` header lines
     // (never interleaved inside a `#USAGE` block!).
     let mut last_nusage: Option<usize> = None;
@@ -1464,7 +1272,7 @@ fn quickfix_undeclared_propagated_error(
 
     let line_count = document.text.split('\n').count();
     let mut lines_text = String::new();
-    for tag in &tags {
+    for tag in tags {
         lines_text.push_str(&format!("#NUSAGE nusage-error {tag:?}\n"));
     }
     let (range, new_text) = if insert_line < line_count {
@@ -1515,22 +1323,24 @@ fn quickfix_missing_handler(
     context_diags: &[Json],
     encoding: Encoding,
 ) -> Option<Json> {
-    let rest = header.message.strip_prefix("missing handler `")?;
-    let (name, _) = rest.split_once("`: define `export def ")?;
+    let missing = header.missing_handler.as_ref()?;
     let diag_line = header.line.map_or(0, |l| l.saturating_sub(1));
-    let cmd_decl_line = find_cmd_declaration_line(&document.text, name);
+    let cmd_decl_line = missing
+        .declared
+        .as_ref()
+        .filter(|(path, _)| *path == document.path)
+        .and_then(|(_, name)| document.position(name.start, encoding)["line"].as_u64())
+        .map(|line| line as usize);
     let overlaps = (diag_line >= req_start_line && diag_line <= req_end_line)
         || cmd_decl_line.is_some_and(|l| l >= req_start_line && l <= req_end_line)
-        || context_diags.iter().any(|d| {
-            d.get("message")
-                .and_then(Json::as_str)
-                .is_some_and(|m| m.starts_with("missing handler `"))
-        });
+        || context_diags
+            .iter()
+            .any(|d| d.get("message").and_then(Json::as_str) == Some(header.message.as_str()));
     if !overlaps {
         return None;
     }
 
-    let word = nusage_nu::word(name);
+    let word = nusage_nu::word(&missing.name);
     let target_uri = if header.path == document.path {
         uri.to_string()
     } else {
@@ -1575,20 +1385,6 @@ fn quickfix_missing_handler(
     }))
 }
 
-fn find_cmd_declaration_line(source: &str, handler_name: &str) -> Option<usize> {
-    let leaf = handler_name
-        .split_whitespace()
-        .last()
-        .unwrap_or(handler_name);
-    let quoted = format!("\"{leaf}\"");
-    source.lines().enumerate().find_map(|(idx, line)| {
-        let rest = strip_usage_prefix(line)?;
-        (rest.contains("cmd ")
-            && (rest.contains(&quoted) || rest.split_whitespace().any(|w| w == leaf)))
-        .then_some(idx)
-    })
-}
-
 fn quickfix_run_call(
     uri: &str,
     document: &Document,
@@ -1596,24 +1392,8 @@ fn quickfix_run_call(
     context_diags: &[Json],
     encoding: Encoding,
 ) -> Option<Json> {
-    if !finding.message.starts_with("`run ") {
-        return None;
-    }
-    let (_, after) = finding.message.split_once("; call it as `")?;
-    let (target_path, _) = after.split_once("` instead")?;
-    let prefix = document.text.get(..finding.span.start)?;
-    let trimmed = prefix.trim_end_matches([' ', '\t']);
-    let run_prefix = trimmed.strip_suffix("run")?;
-    if run_prefix
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
-    {
-        return None;
-    }
-    let run_start = run_prefix.len();
-    let replace_span = run_start..finding.span.end;
-    let replacement = format_nu_command_path(target_path)?;
+    let direct = finding.direct.as_ref()?;
+    let replacement = format_nu_command_path(&direct.path)?;
     let matched_diags: Vec<Json> = context_diags
         .iter()
         .filter(|d| d.get("message").and_then(Json::as_str) == Some(finding.message.as_str()))
@@ -1626,7 +1406,7 @@ fn quickfix_run_call(
         "edit": {
             "changes": {
                 uri: [{
-                    "range": document.range(&replace_span, encoding),
+                    "range": document.range(&direct.span, encoding),
                     "newText": replacement,
                 }]
             }
@@ -1669,21 +1449,6 @@ fn format_nu_command_path(path: &str) -> Option<String> {
     } else {
         path.to_string()
     })
-}
-
-fn extract_bracketed_tags(message: &str) -> Vec<String> {
-    let Some((_, after_open)) = message.split_once('[') else {
-        return Vec::new();
-    };
-    let Some((inside, _)) = after_open.split_once(']') else {
-        return Vec::new();
-    };
-    inside
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 #[cfg(test)]
@@ -2069,7 +1834,7 @@ export def show [request] {
     }
 
     #[test]
-    fn quickfixes_do_not_corrupt_preceding_braces_ambiguous_matches_or_metachar_paths() {
+    fn quickfixes_edit_the_code_they_are_for() {
         let dir =
             std::env::temp_dir().join(format!("nusage-lsp-safe-fixes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2137,16 +1902,74 @@ export def show [request] {
             reanalyzed.error_diagnostics
         );
 
-        // 2. Two `match` expressions on one line are ambiguous -> withhold quickfix.
-        let ambig_path = dir.join("ambig.nu");
-        let ambig_src = "#!/usr/bin/env nus\nlet a = (match (gate check) { { _tag: \"Ok\", value: $v } => $v }); let b = (match (gate check) { { _tag: \"Ok\", value: $v } => $v })\n";
-        let uri = open(&mut state, &ambig_path, ambig_src);
-        let ambig_actions = actions_at(&mut state, &uri, 1);
+        // 2. The missing arms go into the match that lacks them, in the form of what it looks at.
+        let forms_path = dir.join("forms.nu");
+        let forms_src = r#"#!/usr/bin/env nus
+let a = (match (gate check) { { _tag: "Ok", value: $v } => $v }); let b = (match (gate check) { { _tag: "Err" } => 1 })
+let r = gate check
+match $r._tag { "Ok" => 1 }
+let s = gate check
+if $s._tag == "Err" {
+    match $s.error._tag { } # "_tag: =>"
+    match $s.error { }
+} else { 0 }
+"#;
+        let uri = open(&mut state, &forms_path, forms_src);
+        let mut edits = Vec::new();
+        for line in [1, 3, 6, 7] {
+            for action in actions_at(&mut state, &uri, line) {
+                if action["title"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing match arms")
+                {
+                    edits.extend(action["edit"]["changes"][&uri].as_array().unwrap().clone());
+                }
+            }
+        }
+        edits.sort_by_key(|edit| {
+            let start = &edit["range"]["start"];
+            std::cmp::Reverse((start["line"].as_u64(), start["character"].as_u64()))
+        });
+        let arms: Vec<&str> = edits
+            .iter()
+            .map(|edit| edit["newText"].as_str().unwrap().trim())
+            .collect();
+        assert_eq!(
+            arms,
+            [
+                r#"{ _tag: "Missing", data: $data } => { error make {msg: "unhandled Missing"} }"#,
+                r#""Missing" => { error make {msg: "unhandled Missing"} }"#,
+                r#""Err" => { error make {msg: "unhandled Err"} }"#,
+                r#"{ _tag: "Ok", value: $value } => $value"#,
+                r#"{ _tag: "Err", error: { _tag: "Missing", data: $data } } => { error make {msg: "unhandled Missing"} }"#,
+            ]
+        );
+        let patched = apply_text_edits(forms_src, &edits, state.encoding);
+        let reanalyzed = prelude::analyze_with_context(
+            &forms_path,
+            &patched,
+            &Texts::new(),
+            std::slice::from_ref(&spec),
+            Some(&[]),
+            None,
+        )
+        .unwrap();
         assert!(
-            ambig_actions.iter().all(|a| !a["title"]
-                .as_str()
-                .is_some_and(|t| t.contains("Insert missing match arms"))),
-            "ambiguous multi-match line must withhold quickfix: {ambig_actions:?}"
+            reanalyzed.syntax_errors.is_empty() && reanalyzed.error_diagnostics.is_empty(),
+            "{patched}\n{:?} {:?}",
+            reanalyzed.syntax_errors,
+            reanalyzed.error_diagnostics
+        );
+
+        // A block that is not closed can end anywhere.
+        let open_path = dir.join("open.nu");
+        let open_src = "#!/usr/bin/env nus\nmatch (gate check) { { _tag: \"Ok\" } => {}\n";
+        let uri = open(&mut state, &open_path, open_src);
+        assert!(
+            actions_at(&mut state, &uri, 1)
+                .iter()
+                .all(|a| !a["title"].as_str().unwrap().contains("missing match arms"))
         );
 
         // 3. `run "a;b.nu"` preserves safe backtick quoting instead of emitting `./a;b.nu`.

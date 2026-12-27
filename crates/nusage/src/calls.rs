@@ -294,6 +294,15 @@ pub struct Shadow {
 pub struct Finding {
     pub span: Range<usize>,
     pub message: String,
+    /// What to call instead, when that is known.
+    pub direct: Option<DirectCall>,
+}
+
+/// A script to call by its path, in place of some bytes of the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectCall {
+    pub span: Range<usize>,
+    pub path: String,
 }
 
 /// The shadows a script needs, one per name, and what its calls of scripts got wrong.
@@ -370,19 +379,23 @@ pub(crate) fn scan_from_calls(
                 Some((call_words, named)) => (call_words, head, named, args),
                 None => continue,
             },
-            ScriptCall::Run { path: named } => {
+            ScriptCall::Run { path: named, span } => {
                 let target = resolve(dir, &named.text);
                 calls.dependencies.insert(target.clone());
                 if runs_with_nusage(&target, texts) {
+                    let direct = as_path(&named.text);
                     calls.findings.push(Finding {
                         span: named.span.clone(),
                         message: format!(
                             "`run {}` hands the script this one's `$usage`, not the arguments \
-                             after it; call it as `{}` instead, without `run`, to have them \
-                             parsed",
+                             after it; call it as `{direct}` instead, without `run`, to have \
+                             them parsed",
                             named.text,
-                            as_path(&named.text)
                         ),
+                        direct: Some(DirectCall {
+                            span: span.clone(),
+                            path: direct,
+                        }),
                     });
                 }
                 continue;
@@ -394,6 +407,7 @@ pub(crate) fn scan_from_calls(
             calls.findings.push(Finding {
                 span: named.span.clone(),
                 message: format!("{} is not a file", target.display()),
+                direct: None,
             });
             continue;
         }
@@ -449,6 +463,7 @@ pub(crate) fn scan_from_calls(
             Err(err) => calls.findings.push(Finding {
                 span: named.span.clone(),
                 message: err.to_string(),
+                direct: None,
             }),
         }
     }
@@ -918,6 +933,7 @@ pub(crate) fn definitions_with_host(
             Err(why) => calls.findings.push(Finding {
                 span: shadow.at.clone(),
                 message: why.to_string(),
+                direct: None,
             }),
         }
     }

@@ -673,6 +673,39 @@ pub struct PlanDiagnostic {
     pub code: String,
     pub message: String,
     pub line: usize,
+    /// What an editor can write to resolve this, which reports leave out.
+    #[serde(skip)]
+    pub fix: Option<Fix>,
+}
+
+/// What to write to resolve a [`PlanDiagnostic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fix {
+    /// Add arms to a `match`.
+    AddArms {
+        /// The bytes of the match's `{ … }` in the script.
+        block: std::ops::Range<usize>,
+        matched: Matched,
+        /// Whether the arm for `Ok` is missing.
+        ok: bool,
+        /// The error tags without an arm.
+        errors: Vec<String>,
+    },
+    /// Declare these error tags with `#NUSAGE nusage-error`.
+    DeclareErrors(Vec<String>),
+}
+
+/// What a `match` on the result of a command looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matched {
+    /// `$r`
+    Result,
+    /// `$r._tag`
+    ResultTag,
+    /// `$r.error`
+    Error,
+    /// `$r.error._tag`
+    ErrorTag,
 }
 
 /// Parsed `#MISE` header metadata extracted from script comments.
@@ -1354,6 +1387,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         code: error.code.into(),
         message: error.message,
         line: error.line,
+        fix: None,
     }));
     diagnostics.extend(errors::check_program_errors_with_header(
         &program,
@@ -1384,6 +1418,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
                             code: "invalid_pipeline_input".into(),
                             message: msg.clone(),
                             line: inp.line,
+                            fix: None,
                         });
                         input_unsupported.push(msg);
                     }
@@ -1532,6 +1567,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             code: "unsupported_analysis".into(),
             message: reason.clone(),
             line: 0,
+            fix: None,
         });
     }
 

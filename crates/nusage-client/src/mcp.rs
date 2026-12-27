@@ -1327,6 +1327,8 @@ pub(crate) fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error
     Ok(raw)
 }
 
+/// Whether the server refused the token, going by the types of the error and not by its text.
+/// A 401 without a `WWW-Authenticate` header in answer to a POST is not among them: `rmcp` reports that one only as text.
 fn is_structured_http_401(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
@@ -1334,11 +1336,6 @@ fn is_structured_http_401(err: &(dyn std::error::Error + 'static)) -> bool {
             match http_err {
                 StreamableHttpError::AuthRequired(_) => return true,
                 StreamableHttpError::HttpStatus(status_err) if status_err.status == 401 => {
-                    return true;
-                }
-                StreamableHttpError::UnexpectedServerResponse(msg)
-                    if msg.starts_with("HTTP 401") =>
-                {
                     return true;
                 }
                 StreamableHttpError::Client(req_err)
@@ -1545,7 +1542,8 @@ mod tests {
             ));
         assert!(is_structured_service_auth_challenge(&http_401));
 
-        let unexpected_401 = rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
+        // `rmcp` has no type for this one, and its text can hold anything the server wrote.
+        let untyped_401 = rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
             StreamableHttpClientTransport<reqwest::Client>,
             _,
         >(StreamableHttpError::<
@@ -1553,7 +1551,7 @@ mod tests {
         >::UnexpectedServerResponse(
             std::borrow::Cow::Borrowed("HTTP 401 Unauthorized: expired token"),
         )));
-        assert!(is_structured_service_auth_challenge(&unexpected_401));
+        assert!(!is_structured_service_auth_challenge(&untyped_401));
 
         let http_500 =
             rmcp::ServiceError::TransportSend(DynamicTransportError::new::<

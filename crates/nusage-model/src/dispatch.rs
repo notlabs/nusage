@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use nu_protocol::ast::PathMember;
 use nu_protocol::{CompareTypes, Type};
 use nusage_nu::Handler;
-use nusage_spec::{Assembled, CommandPath, Diagnostic, Source, Texts, command_at};
+use nusage_spec::{Assembled, CommandPath, Diagnostic, MissingHandler, Source, Texts, command_at};
 
 use crate::{Command, Execution, NuType, Param, nu_type};
 
@@ -81,13 +81,18 @@ pub(super) fn resolve(
                 } else {
                     ""
                 };
-                return Err(Diagnostic::new(
+                let mut diagnostic = Diagnostic::new(
                     file,
                     format!(
                         "missing handler `{name}`: define `export def {} [usage] {{ ... }}`{hint}",
                         nusage_nu::word(&name)
                     ),
-                ));
+                );
+                let declared = assembled.headers.get(&owner).and_then(|header| {
+                    Some((header.path.clone(), header.declaration_span.clone()?))
+                });
+                diagnostic.missing_handler = Some(Box::new(MissingHandler { name, declared }));
+                return Err(diagnostic);
             };
             if let Some(other) = used.insert(name.clone(), owner.clone())
                 && other != owner

@@ -7006,6 +7006,7 @@ fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oaut
             if auth != "Bearer fresh-token" {
                 return axum::response::IntoResponse::into_response((
                     axum::http::StatusCode::UNAUTHORIZED,
+                    [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
                     "expired token",
                 ));
             }

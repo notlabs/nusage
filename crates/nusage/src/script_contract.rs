@@ -4,7 +4,7 @@
 
 use nu_protocol::{Type, Value};
 use nusage_model::{Command, ErrorVariant, Framing, NuType, OutputContract, nu_type};
-use nusage_nu::plan::{ExitReturn, PlanDiagnostic, ResultLiteral};
+use nusage_nu::plan::{ExitReturn, Fix, PlanDiagnostic, ResultLiteral};
 use nusage_nu::{Expr, Ident, Stmt, SyntaxError};
 
 /// Process exit code used when a `#!/usr/bin/env nus` script returns a declared `#NUSAGE nusage-error` `Err`.
@@ -874,6 +874,7 @@ pub(crate) fn check_static_outputs(
                                 "script declares `nusage-error`, but returns malformed Result: {reason}"
                             ),
                             line: exit.line,
+                            fix: None,
                         });
                     }
                     ResultLiteral::Ok {
@@ -893,6 +894,7 @@ pub(crate) fn check_static_outputs(
                                 code: code.into(),
                                 message: msg,
                                 line: *value_line,
+                                fix: None,
                             });
                         }
                     }
@@ -910,6 +912,7 @@ pub(crate) fn check_static_outputs(
                                     "returned error variant `{tag}` is not declared in `#NUSAGE nusage-error`"
                                 ),
                                 line: exit.line,
+                                fix: Some(Fix::DeclareErrors(vec![tag.clone()])),
                             });
                             continue;
                         };
@@ -920,6 +923,7 @@ pub(crate) fn check_static_outputs(
                                     code: code.into(),
                                     message: msg,
                                     line: *data_line,
+                                    fix: None,
                                 });
                             }
                         } else if !nu_type_statically_compatible(
@@ -940,6 +944,7 @@ pub(crate) fn check_static_outputs(
                                     data_ty
                                 ),
                                 line: *data_line,
+                                fix: None,
                             });
                         }
                     }
@@ -957,6 +962,7 @@ pub(crate) fn check_static_outputs(
                         exit.ty
                     ),
                     line: exit.line,
+                    fix: None,
                 });
             }
         }
@@ -980,6 +986,7 @@ pub(crate) fn check_static_outputs(
                 code: code.into(),
                 message,
                 line: exit.line,
+                fix: None,
             });
         }
     }
@@ -1023,6 +1030,7 @@ fn check_concrete_result_value(
             code: code.into(),
             message,
             line,
+            fix: None,
         }]
     };
     let Ok(rec) = value.as_record() else {

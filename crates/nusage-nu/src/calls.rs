@@ -22,8 +22,8 @@ pub enum ScriptCall {
     /// An external command: its head and the bare words right after it, up to the first word that is not one.
     /// A head written `^x` says the external is meant and is left out.
     External { head: Word, args: Vec<Word> },
-    /// `run <path>`, with the path as written.
-    Run { path: Word },
+    /// `run <path>`, with the path as written and the bytes from `run` to the path's end.
+    Run { path: Word, span: Range<usize> },
 }
 
 /// The script's calls that may run a script, in source order, nested blocks included: a definition's body, a closure, a subexpression.
@@ -120,7 +120,10 @@ pub(crate) fn script_calls_in_block(
                     .positional_iter()
                     .next()
                     .and_then(|expr| path_word(source, offset, expr))
-                    .map(|path| ScriptCall::Run { path })
+                    .map(|path| {
+                        let span = call.head.start - offset..path.span.end;
+                        ScriptCall::Run { path, span }
+                    })
                     .into_iter()
                     .collect(),
                 _ => Vec::new(),
@@ -201,7 +204,7 @@ mod tests {
                 .chain(args)
                 .map(|word| word.text.as_str())
                 .collect(),
-            ScriptCall::Run { path } => vec!["run", path.text.as_str()],
+            ScriptCall::Run { path, .. } => vec!["run", path.text.as_str()],
         }
     }
 
@@ -254,7 +257,7 @@ mod tests {
                 vec!["run", "./my script.nu"],
             ]
         );
-        let ScriptCall::Run { path } = &calls[3] else {
+        let ScriptCall::Run { path, .. } = &calls[3] else {
             panic!("expected Run call");
         };
         assert_eq!(&source[path.span.clone()], "\"./my script.nu\"");

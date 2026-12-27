@@ -569,6 +569,7 @@ fn analyze_with_cache_in_env_and_host(
             code: field.code.into(),
             message: field.message,
             line: field.line,
+            fix: None,
         });
     }
     for (cmd, (_, exits)) in output_targets.iter().zip(&static_analysis.handler_exits) {
