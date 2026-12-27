@@ -102,7 +102,7 @@ export interface PlanArgs {
   readonly spec?: ReadonlyArray<string> | undefined
   /** Additional declared tool names on top of host/workspace mise `[tools]` */
   readonly tool?: ReadonlyArray<string> | undefined
-  /** Bind an `$env` entry as `KEY=VALUE` (JSON literal or plain string) */
+  /** Count the variable of `KEY=VALUE` as supplied */
   readonly var?: ReadonlyArray<string> | undefined
   /** Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`) */
   readonly capability?: ReadonlyArray<string> | undefined
@@ -112,11 +112,11 @@ export interface PlanArgs {
   readonly input_json?: string | undefined
   /** Explicit workspace root directory (auto-discovered when absent) */
   readonly workspace?: string | undefined
-  /** Exit non-zero if analysis is unsupported, effects are unknown, the residual does not parse, or any error diagnostic or undeclared tool is found */
+  /** Exit non-zero if analysis is unsupported, effects are unknown, or any error diagnostic or undeclared tool is found */
   readonly strict?: boolean | undefined
 }
 
-/** Show what one call would do: its effects, what it requires and the program left to run */
+/** Show what a script does and what it needs, without running it */
 export const plan: Command<PlanArgs, Reports.PlanReport.PlanReport> = {
   name: "plan",
   selects: [],

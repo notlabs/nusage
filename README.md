@@ -159,7 +159,8 @@ A script can't show the secrets that a task gets in `mise.toml`.
 `nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
-`nus plan` lists every requirement, including those of called scripts, without running the script.
+`nus plan` lists the effects and requirements of a script and the scripts it calls, without running anything.
+It covers every call, so what only one branch does or needs is listed too, whatever the arguments are.
 Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
 The plan of a Mise task, as in `nus plan --mise deploy`, counts the secrets Mise grants it as supplied.
 The plan of the same script as a file doesn't.
@@ -213,7 +214,7 @@ Generated commands that need `$mise` call `nus mise-context` on PATH once per ex
 Nested scripts share that binding.
 The [Mise fixture](crates/nusage/tests/mise/mise.toml) shows the required exports.
 Task values stay out of generated files.
-Without a task context, `nus plan` leaves `$mise` open and substitutes known arguments into the residual script.
+Without a task context, `nus plan` lists `task-context` in `still_requires` for a script that reads `$mise`.
 
 A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` beside it when present.
 `include` paths resolve against that file, and `mount` adds the spec its command prints.

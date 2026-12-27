@@ -352,20 +352,16 @@ $in | to nuon
             &[],
         )
     };
-    for result in [
-        live(&event),
-        run_nu(&report.partial_eval.residual_script, &[]),
-    ] {
-        assert!(result.status.success(), "{result:?}");
-        let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
-        let row = value.as_record().unwrap();
-        assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
-        assert_eq!(row["epoch"].as_date().unwrap().timestamp().as_second(), 5);
-        assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
-        assert!(row["extra"].is_nothing());
-        assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);
-        assert_eq!(row["data"].as_binary().unwrap(), &[0, 255]);
-    }
+    let result = live(&event);
+    assert!(result.status.success(), "{result:?}");
+    let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+    let row = value.as_record().unwrap();
+    assert_eq!(row["at"].as_date().unwrap().to_rfc3339(), event["at"]);
+    assert_eq!(row["epoch"].as_date().unwrap().timestamp().as_second(), 5);
+    assert_eq!(row["elapsed"].as_duration().unwrap(), 12_000_000);
+    assert!(row["extra"].is_nothing());
+    assert_eq!(row["size"].as_filesize().unwrap().get(), 8000);
+    assert_eq!(row["data"].as_binary().unwrap(), &[0, 255]);
 
     // The minimum applies to the count of kB before conversion to bytes.
     event["size"] = json!(1);
@@ -406,19 +402,15 @@ $in | to nuon
         "'{event}\n{second}' | ^nus {}",
         nusage_nu::word(&rows.to_string_lossy())
     );
-    for result in [
-        run_nu(&pipe, &[]),
-        run_nu(&report.partial_eval.residual_script, &[]),
-    ] {
-        assert!(result.status.success(), "{result:?}");
-        let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
-        let rows = value.as_list().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows[0].as_record().unwrap()["extra"].is_nothing());
-        let row = rows[1].as_record().unwrap();
-        assert_eq!(row["elapsed"].as_duration().unwrap(), 1_500_000);
-        assert_eq!(row["extra"].as_duration().unwrap(), 3_000_000_000);
-    }
+    let result = run_nu(&pipe, &[]);
+    assert!(result.status.success(), "{result:?}");
+    let value = nuon::from_nuon(String::from_utf8_lossy(&result.stdout).trim(), None).unwrap();
+    let rows = value.as_list().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].as_record().unwrap()["extra"].is_nothing());
+    let row = rows[1].as_record().unwrap();
+    assert_eq!(row["elapsed"].as_duration().unwrap(), 1_500_000);
+    assert_eq!(row["extra"].as_duration().unwrap(), 3_000_000_000);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -480,9 +472,8 @@ if $in == null { 0 } else { $in.x }
     assert_eq!(rep_null.analysis.effect_status, EffectStatus::EffectFree);
     assert!(rep_null.analysis.pure);
     assert!(rep_null.analysis.still_requires.is_empty());
-    assert_eq!(rep_null.partial_eval.residual_script, "0");
 
-    // Explicit `{"x": 42}` and record with extra fields -> Closed + EffectFree = Pure, folds to `42`!
+    // Explicit `{"x": 42}` and record with extra fields -> Closed + EffectFree = Pure!
     for valid_record in [json!({ "x": 42 }), json!({ "x": 42, "extra": "ok" })] {
         let rep_val = plan(
             &declared_script,
@@ -497,10 +488,9 @@ if $in == null { 0 } else { $in.x }
         assert_eq!(rep_val.analysis.kind, AnalysisKind::Closed);
         assert_eq!(rep_val.analysis.effect_status, EffectStatus::EffectFree);
         assert!(rep_val.analysis.pure);
-        assert_eq!(rep_val.partial_eval.residual_script, "42");
     }
 
-    // Negative regressions: invalid pipeline inputs MUST be rejected natively BEFORE binding `Known`!
+    // Negative regressions: invalid pipeline inputs MUST be rejected natively!
     for invalid_payload in [
         json!({ "x": "42" }),
         json!({}),
@@ -521,39 +511,6 @@ if $in == null { 0 } else { $in.x }
             err.message.contains("invalid pipeline input"),
             "expected planner to reject invalid input {invalid_payload}, got: {err}"
         );
-    }
-
-    // Also verify failing cell-path on an `any`-typed input diagnoses `Unsupported` instead of
-    // silently claiming `Closed`/`Pure` with residual `$in.x`.
-    let any_script = dir.join("any-in.nu");
-    std::fs::write(
-        &any_script,
-        r#"#!/usr/bin/env nus
-#USAGE output (int)"result" default=#true
-#NUSAGE nusage-input "payload" framing="json" required=#true
-
-$in.x
-"#,
-    )
-    .unwrap();
-    for bad_any in [json!({}), json!("wrong")] {
-        let rep_bad = plan(
-            &any_script,
-            &PlanOptions {
-                pipeline_input: PipelineInput::Present {
-                    value: bad_any.clone(),
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            rep_bad.analysis.kind,
-            AnalysisKind::Unsupported,
-            "expected Unsupported for failing cell-path on {bad_any}: {:?}",
-            rep_bad.analysis
-        );
-        assert!(!rep_bad.analysis.pure);
     }
 
     // Also verify schema-backed `nusage-input` validates against Draft 2020-12 JSON Schema in `plan`.
@@ -581,7 +538,6 @@ $in.x
     )
     .unwrap();
     assert!(rep_schema_ok.analysis.pure);
-    assert_eq!(rep_schema_ok.partial_eval.residual_script, "7");
     let err_schema_min = plan(
         &schema_script,
         &PlanOptions {
@@ -917,11 +873,7 @@ $in.x
                 perms.set_mode(0o755);
                 std::fs::set_permissions(&scoped_file, perms).unwrap();
             }
-            for (payload, expected_res) in [
-                (r#"{"x":42}"#, "42"),
-                (r#"{"x":42,"extra":"ok"}"#, "42"),
-                ("null", "0"),
-            ] {
+            for payload in [r#"{"x":42}"#, r#"{"x":42,"extra":"ok"}"#, "null"] {
                 let out = Command::new(&nus_exe)
                     .args([
                         "plan",
@@ -945,7 +897,6 @@ $in.x
                 let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(rep["call"]["public_task"], "hook:nullable-in");
                 assert_eq!(rep["analysis"]["pure"], true);
-                assert_eq!(rep["partial_eval"]["residual_script"], expected_res);
             }
             for bad_payload in [r#"{"x":"42"}"#, "{}", r#""wrong""#, r#"{"x":null}"#] {
                 let out = Command::new(&nus_exe)

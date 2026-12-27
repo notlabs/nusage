@@ -1,13 +1,13 @@
-//! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer directly on `nu_protocol::ast`.
+//! Reads effects, authorities, gates, tools and `@const` purity from a script's `nu_protocol::ast`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator,
-    PathMember, PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
+    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, Operator, PathMember,
+    PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
 };
-use nu_protocol::{BlockId, DeclId, VarId};
+use nu_protocol::{BlockId, DeclId, SyntaxShape};
 use nusage_spec::EffectKind;
 
 use super::catalog::{
@@ -67,8 +67,7 @@ struct AuditCtx<'a> {
     at_entrypoint_pipeline_head: bool,
 }
 
-/// Run Phase A static audit on `prog`.
-/// Returns `(StaticAudit, statically-proven pure DeclIds, diagnostics, unsupported_reasons, reads_top_level_in)`.
+/// Returns `(StaticAudit, diagnostics, unsupported_reasons, reads_top_level_in)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_static(
     prog: &ParsedProgram<'_>,
@@ -77,17 +76,9 @@ pub(crate) fn analyze_static(
     workspace_root: &str,
     nu_lib_dirs: &[PathBuf],
     callee_sources: &BTreeMap<PathBuf, CalleeSource>,
-    _has_declared_input: bool,
-) -> (
-    StaticAudit,
-    HashSet<DeclId>,
-    Vec<PlanDiagnostic>,
-    Vec<String>,
-    bool,
-) {
+) -> (StaticAudit, Vec<PlanDiagnostic>, Vec<String>, bool) {
     let mut diagnostics = Vec::new();
     let mut const_functions = Vec::new();
-    let mut pure_decls = HashSet::new();
     let mut initial_files = HashSet::new();
     if let Some(f) = &prog.file {
         initial_files.insert(std::path::absolute(f).unwrap_or_else(|_| f.clone()));
@@ -95,9 +86,6 @@ pub(crate) fn analyze_static(
 
     // 1. Analyze every local `def` for purity & verify `@const` assertions.
     for &decl_id in &prog.local_decls {
-        if prog.is_prelude_decl(decl_id) {
-            continue;
-        }
         let decl = prog.working_set.get_decl(decl_id);
         let name = decl.name().to_string();
         if Some(decl_id) == prog.entrypoint_decl {
@@ -158,9 +146,6 @@ pub(crate) fn analyze_static(
         }
 
         let inferred_pure = violations.is_empty();
-        if inferred_pure {
-            pure_decls.insert(decl_id);
-        }
         if declared_const && !inferred_pure {
             let line = prog
                 .working_set
@@ -187,7 +172,7 @@ pub(crate) fn analyze_static(
         });
     }
 
-    // 2. Walk reachable execution from entrypoint (`main` if defined, else top-level statements).
+    // 2. Walk what a run executes.
     let mut state = AuditState::default();
     let mut ctx = AuditCtx {
         prog,
@@ -200,13 +185,15 @@ pub(crate) fn analyze_static(
         visited_files: initial_files,
         at_entrypoint_pipeline_head: false,
     };
-    if let Some(main_id) = prog.entrypoint_decl {
-        if let Some(bid) = prog.working_set.get_decl(main_id).block_id() {
-            ctx.visiting.insert(main_id);
-            walk_entrypoint_block(&mut ctx, bid, None, &mut state);
-        }
-    } else {
+    // `nus` calls the handler alone. `nu` runs the top level first, and only that without a `main`.
+    if prog.entrypoint_decl.is_none() || !prog.has_synthetic_prelude {
         walk_block_ref(&mut ctx, &prog.root_block, None, &mut state, true, true);
+    }
+    if let Some(main_id) = prog.entrypoint_decl
+        && let Some(bid) = prog.working_set.get_decl(main_id).block_id()
+    {
+        ctx.visiting.insert(main_id);
+        walk_entrypoint_block(&mut ctx, bid, None, &mut state);
     }
 
     let all_effects: Vec<(EffectKind, &str)> = state
@@ -259,7 +246,6 @@ pub(crate) fn analyze_static(
 
     (
         static_audit,
-        pure_decls,
         diagnostics,
         state.unsupported_reasons,
         state.reads_top_level_in,
@@ -280,6 +266,19 @@ fn join_guard(outer: Option<&str>, inner: &str) -> String {
     match outer {
         Some(o) if !o.is_empty() => format!("{o} and {inner}"),
         _ => inner.to_string(),
+    }
+}
+
+/// Walk an argument that runs exactly once if it is a closure.
+fn walk_run_closure(
+    ctx: &mut AuditCtx<'_>,
+    expr: &Expression,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    match &expr.expr {
+        Expr::Closure(bid) => walk_block(ctx, *bid, guard, state),
+        _ => walk_expr(ctx, expr, guard, state),
     }
 }
 
@@ -309,12 +308,6 @@ fn walk_block_ref(
             {
                 let inner_blk = ctx.prog.working_set.get_block(bid).clone();
                 walk_block_ref(ctx, &inner_blk, guard, state, true, is_entrypoint);
-                continue;
-            }
-            if skip_preamble
-                && ctx.prog.has_synthetic_prelude
-                && ctx.prog.line_of(elem.expr.span) == 1
-            {
                 continue;
             }
             ctx.at_entrypoint_pipeline_head = is_entrypoint && idx == 0;
@@ -382,7 +375,7 @@ fn walk_redirection_target(
     );
 }
 
-pub(crate) fn redirection_op(source: RedirectionSource, append: bool) -> &'static str {
+fn redirection_op(source: RedirectionSource, append: bool) -> &'static str {
     match (source, append) {
         (RedirectionSource::Stdout, false) => "o>",
         (RedirectionSource::Stdout, true) => "o>>",
@@ -452,8 +445,10 @@ fn walk_expr(
                 ctx.at_entrypoint_pipeline_head,
             );
         }
+        // Whether and how often it runs is up to what gets it: `each` doesn't run it for an empty list.
         Expr::Closure(bid) | Expr::RowCondition(bid) => {
-            walk_block(ctx, *bid, guard, state);
+            let closure_guard = join_guard(guard, "closure");
+            walk_block(ctx, *bid, Some(&closure_guard), state);
         }
         Expr::Keyword(kw) => {
             walk_expr(ctx, &kw.expr, guard, state);
@@ -759,6 +754,26 @@ fn walk_call(
     let name = decl.name().to_string();
     let line = ctx.prog.line_of(expr.span);
 
+    // An import runs the `export-env` of its module.
+    let imported = match name.as_str() {
+        "use" | "export use" => Some("import_pattern"),
+        "overlay use" => Some("overlay_expr"),
+        _ => None,
+    };
+    if let Some(info) = imported {
+        let module = match call.get_parser_info(info).map(|info| &info.expr) {
+            Some(Expr::ImportPattern(pattern)) => pattern.head.id,
+            Some(Expr::Overlay(module)) => *module,
+            _ => None,
+        };
+        if let Some(id) = module {
+            for &bid in &ctx.prog.working_set.get_module(id).env_blocks {
+                walk_block(ctx, bid, guard, state);
+            }
+            return;
+        }
+    }
+
     // Skip declaration-only statements.
     if matches!(
         name.as_str(),
@@ -766,8 +781,6 @@ fn walk_call(
             | "export def"
             | "alias"
             | "export alias"
-            | "use"
-            | "export use"
             | "extern"
             | "export extern"
             | "module"
@@ -836,9 +849,17 @@ fn walk_call(
             if let Some(body) = call.positional_iter().next() {
                 walk_expr(ctx, body, Some(&try_guard), state);
             }
-            if let Some(catch_e) = call.positional_iter().nth(1) {
-                let catch_guard = join_guard(guard, "catch");
-                walk_expr(ctx, catch_e, Some(&catch_guard), state);
+            for handler in call.positional_iter().skip(1) {
+                let Expr::Keyword(kw) = &handler.expr else {
+                    walk_expr(ctx, handler, guard, state);
+                    continue;
+                };
+                if *kw.keyword == *b"finally" {
+                    walk_run_closure(ctx, &kw.expr, guard, state);
+                } else {
+                    let catch_guard = join_guard(guard, "catch");
+                    walk_run_closure(ctx, &kw.expr, Some(&catch_guard), state);
+                }
             }
             return;
         }
@@ -896,8 +917,10 @@ fn walk_call(
     }
 
     // Walk all call argument expressions.
+    let runs_closure = name == "do" || ctx.prog.runs_its_closure(call.decl_id);
     for arg in &call.arguments {
         match arg {
+            Argument::Positional(e) if runs_closure => walk_run_closure(ctx, e, guard, state),
             Argument::Positional(e) | Argument::Unknown(e) | Argument::Spread(e) => {
                 walk_expr(ctx, e, guard, state);
             }
@@ -1088,6 +1111,36 @@ fn walk_call(
         return;
     }
 
+    // A closure written in the call was walked with the arguments. As for `do`, one from elsewhere can't be bounded.
+    let signature = decl.signature();
+    let foreign_closure = call.positional_iter().enumerate().find(|(idx, value)| {
+        signature
+            .get_positional(*idx)
+            .is_some_and(|param| matches!(param.shape, SyntaxShape::Closure(_)))
+            && !matches!(value.expr, Expr::Closure(_) | Expr::Block(_))
+    });
+    if let Some((_, value)) = foreign_closure {
+        let source = ctx.prog.span_text(value.span);
+        state.push_unsupported(format!(
+            "closure `{source}` passed to `{name}` cannot be statically bounded"
+        ));
+        state.push_effect(
+            EffectEntry {
+                kind: EffectKind::Unknown,
+                authority: "nu:dynamic".into(),
+                command: name,
+                args_summary: Some(source),
+                escaped: false,
+                guard: None,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                line,
+            },
+            guard,
+        );
+        return;
+    }
+
     // Otherwise Nushell builtin: look up static builtin effect table.
     let mut pos_paths: Vec<Option<String>> =
         call.positional_iter().map(static_literal_string).collect();
@@ -1144,6 +1197,13 @@ fn audit_run_child(
     let child_prog =
         parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_state = AuditState::default();
+    if !child_prog.working_set.parse_errors.is_empty() {
+        let name = child_path.file_name().unwrap_or_default();
+        child_state.push_unsupported(format!(
+            "`{}` does not parse in a plan, which has no values of `$nu`",
+            name.to_string_lossy()
+        ));
+    }
     let mut child_ctx = AuditCtx {
         prog: &child_prog,
         catalog: ctx.catalog,
@@ -1155,20 +1215,19 @@ fn audit_run_child(
         visited_files: ctx.visited_files.clone(),
         at_entrypoint_pipeline_head: false,
     };
-    if let Some(main_id) = child_prog.entrypoint_decl {
-        if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
-            child_ctx.visiting.insert(main_id);
-            walk_block(&mut child_ctx, bid, guard, &mut child_state);
-        }
-    } else {
-        walk_block_ref(
-            &mut child_ctx,
-            &child_prog.root_block,
-            guard,
-            &mut child_state,
-            true,
-            false,
-        );
+    walk_block_ref(
+        &mut child_ctx,
+        &child_prog.root_block,
+        guard,
+        &mut child_state,
+        true,
+        false,
+    );
+    if let Some(main_id) = child_prog.entrypoint_decl
+        && let Some(bid) = child_prog.working_set.get_decl(main_id).block_id()
+    {
+        child_ctx.visiting.insert(main_id);
+        walk_block(&mut child_ctx, bid, guard, &mut child_state);
     }
     for mut eff in child_state.must_effects {
         eff.line = call_line;
@@ -1200,5 +1259,238 @@ fn audit_run_child(
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: VarId, _: ListItem) {}
+#[cfg(test)]
+mod tests {
+    use super::super::{AnalysisKind, EffectStatus, PlanInput, PlanReport, plan_script};
+    use super::*;
+
+    fn report(source: &str) -> PlanReport {
+        plan_script(&PlanInput {
+            source: source.into(),
+            workspace_root: Some("/repo".into()),
+            catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
+        })
+    }
+
+    /// `must` or `may`, the command and the authority of each effect.
+    fn effects(report: &PlanReport) -> Vec<String> {
+        let audit = &report.static_audit;
+        let phases = [("must", &audit.must_effects), ("may", &audit.may_effects)];
+        phases
+            .into_iter()
+            .flat_map(|(phase, effects)| {
+                effects
+                    .iter()
+                    .map(move |effect| format!("{phase} {} {}", effect.command, effect.authority))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effects_count_wherever_the_script_can_run_them() {
+        for (source, verdict, expected) in [
+            ("rm x", "workspace", vec!["must rm workspace"]),
+            (
+                "if $env.LIVE? == '1' { rm x } else { touch y }",
+                "workspace",
+                vec!["may rm workspace", "may touch workspace"],
+            ),
+            // The values aren't worked out, so a branch that never runs counts too.
+            ("if false { rm x }", "workspace", vec!["may rm workspace"]),
+            (
+                "match $env.MODE { a => { rm x }, _ => { ls } }",
+                "workspace",
+                vec!["may rm workspace", "may ls workspace"],
+            ),
+            (
+                "for f in [a b] { rm $f }",
+                "mutate",
+                vec!["may rm external-fs"],
+            ),
+            (
+                "try { rm x } catch { touch y } finally { mkdir z }",
+                "workspace",
+                vec![
+                    "must mkdir workspace",
+                    "may rm workspace",
+                    "may touch workspace",
+                ],
+            ),
+            (
+                "[1 2] | each {|n| http get https://example.com }",
+                "observe",
+                vec!["may http get network"],
+            ),
+            (
+                "let clean = {|| rm x }\n{a: 1} | update a $clean",
+                "workspace",
+                vec!["may rm workspace"],
+            ),
+            (
+                "'boom' o>> /etc/hosts",
+                "mutate",
+                vec!["must o>> external-fs"],
+            ),
+            (
+                "'ok' | save -r local --stderr /tmp/errors",
+                "mutate",
+                vec!["must save external-fs"],
+            ),
+            (
+                "nus generate input.kdl -o /tmp/out.nu",
+                "mutate",
+                vec!["must nus generate fs:external"],
+            ),
+            ("$env.FOO = 'bar'", "mutate", vec!["must $env= env"]),
+            (
+                "module tidy { export-env { rm x }; export def hi [] { 1 } }\nuse tidy",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+            (
+                "module tidy { export-env { rm x }; export def hi [] { 1 } }\noverlay use tidy",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+            // `nu` runs the top level before `main`.
+            (
+                "rm x\ndef main [] { touch y }",
+                "workspace",
+                vec!["must rm workspace", "must touch workspace"],
+            ),
+            (
+                "def pick [] { if $env.A? == '1' { return 1 } else { return 2 } }\npick\nrm x",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+        ] {
+            let report = report(source);
+            assert_eq!(effects(&report), expected, "{source}");
+            assert_eq!(report.static_audit.verdict, verdict, "{source}");
+            assert_eq!(
+                report.analysis.effect_status,
+                EffectStatus::Effectful,
+                "{source}"
+            );
+            assert!(!report.analysis.pure, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_script_without_effects_or_needs_is_pure() {
+        for source in [
+            "[1 2] | each {|n| $n + 1 }",
+            "mut n = 1\n$n += 2\n$n",
+            "def countdown [n] { if $n <= 0 { 0 } else { countdown ($n - 1) } }\ncountdown 3",
+            "const PREFIX = 'v2'\ndef join-all [...rest] { $rest | str join '-' }\ndef main [] { do { join-all $PREFIX a } }",
+            "let r = {_tag: Ok, value: hi}\nmatch $r { {_tag: Ok, value: $v} => $v, _ => 'no' }",
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Closed, "{source}");
+            assert_eq!(effects(&report), [""; 0], "{source}");
+            assert_eq!(report.static_audit.verdict, "pure", "{source}");
+            assert!(report.analysis.pure, "{source}");
+        }
+    }
+
+    #[test]
+    fn what_a_script_or_a_part_of_it_needs_keeps_it_open() {
+        for (source, capability) in [
+            ("$env.TOKEN", "env:TOKEN"),
+            (
+                "[1 2] | where {|n| $env.TOKEN == ($n | into string) }",
+                "env:TOKEN",
+            ),
+            ("let e = $env\n$e | get PATH", "env:*"),
+            ("'HOME' in $env", "env:*"),
+            (
+                "if $env.LIVE? == '1' { $mise.task.name } else { 'ok' }",
+                "task-context",
+            ),
+            ("if false { $in } else { 'ok' }", "stdin:undeclared"),
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Open, "{source}");
+            let mut needs = report.analysis.still_requires.iter();
+            assert!(needs.any(|need| need.capability == capability), "{source}");
+            assert!(!report.analysis.pure, "{source}");
+        }
+    }
+
+    /// Without this, a script would count as closed while a command in it could do anything.
+    #[test]
+    fn what_cannot_be_bounded_is_unsupported() {
+        for (source, reason) in [
+            ("^mystery --flag", "the effects of `mystery` are unknown"),
+            (
+                "if $env.LIVE? == '1' { ^mystery }",
+                "the effects of `mystery` are unknown",
+            ),
+            (
+                "[1 2] | each $env.FN",
+                "closure `$env.FN` passed to `each` cannot be statically bounded",
+            ),
+            (
+                "def run-it [f] { do $f }\nrun-it x",
+                "dynamic closure invocation `do $f` cannot be statically bounded",
+            ),
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Unsupported, "{source}");
+            assert_eq!(
+                report.analysis.effect_status,
+                EffectStatus::Unknown,
+                "{source}"
+            );
+            assert_eq!(report.static_audit.verdict, "unknown", "{source}");
+            let mut reasons = report.analysis.unsupported_reasons.iter();
+            assert!(
+                reasons.any(|given| given.contains(reason)),
+                "{source}: {:?}",
+                report.analysis.unsupported_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn a_const_function_with_an_effect_or_a_need_is_a_violation() {
+        for body in ["[] { date now }", "[] { $mise.task.name }", "[f] { do $f }"] {
+            let report = report(&format!("@const\ndef bad {body}\n'ok'"));
+            let mut found = report.diagnostics.iter();
+            assert!(found.any(|d| d.code == "const_purity_violation"), "{body}");
+        }
+        let report = report("@const\ndef url [path: string] { $'https://x/($path)' }\nurl a");
+        let [function] = &report.static_audit.const_functions[..] else {
+            panic!("{:?}", report.static_audit.const_functions);
+        };
+        assert!(function.declared_const && function.inferred_pure);
+    }
+
+    #[test]
+    fn a_called_script_counts_with_its_top_level() {
+        let dir = std::env::temp_dir().join(format!("nusage-audit-child-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let plan = |child: &str| {
+            std::fs::write(dir.join("child.nu"), child).unwrap();
+            let file = dir.join("script.nu");
+            std::fs::write(&file, "run child.nu\n").unwrap();
+            plan_script(&PlanInput {
+                source: "run child.nu\n".into(),
+                file: Some(file),
+                workspace_root: Some(dir.clone()),
+                ..PlanInput::default()
+            })
+        };
+        let ran = plan("rm x\ndef main [] { touch y }\n");
+        assert_eq!(
+            effects(&ran),
+            ["must rm workspace", "must touch workspace"],
+            "{ran:?}"
+        );
+        // What can be read of a broken script isn't all that it does.
+        let broken = plan("const pid = $nu.pid\nif $pid == 1 { rm x }\n");
+        assert_eq!(broken.analysis.kind, AnalysisKind::Unsupported);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

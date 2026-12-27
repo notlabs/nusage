@@ -243,7 +243,10 @@ fn direct_commands_do_not_require_sibling_templates() {
     let plan = run(&["plan", "--strict", "tools/local.nu", "--", "41"]);
     assert!(plan.status.success(), "{plan:?}");
     let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
-    assert_eq!(report.partial_eval.residual_script.trim(), "42");
+    assert_eq!(
+        report.call.bound_arguments["args"],
+        serde_json::json!({"id": 41})
+    );
     for (args, template) in [
         (&["tools/hosted.nu"][..], "project"),
         (&["tools/nested/child.nu"], "parent"),
@@ -720,157 +723,6 @@ fn task_context(name: &str) -> [(&'static str, String); 3] {
     ]
 }
 
-/// Run the same script live and from its strict plan. Planning itself must never run the script.
-fn assert_replay(source: &str, diagnostic: Option<&str>, writes: bool) {
-    let dir = scripts(&[(
-        "main.nu",
-        &format!("#!/usr/bin/env nus\n#USAGE arg \"<subject>\"\n{source}\n"),
-    )]);
-    let vars = task_context("sample");
-    let live = nus_with(&dir, "main.nu", &["abc"], None, &vars);
-    assert_eq!(
-        live.status.success(),
-        diagnostic.is_none(),
-        "{source}: {live:?}"
-    );
-    if let Some(message) = diagnostic {
-        assert!(
-            String::from_utf8_lossy(&live.stderr).contains(message),
-            "{live:?}"
-        );
-    }
-    let mark = dir.join("mark.txt");
-    let expected = writes.then(|| std::fs::read(&mark).unwrap());
-    if writes {
-        std::fs::remove_file(&mark).unwrap();
-    }
-    for closed in [false, true] {
-        let mut plan = Command::new(env!("CARGO_BIN_EXE_nus"));
-        plan.current_dir(&dir)
-            .env_remove("NUS_MISE")
-            .env_remove("NUS_MISE_VARS")
-            .env_remove("MISE_TASK_NAME")
-            .env_remove("MISE_TASK_FILE")
-            .env_remove("MISE_TASK_DIR")
-            .env_remove("MISE_TASK_MATRIX")
-            .env_remove("MISE_TASK_LOCKS")
-            .args(["plan", "--strict"]);
-        if closed {
-            plan.args([
-                "--context-json",
-                r#"{"env":{"MISE_TASK_NAME":"sample"},"vars":{}}"#,
-            ]);
-        }
-        let output = plan.args(["main.nu", "--", "abc"]).output().unwrap();
-        assert!(output.status.success(), "{source}: {output:?}");
-        assert!(!mark.exists());
-        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-        let script = report.partial_eval.residual_script;
-        let program = if closed {
-            script
-        } else {
-            format!("let mise = {{task: {{name: sample}}}}\n{script}")
-        };
-        let replay = Command::new("nu")
-            .current_dir(&dir)
-            .args(["-n", "-c", &program])
-            .output()
-            .unwrap();
-        assert_eq!(live.status, replay.status, "{program}: {replay:?}");
-        assert_eq!(stdout(&live), stdout(&replay), "{program}");
-        if let Some(message) = diagnostic {
-            assert!(
-                String::from_utf8_lossy(&replay.stderr).contains(message),
-                "{replay:?}"
-            );
-        }
-        assert_eq!(std::fs::read(&mark).ok(), expected, "{program}");
-        if writes {
-            std::fs::remove_file(&mark).unwrap();
-        }
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn replay_keeps_writes_in_their_expression() {
-    assert_replay(
-        r#"{subject: ("ok" | save mark.txt; $usage.args.subject), task: $mise.task.name} | to json --raw"#,
-        None,
-        true,
-    );
-    assert_replay(
-        r#"["before" ($usage.args.subject | save mark.txt; "after") $mise.task.name] | to json --raw"#,
-        None,
-        true,
-    );
-}
-
-#[test]
-fn replay_preserves_errors_before_a_known_value() {
-    assert_replay(
-        r#"{subject: (error make {msg: "deliberate failure"}; $usage.args.subject), task: $mise.task.name}"#,
-        Some("deliberate failure"),
-        false,
-    );
-    assert_replay(
-        r#"$"($mise.task.name) (error make {msg: 'deliberate failure'}; $usage.args.subject)""#,
-        Some("deliberate failure"),
-        false,
-    );
-}
-
-#[test]
-fn replay_keeps_fallible_pipelines_even_without_a_write() {
-    assert_replay(
-        r#"{subject: ("oops" | into int; $usage.args.subject), task: $mise.task.name}"#,
-        Some("oops"),
-        false,
-    );
-}
-
-#[test]
-fn branch_results_survive_preceding_statements() {
-    assert_replay(
-        r#"if $mise.task.name == "sample" { let x = $mise.task.name; $x } else { "other" }"#,
-        None,
-        false,
-    );
-    assert_replay(
-        r#"if $mise.task.name == "other" { "other" } else { "ok" | save mark.txt; $usage.args.subject }"#,
-        None,
-        true,
-    );
-}
-
-#[test]
-fn native_equality_controls_which_effects_survive() {
-    assert_replay(
-        r#"if 1 == 1.0 { "ok" | save mark.txt }
-$mise.task.name"#,
-        None,
-        true,
-    );
-}
-
-#[test]
-fn replay_uses_nushell_arithmetic() {
-    assert_replay(
-        r#"{ratio: (3 / 2), fraction: (1.5 / 2), equal: (1 == 1.0), task: $mise.task.name} | to json --raw"#,
-        None,
-        false,
-    );
-}
-
-#[test]
-fn open_arithmetic_keeps_the_operand_boundaries() {
-    assert_replay(
-        r#"{n: ((1 + ($mise.task.name | str length)) * 2), task: $mise.task.name} | to json --raw"#,
-        None,
-        false,
-    );
-}
-
 #[test]
 fn planning_follows_the_command_selected_by_usage() {
     let dir = scripts(&[
@@ -891,7 +743,6 @@ fn planning_follows_the_command_selected_by_usage() {
     let live = nus(&dir, "suite/mod.nu", &["write", "abc"], Some(input));
     assert!(live.status.success(), "{live:?}");
     let path = dir.join("mark.txt");
-    let expected = std::fs::read(&path).unwrap();
     let bound = r#"{"cmd":["write"],"args":{"subject":"abc"},"flags":{}}"#;
     for target in [
         &["suite/write.nu", "--", "abc"][..],
@@ -899,7 +750,7 @@ fn planning_follows_the_command_selected_by_usage() {
         &["--args-json", bound, "suite/mod.nu"],
         &["--args-json", bound, "suite/write.nu"],
     ] {
-        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         let plan = |payload: &str| {
             Command::new(env!("CARGO_BIN_EXE_nus"))
                 .current_dir(&dir)
@@ -912,18 +763,14 @@ fn planning_follows_the_command_selected_by_usage() {
         assert!(output.status.success(), "{target:?}: {output:?}");
         let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
         assert!(Path::new(&report.script).ends_with("suite/write.nu"));
-        assert_eq!(report.partial_eval.concrete_writes, ["mark.txt"]);
+        let [write] = &report.static_audit.must_effects[..] else {
+            panic!("{:?}", report.static_audit.must_effects);
+        };
+        assert_eq!(write.writes, ["mark.txt"]);
         let bad = plan(r#"{"x":"42"}"#);
         assert!(!bad.status.success());
         assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid pipeline input"));
         assert!(!path.exists());
-        let replay = Command::new("nu")
-            .current_dir(&dir)
-            .args(["-n", "-c", &report.partial_eval.residual_script])
-            .output()
-            .unwrap();
-        assert!(replay.status.success(), "{replay:?}");
-        assert_eq!(std::fs::read(&path).unwrap(), expected);
     }
     for (script, message) in [
         ("suite/mod.nu", "unknown bound command"),
@@ -1046,8 +893,6 @@ export def list [usage] { $usage.cmd.0 }
         assert!(output.status.success(), "{target:?}: {output:?}");
         let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report.entrypoint, entrypoint);
-        let replay = generated_module(&dir, &[], &report.partial_eval.residual_script);
-        assert_eq!(stdout(&replay), "42", "{target:?}: {replay:?}");
     }
     let missing = Command::new(env!("CARGO_BIN_EXE_nus"))
         .current_dir(&dir)
@@ -1951,11 +1796,12 @@ export def other [usage] { "other" | save other.txt }
     let output = plan(input);
     assert!(output.status.success(), "{output:?}");
     let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report.partial_eval.concrete_writes, ["sum.txt"]);
+    // Only the selected handler's effects, not its sibling's.
+    let [write] = &report.static_audit.must_effects[..] else {
+        panic!("{:?}", report.static_audit.must_effects);
+    };
+    assert_eq!(write.writes, ["sum.txt"]);
     assert!(!file.exists());
-    let replay = generated_module(&dir, &[], &report.partial_eval.residual_script);
-    assert!(replay.status.success(), "{replay:?}");
-    assert_eq!(std::fs::read_to_string(file).unwrap(), "42");
     assert!(!dir.join("other.txt").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -2208,12 +2054,6 @@ nested"#,
             .any(|r| r.capability == "task-context")
     );
     assert!(report.analysis.still_requires.is_empty());
-    let replay = Command::new("nu")
-        .args(["-n", "-c", &report.partial_eval.residual_script])
-        .current_dir(&dir)
-        .output()
-        .unwrap();
-    assert_eq!(stdout(&replay), stdout(&live), "{replay:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2298,7 +2138,7 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
         first
     );
 
-    // Replay the same file task with the known child inputs and no running Mise host.
+    // Plan the same file task with the known child inputs and no running Mise host.
     let script = dir.join("status.nu");
     nusage::check_script(&script, &[]).unwrap();
     let open = Command::new(env!("CARGO_BIN_EXE_nus"))
@@ -2319,10 +2159,6 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
             .iter()
             .any(|r| r.capability == "task-context")
     );
-    let residual = &open.partial_eval.residual_script;
-    assert!(residual.contains("$mise.task.name"), "{residual}");
-    assert!(residual.contains("\"007\""), "{residual}");
-    assert!(!residual.contains("$usage"), "{residual}");
     let context = serde_json::json!({
         "mise_env": ["work"],
         "tools": {"nu": {"version": "system"}},
@@ -2346,26 +2182,6 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
     assert!(planned.status.success(), "{planned:?}");
     let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&planned.stdout).unwrap();
     assert_eq!(report.analysis.kind, nusage::AnalysisKind::Closed);
-    let output = child.join("status.json");
-    std::fs::remove_file(&output).unwrap();
-    // Resolve Nu before entering the project so a PATH shim cannot reactivate Mise.
-    let exe = Command::new("nu")
-        .args(["-n", "-c", "$nu.current-exe"])
-        .output()
-        .unwrap();
-    assert!(exe.status.success(), "{exe:?}");
-    let replay = Command::new(stdout(&exe))
-        .current_dir(&child)
-        .env_clear()
-        .env("PATH", &dir)
-        .args(["-n", "-c", &report.partial_eval.residual_script])
-        .output()
-        .unwrap();
-    assert!(replay.status.success(), "{replay:?}");
-    let replayed: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
-    assert_eq!(replayed, first);
-
     // The shared file is also an input when the child runs it.
     let revised = include_str!("mise/status.nu").replace("$mise.vars.channel", "'revised'");
     std::fs::write(script, revised).unwrap();
@@ -4994,7 +4810,7 @@ $usage | to nuon
     assert!(!replay_pack(&dir2, &explicit_pretty).status.success());
     std::fs::remove_dir_all(dir2).unwrap();
 
-    // 3. `external: []` is materialized consistently across interpretation, generation, and replay.
+    // 3. `external: []` is materialized consistently across interpretation, generation, and saved calls.
     let dir3 = scripts(&[
         (
             "pack.nu",
@@ -5021,10 +4837,9 @@ $usage | to nuon
     );
     assert!(replay_empty.status.success(), "{replay_empty:?}");
     let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&replay_empty.stdout).unwrap();
-    assert!(
-        report.partial_eval.residual_script.contains("external: []"),
-        "{}",
-        report.partial_eval.residual_script
+    assert_eq!(
+        report.call.bound_arguments["external"],
+        serde_json::json!([])
     );
     std::fs::remove_dir_all(dir3).unwrap();
 }

@@ -358,6 +358,8 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "panic"
             | "not"
             | "return"
+            | "exit"
+            | "complete"
             | "break"
             | "continue"
             | "char"
@@ -503,6 +505,7 @@ fn is_pure_nu_builtin(cmd_name: &str) -> bool {
             | "drop column"
             | "drop nth"
             | "each"
+            | "par-each"
             | "each while"
             | "enumerate"
             | "every"
@@ -1567,6 +1570,9 @@ mod tests {
             "str trim",
             "where",
             "each",
+            "par-each",
+            "complete",
+            "exit",
             "get",
             "select",
             "merge",

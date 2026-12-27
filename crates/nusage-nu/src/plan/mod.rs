@@ -1,10 +1,10 @@
-//! Native Rust Phase A (static effect, requirement, authority, gate, mise tool-graph, and `@const` audit) and Phase B (invocation-time partial evaluation, tri-state `Analysis`, and canonical residual Nushell emitter) built directly over `nu_parser` and `nu_protocol::ast`.
+//! What a script can do, read from its parsed source by `nus plan`: effects, requirements, tools and Mise tasks.
+//! Nothing is evaluated, so a report covers every call of the script and not one with certain arguments.
 
 pub mod analyze;
 pub mod catalog;
 pub mod errors;
 pub mod outputs;
-pub mod residualize;
 mod typed_calls;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,9 +367,6 @@ impl MiseContext {
 /// A re-exported definition may live in a file without any of its command's Usage declarations.
 #[derive(Debug, Clone)]
 pub struct Invocation {
-    /// Native values retained before projecting the call into its JSON report.
-    pub usage: Option<Value>,
-    pub pipeline: Option<Value>,
     pub handler: Option<String>,
     pub input: Option<nusage_spec::InputSpec>,
     pub requirements: Vec<nusage_spec::RequirementSpec>,
@@ -385,13 +382,13 @@ pub struct PlanInput {
     /// Original un-prefixed script source used to parse `#NUSAGE` / `#USAGE` / `#MISE` headers when line 1 of `source` was replaced with a synthetic prelude.
     pub header_source: Option<String>,
     pub invocation: Option<Invocation>,
-    /// Concrete invocation arguments: either `$usage` record `{args: ..., flags: ...}` or `main` params.
+    /// The arguments of the call, for the report: either `$usage` record `{args: ..., flags: ...}` or `main` params.
     pub args: serde_json::Map<String, serde_json::Value>,
     /// Explicit pipeline input association (`Absent` vs `Present { value }`, where `value` may be `null`).
     pub pipeline_input: PipelineInput,
     /// Whether the caller already validated `pipeline_input` against the command's full declared `nusage-input` contract (including any external JSON Schema file and native Nu input type).
     pub input_validated: bool,
-    /// Concrete `$env` overrides for partial evaluation, independent of `$mise.vars`.
+    /// The variables that the host supplies, independent of `$mise.vars`.
     pub vars: BTreeMap<String, serde_json::Value>,
     /// Capabilities provided by the host context (discharges `nusage-require`, never erases `nusage-effect`).
     pub capabilities: Vec<String>,
@@ -424,10 +421,10 @@ pub struct CalleeSource {
 
 /// Current wire schema version emitted by [`PlanReport`] (`plan-report.schema.json`).
 ///
-/// Version 3 introduces structured `context.selected_tools` (`{ version, path? }`) and explicit `context.kind`, `context.config_root`, and `context.cwd` projection fields.
-pub const PLAN_REPORT_SCHEMA_VERSION: u32 = 3;
+/// Since version 4, `analysis` is about every call of the script, not about one with certain arguments.
+pub const PLAN_REPORT_SCHEMA_VERSION: u32 = 4;
 
-/// Complete Phase A + Phase B report matching `plan-report.schema.json` (`schema_version = 3`).
+/// The report that `plan-report.schema.json` describes.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanReport {
     pub schema_version: u32,
@@ -437,18 +434,14 @@ pub struct PlanReport {
     pub context: SuppliedContextSummary,
     pub analysis: Analysis,
     pub static_audit: StaticAudit,
-    pub partial_eval: PartialEval,
     pub diagnostics: Vec<PlanDiagnostic>,
-    /// Optional canonical content digest (`sha256:<hex>`) over the plan's normalized call, analysis, and residual content for caching and verification.
+    /// A digest (`sha256:<hex>`) of the call, the analysis and the audit, for caching and verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_digest: Option<String>,
-    /// Folded return value when Phase B partial evaluation reduced the script's return value to a constant.
-    #[serde(skip)]
-    pub known_output: Option<Value>,
 }
 
 impl PlanReport {
-    /// Compute a deterministic SHA-256 canonical content digest over the plan's normalized call, analysis, and residual content.
+    /// The same call of the same script has the same digest.
     pub fn compute_content_digest(&self) -> Option<String> {
         let payload = serde_json::json!({
             "schema_version": self.schema_version,
@@ -462,19 +455,9 @@ impl PlanReport {
                 "effect_status": self.analysis.effect_status,
                 "pure": self.analysis.pure,
                 "still_requires": self.analysis.still_requires,
-                "remaining_effects": self.analysis.remaining_effects,
                 "unsupported_reasons": self.analysis.unsupported_reasons,
             },
-            "partial_eval": {
-                "verdict": self.partial_eval.verdict,
-                "concrete_tools": self.partial_eval.concrete_tools,
-                "concrete_env": canonicalize_json(&serde_json::to_value(&self.partial_eval.concrete_env).ok()?),
-                "concrete_reads": self.partial_eval.concrete_reads,
-                "concrete_writes": self.partial_eval.concrete_writes,
-                "concrete_mise_tasks": self.partial_eval.concrete_mise_tasks,
-                "residual_script": self.partial_eval.residual_script,
-                "residual_parses": self.partial_eval.residual_parses,
-            },
+            "static_audit": canonicalize_json(&serde_json::to_value(&self.static_audit).ok()?),
         });
         let bytes = serde_json::to_vec(&payload).ok()?;
         let hex = sha256_hex(&bytes)?;
@@ -596,30 +579,16 @@ impl RequirementEntry {
     }
 }
 
-/// One remaining concrete effect (`nusage.tonto`: `Effect`) on an [`EffectStatus::Effectful`] analysis.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EffectSummary {
-    pub operation: String,
-    pub kind: EffectKind,
-    pub authority: String,
-    pub command: String,
-    pub line: usize,
-}
-
-/// Tri-state analysis result orthogonal to effectivity (`nusage.tonto`: `Analysis`).
+/// What the audit amounts to for every call of the script (`nusage.tonto`: `Analysis`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Analysis {
     pub kind: AnalysisKind,
     pub effect_status: EffectStatus,
-    /// `PureAnalysis` (`Closed && EffectFree`).
-    /// Never true when `Open`, `Unsupported`, `Effectful`, or `Unknown`.
+    /// Nothing is missing, and no part of the script has an effect (`Closed && EffectFree`).
     pub pure: bool,
-    /// Unsatisfied capability/env/input requirements (`stillRequires`).
+    /// What the script or a part of it needs and the host didn't supply (`stillRequires`).
     #[serde(default)]
     pub still_requires: Vec<RequirementEntry>,
-    /// Concrete non-pure effects that remain after partial evaluation (`remainingEffect`).
-    #[serde(default)]
-    pub remaining_effects: Vec<EffectSummary>,
     /// Blocking reasons explaining why the analysis is `Unsupported`.
     #[serde(default)]
     pub unsupported_reasons: Vec<String>,
@@ -628,6 +597,8 @@ pub struct Analysis {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StaticAudit {
     pub verdict: String,
+    /// Effects of calls that aren't inside a condition, a loop, a `try` or a closure for another command.
+    /// An earlier `return` or error can still keep one from happening.
     pub must_effects: Vec<EffectEntry>,
     pub may_effects: Vec<EffectEntry>,
     #[serde(default)]
@@ -697,34 +668,6 @@ pub struct ConstFunction {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct PartialEval {
-    pub bindings: serde_json::Map<String, serde_json::Value>,
-    pub pruned_branches: usize,
-    pub folded_const_calls: usize,
-    pub verdict: String,
-    pub concrete_calls: Vec<ConcreteCall>,
-    pub concrete_reads: Vec<String>,
-    pub concrete_writes: Vec<String>,
-    pub concrete_mise_tasks: Vec<String>,
-    pub concrete_tools: BTreeMap<String, String>,
-    pub concrete_env: BTreeMap<String, serde_json::Value>,
-    pub residual_script: String,
-    pub residual_parses: bool,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ConcreteCall {
-    pub phase: String,
-    pub kind: EffectKind,
-    pub authority: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub escaped: bool,
-    pub guard: Option<String>,
-    pub line: usize,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlanDiagnostic {
     pub level: String,
     pub code: String,
@@ -745,7 +688,6 @@ pub(crate) struct MiseHeader {
 /// Parsed program state held over a single `EngineState` / `StateWorkingSet`.
 pub(crate) struct ParsedProgram<'a> {
     pub working_set: StateWorkingSet<'a>,
-    pub usage_id: VarId,
     pub mise_id: VarId,
     pub nus_mise_id: Option<VarId>,
     /// The line before the script, which `root_block` doesn't have.
@@ -1002,13 +944,11 @@ fn parse_program_inner<'a>(
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let _ = working_set.files.push(abs, Span::unknown());
     }
-    let (usage_id, mise_id) = if bind_host_records {
-        (
-            host_record(&mut working_set, "usage"),
-            host_record(&mut working_set, "mise"),
-        )
+    let mise_id = if bind_host_records {
+        host_record(&mut working_set, "usage");
+        host_record(&mut working_set, "mise")
     } else {
-        (VarId::new(usize::MAX), VarId::new(usize::MAX))
+        VarId::new(usize::MAX)
     };
     let first_offset = working_set.next_span_start();
     let (prelude_block, prelude_end) = if has_synthetic_prelude {
@@ -1060,7 +1000,6 @@ fn parse_program_inner<'a>(
 
     ParsedProgram {
         working_set,
-        usage_id,
         mise_id,
         nus_mise_id,
         prelude_block,
@@ -1087,7 +1026,6 @@ pub struct StaticScriptCheck<'a> {
     pub file: Option<&'a Path>,
     pub nu_lib_dirs: &'a [PathBuf],
     pub catalog: &'a EffectCatalog,
-    pub has_synthetic_prelude: bool,
     pub check_closed_usage: bool,
     pub extra_usage: &'a crate::UsageCheckFields,
     pub output_handlers: Vec<Option<String>>,
@@ -1113,19 +1051,13 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
         syntax_engine = build_syntax_engine(req.file, req.nu_lib_dirs);
         prog = parse(&syntax_engine, req);
     }
-    let syntax_errors = check_program_syntax(
-        &prog,
-        req.has_synthetic_prelude,
-        req.check_closed_usage,
-        req.extra_usage,
-    );
+    let syntax_errors = check_program_syntax(&prog, req.check_closed_usage, req.extra_usage);
     let error_diagnostics =
         errors::check_program_errors_with_header(&prog, req.header_source, req.catalog, req.file);
     let mut handler_exits = Vec::with_capacity(req.output_handlers.len());
     if prog.working_set.parse_errors.is_empty() {
-        let has_prelude = req.has_synthetic_prelude || req.parse_source != req.header_source;
         for handler in &req.output_handlers {
-            let exits = outputs::collect_from_program(&prog, handler.as_deref(), has_prelude);
+            let exits = outputs::collect_from_program(&prog, handler.as_deref());
             handler_exits.push((handler.clone(), exits));
         }
     }
@@ -1138,7 +1070,6 @@ pub fn analyze_script_static(req: &StaticScriptCheck<'_>) -> StaticScriptAnalysi
 
 fn check_program_syntax(
     prog: &ParsedProgram<'_>,
-    has_synthetic_prelude: bool,
     check_closed_usage: bool,
     extra_usage: &crate::UsageCheckFields,
 ) -> Vec<crate::ScriptCheckError> {
@@ -1212,7 +1143,7 @@ fn check_program_syntax(
         }
     }
 
-    if !has_synthetic_prelude || !check_closed_usage {
+    if !check_closed_usage {
         return errors;
     }
 
@@ -1227,37 +1158,33 @@ fn check_program_syntax(
     };
 
     let mut usage_binding: Option<(VarId, Type)> = None;
-    let mut user_pipelines = Vec::new();
     let prelude = prog.prelude_block.iter().flat_map(|block| &block.pipelines);
-    for pipe in prelude.chain(&effective_block.pipelines) {
-        let first_span = pipe.elements.first().map(|e| e.expr.span);
-        let is_preamble =
-            first_span.is_some_and(|s| s.start >= prog.base_offset && s.end <= content_start);
-        if is_preamble {
-            continue;
-        }
-        if first_span.is_some_and(|s| prog.line_of(s) == 1) {
-            for elem in &pipe.elements {
-                if let Expr::Call(call) = &elem.expr.expr
-                    && working_set.get_decl(call.decl_id).name() == "let"
-                    && let Some(lhs) = call.positional_iter().next()
-                    && let Some(vid) = lhs.as_var()
-                    && working_set.get_span_contents(lhs.span) == b"usage"
-                {
-                    let ty = working_set.get_variable(vid).ty.clone();
-                    if matches!(ty, Type::Record(_)) {
-                        usage_binding = Some((vid, ty));
-                    }
-                }
+    for elem in prelude.flat_map(|pipe| &pipe.elements) {
+        if let Expr::Call(call) = &elem.expr.expr
+            && working_set.get_decl(call.decl_id).name() == "let"
+            && let Some(lhs) = call.positional_iter().next()
+            && let Some(vid) = lhs.as_var()
+            && working_set.get_span_contents(lhs.span) == b"usage"
+        {
+            let ty = working_set.get_variable(vid).ty.clone();
+            if matches!(ty, Type::Record(_)) {
+                usage_binding = Some((vid, ty));
             }
-        } else {
-            user_pipelines.push(pipe.clone());
         }
     }
 
     if let Some((usage_vid, usage_ty)) = usage_binding {
         let mut user_block = Block::new();
-        user_block.pipelines = user_pipelines;
+        user_block.pipelines = effective_block
+            .pipelines
+            .iter()
+            .filter(|pipe| {
+                pipe.elements
+                    .first()
+                    .is_none_or(|first| first.expr.span.end > content_start)
+            })
+            .cloned()
+            .collect();
         let mut reads = crate::check::handler_reads(working_set, &user_block, usage_vid);
 
         if let Some(main_id) = working_set.find_decl(b"main") {
@@ -1339,7 +1266,7 @@ fn find_prelude_nus_mise_var(
     None
 }
 
-/// Run the full Phase A static audit + Phase B partial evaluation, tri-state `Analysis`, and residualization on a script.
+/// Audit a script, and say what the host still has to supply for it.
 pub fn plan_script(input: &PlanInput) -> PlanReport {
     let engine_state = build_engine(input.file.as_deref(), &input.nu_lib_dirs);
     let header_source = input.header_source.as_deref().unwrap_or(&input.source);
@@ -1353,7 +1280,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         program.entrypoint_decl = program
             .working_set
             .find_decl(handler.as_bytes())
-            .filter(|id| program.local_decls.contains(id) && !program.is_prelude_decl(*id));
+            .filter(|id| program.local_decls.contains(id));
         program.entrypoint_name = handler.clone();
     }
     let workspace_root = input
@@ -1377,21 +1304,15 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         ),
     };
 
-    let (
-        mut static_audit,
-        pure_decls,
-        mut diagnostics,
-        static_unsupported,
-        static_reads_top_level_in,
-    ) = analyze::analyze_static(
-        &program,
-        &input.catalog,
-        &input.declared_tools,
-        &workspace_root,
-        &input.nu_lib_dirs,
-        &input.callee_sources,
-        declared_input.is_some(),
-    );
+    let (mut static_audit, mut diagnostics, static_unsupported, reads_top_level_in) =
+        analyze::analyze_static(
+            &program,
+            &input.catalog,
+            &input.declared_tools,
+            &workspace_root,
+            &input.nu_lib_dirs,
+            &input.callee_sources,
+        );
 
     for req in &declared_reqs {
         push_requirement(
@@ -1413,12 +1334,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         let engine = build_syntax_engine(input.file.as_deref(), &input.nu_lib_dirs);
         let file = input.file.as_deref();
         let parsed = parse_program_with_header(&engine, &input.source, header_source, file);
-        syntax_errors = check_program_syntax(
-            &parsed,
-            parsed.has_synthetic_prelude,
-            false,
-            &crate::UsageCheckFields::default(),
-        );
+        syntax_errors = check_program_syntax(&parsed, false, &crate::UsageCheckFields::default());
     }
     let has_syntax_errors = !syntax_errors.is_empty();
     diagnostics.extend(syntax_errors.into_iter().map(|error| PlanDiagnostic {
@@ -1434,78 +1350,46 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         input.file.as_deref(),
     ));
 
-    // Validate supplied `PipelineInput::Present` against the declared `nusage-input` contract
-    // using native Nushell type semantics BEFORE binding it as `Known` in partial evaluation.
+    // Check a supplied input against the declared one with Nushell's own type rules.
     let mut input_unsupported: Vec<String> = Vec::new();
-    let effective_pipeline_input = match &input.pipeline_input {
-        PipelineInput::Absent => PipelineInput::Absent,
-        PipelineInput::Present { value } => match &declared_input {
-            Some(inp) if input.input_validated => PipelineInput::Present {
-                value: value.clone(),
-            },
+    if let PipelineInput::Present { value } = &input.pipeline_input {
+        match &declared_input {
+            Some(_) if input.input_validated => {}
+            Some(inp) if inp.schema.is_some() => input_unsupported.push(format!(
+                "pipeline input `{}` declares a JSON Schema that was not validated",
+                inp.name
+            )),
             Some(inp) => {
-                if inp.schema.is_some() {
-                    input_unsupported.push(format!(
-                        "pipeline input `{}` declares a JSON Schema that was not validated before partial evaluation",
-                        inp.name
-                    ));
-                    PipelineInput::Absent
-                } else if let Some(ty_str) = declared_input_type_str(inp) {
-                    match check_pipeline_input_type(value, &ty_str) {
-                        InputTypeCheck::Valid => PipelineInput::Present {
-                            value: value.clone(),
-                        },
-                        InputTypeCheck::Mismatch { expected, actual } => {
-                            let msg = format!(
-                                "invalid pipeline input `{}`: expected `{expected}`, got `{actual}`",
-                                inp.name
-                            );
-                            diagnostics.push(PlanDiagnostic {
-                                level: "error".into(),
-                                code: "invalid_pipeline_input".into(),
-                                message: msg.clone(),
-                                line: inp.line,
-                            });
-                            input_unsupported.push(msg);
-                            PipelineInput::Absent
-                        }
-                        InputTypeCheck::Unprovable(reason) => {
-                            input_unsupported.push(reason);
-                            PipelineInput::Absent
-                        }
+                match declared_input_type_str(inp).map(|ty| check_pipeline_input_type(value, &ty)) {
+                    Some(InputTypeCheck::Valid) => {}
+                    Some(InputTypeCheck::Mismatch { expected, actual }) => {
+                        let msg = format!(
+                            "invalid pipeline input `{}`: expected `{expected}`, got `{actual}`",
+                            inp.name
+                        );
+                        diagnostics.push(PlanDiagnostic {
+                            level: "error".into(),
+                            code: "invalid_pipeline_input".into(),
+                            message: msg.clone(),
+                            line: inp.line,
+                        });
+                        input_unsupported.push(msg);
                     }
-                } else {
-                    input_unsupported.push(format!(
+                    Some(InputTypeCheck::Unprovable(reason)) => input_unsupported.push(reason),
+                    None => input_unsupported.push(format!(
                         "pipeline input `{}` type could not be proven statically",
                         inp.name
-                    ));
-                    PipelineInput::Absent
+                    )),
                 }
             }
-            None => {
-                // Never bind undeclared stdin as a known pure input.
-                input_unsupported.push(
-                    "pipeline input was supplied but script declares no `nusage-input`".into(),
-                );
-                PipelineInput::Absent
-            }
-        },
-    };
+            None => input_unsupported
+                .push("pipeline input was supplied but script declares no `nusage-input`".into()),
+        }
+    }
 
     let mise = input.context.as_ref().and_then(|ctx| ctx.binding.as_ref());
-    let peval_out = residualize::partial_eval(
-        &program,
-        &pure_decls,
-        input,
-        &effective_pipeline_input,
-        &workspace_root,
-        declared_input.as_ref(),
-    );
-    let partial_eval = peval_out.partial_eval;
-    let known_output = peval_out.known_output;
-    diagnostics.extend(peval_out.diagnostics);
 
-    // Collect blocking unsupported reasons across host wrapper, input validation, static audit, and partial eval.
+    // Collect blocking unsupported reasons across host wrapper, input validation and static audit.
     let mut unsupported_reasons: Vec<String> = Vec::new();
     let mut push_unsupported = |reason: String| {
         if !reason.is_empty() && !unsupported_reasons.contains(&reason) {
@@ -1530,29 +1414,22 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
     for r in input_unsupported {
         push_unsupported(r);
     }
-    let has_static_unsupported = !static_unsupported.is_empty();
     for r in static_unsupported {
         push_unsupported(r);
     }
-    for r in peval_out.unsupported_reasons {
-        push_unsupported(r);
+    // What a command does and needs has to be known before a script can count as closed.
+    let unknown: BTreeSet<&str> = static_audit
+        .must_effects
+        .iter()
+        .chain(&static_audit.may_effects)
+        .filter(|effect| effect.kind == EffectKind::Unknown)
+        // These have a reason of their own.
+        .filter(|effect| !matches!(effect.authority.as_str(), "nu:dynamic" | "nu:run"))
+        .map(|effect| effect.command.as_str())
+        .collect();
+    for command in unknown {
+        push_unsupported(format!("the effects of `{command}` are unknown"));
     }
-
-    if !partial_eval.residual_parses {
-        let detail = peval_out
-            .residual_parse_error
-            .unwrap_or_else(|| "emitted residual Nushell script failed parse validation".into());
-        diagnostics.push(PlanDiagnostic {
-            level: "error".into(),
-            code: "residual_parse_error".into(),
-            message: format!("Emitted residual Nushell script failed parse check: {detail}"),
-            line: 0,
-        });
-        push_unsupported(format!(
-            "emitted residual Nushell script does not parse: {detail}"
-        ));
-    }
-
     // Build set of provided capabilities from `input.capabilities` + `input.context.capabilities`.
     let mut provided_caps: BTreeSet<String> = input.capabilities.iter().cloned().collect();
     let mut secrets = nusage_spec::TaskSecrets::default();
@@ -1567,37 +1444,20 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         }
     }
     let is_satisfied = |req: &RequirementEntry| -> bool {
+        // A script that reads `$mise` needs its value, not only a task.
+        if req.source.as_deref() == Some("mise_binding") {
+            return mise.is_some();
+        }
         provided_caps.contains(&req.capability)
             || req.variables().any(|name| {
                 input.vars.contains_key(name) || provided_caps.contains(&format!("env:{name}"))
             })
     };
 
-    // Collect unsatisfied requirements (stillRequires) from live Phase B execution.
     let mut still_requires: Vec<RequirementEntry> = Vec::new();
-    if let Some(req) = peval_out.missing_mise {
-        push_requirement(&mut still_requires, req);
-    }
     for req in &input.external_requirements {
         if !is_satisfied(req) {
             push_requirement(&mut still_requires, req.clone());
-        }
-    }
-    for req in &declared_reqs {
-        let entry = RequirementEntry {
-            capability: req.capability.clone(),
-            env: req.env.clone(),
-            source: Some("nusage-require".into()),
-            detail: req.help.clone(),
-            line: req.line,
-        };
-        if !is_satisfied(&entry) {
-            push_requirement(&mut still_requires, entry);
-        }
-    }
-    for req in peval_out.missing_requirements {
-        if !is_satisfied(&req) {
-            push_requirement(&mut still_requires, req);
         }
     }
     // Check declared `nusage-input` requirement vs explicit `PipelineInput::Absent`.
@@ -1620,7 +1480,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         );
     }
     // Undeclared `$in` read is NEVER silently treated as a declared input.
-    if static_reads_top_level_in && declared_input.is_none() {
+    if reads_top_level_in && declared_input.is_none() {
         push_requirement(
             &mut static_audit.requirements,
             RequirementEntry {
@@ -1632,44 +1492,9 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             },
         );
     }
-    if peval_out.reads_top_level_in && declared_input.is_none() {
-        let entry = RequirementEntry {
-            capability: "stdin:undeclared".into(),
-            env: None,
-            source: Some("undeclared_in".into()),
-            detail: Some("script reads `$in` without declaring `nusage-input`".into()),
-            line: peval_out.top_level_in_line.unwrap_or(1),
-        };
-        if !is_satisfied(&entry) {
-            push_requirement(&mut still_requires, entry);
-        }
-    }
-    // Live CLI invocations: attach any `nusage-require` declarations from the catalog.
-    for call in &partial_eval.concrete_calls {
-        let head = call
-            .command
-            .split_whitespace()
-            .next()
-            .unwrap_or(&call.command)
-            .trim_start_matches('^');
-        let mut full_args: Vec<String> = call
-            .command
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_string)
-            .collect();
-        full_args.extend(call.args.iter().cloned());
-        for req in input.catalog.resolve_requirements(head, &full_args) {
-            let entry = RequirementEntry {
-                capability: req.capability,
-                env: req.env,
-                source: Some(format!("command:{}", call.command)),
-                detail: req.help,
-                line: call.line,
-            };
-            if !is_satisfied(&entry) {
-                push_requirement(&mut still_requires, entry);
-            }
+    for req in &static_audit.requirements {
+        if !is_satisfied(req) {
+            push_requirement(&mut still_requires, req.clone());
         }
     }
 
@@ -1686,33 +1511,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         });
     }
 
-    // Collect remaining concrete effects and unknown-effect flag (orthogonal to requirements!).
-    let mut remaining_effects: Vec<EffectSummary> = Vec::new();
-    let mut has_unknown_effect = false;
-    for call in &partial_eval.concrete_calls {
-        match call.kind {
-            EffectKind::Pure => {}
-            EffectKind::Unknown => {
-                has_unknown_effect = true;
-            }
-            other => {
-                remaining_effects.push(EffectSummary {
-                    operation: format!("{}:{}:{}", other.as_str(), call.authority, call.command),
-                    kind: other,
-                    authority: call.authority.clone(),
-                    command: call.command.clone(),
-                    line: call.line,
-                });
-            }
-        }
-    }
-
-    // Emit blocking `unsupported_analysis` diagnostics for every unsupported reason (skipping the
-    // residual parse reason when `residual_parse_error` was already recorded).
     for reason in &unsupported_reasons {
-        if reason.starts_with("emitted residual Nushell script does not parse:") {
-            continue;
-        }
         diagnostics.push(PlanDiagnostic {
             level: "error".into(),
             code: "unsupported_analysis".into(),
@@ -1729,12 +1528,16 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         AnalysisKind::Closed
     };
 
-    let effect_status = if has_unknown_effect {
+    let effect_kinds = || {
+        let audit = &static_audit;
+        let effects = audit.must_effects.iter().chain(&audit.may_effects);
+        effects.map(|effect| effect.kind)
+    };
+    let effect_status = if effect_kinds().any(|kind| kind == EffectKind::Unknown) {
         EffectStatus::Unknown
-    } else if !remaining_effects.is_empty() {
+    } else if effect_kinds().any(|kind| kind != EffectKind::Pure) {
         EffectStatus::Effectful
     } else if kind == AnalysisKind::Unsupported {
-        // Unsupported analysis cannot prove the computation effect-free.
         EffectStatus::Unknown
     } else {
         EffectStatus::EffectFree
@@ -1758,13 +1561,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         }
     }
 
-    let mut partial_eval = partial_eval;
-    if effect_status == EffectStatus::Unknown && partial_eval.verdict == "pure" {
-        partial_eval.verdict = "unknown".into();
-    }
-    if ((input.file.is_none() && effect_status == EffectStatus::Unknown) || has_static_unsupported)
-        && static_audit.verdict == "pure"
-    {
+    if effect_status == EffectStatus::Unknown && static_audit.verdict == "pure" {
         static_audit.verdict = "unknown".into();
     }
 
@@ -1852,14 +1649,11 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             effect_status,
             pure,
             still_requires,
-            remaining_effects,
             unsupported_reasons,
         },
         static_audit,
-        partial_eval,
         diagnostics,
         content_digest: None,
-        known_output,
     };
     report.refresh_content_digest();
     report
@@ -2064,7 +1858,6 @@ mod input_type_tests {
             file: Some(Path::new("/tmp/shared-check.nu")),
             nu_lib_dirs: &[],
             catalog: &catalog,
-            has_synthetic_prelude: true,
             check_closed_usage: true,
             extra_usage: &crate::UsageCheckFields::default(),
             output_handlers: vec![None],

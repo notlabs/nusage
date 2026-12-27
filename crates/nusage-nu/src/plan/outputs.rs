@@ -62,14 +62,12 @@ pub fn collect_exit_returns(
     if !prog.working_set.parse_errors.is_empty() {
         return Vec::new();
     }
-    let has_prelude = parse_source != header_source;
-    collect_from_program(&prog, handler, has_prelude)
+    collect_from_program(&prog, handler)
 }
 
 pub(crate) fn collect_from_program(
     prog: &ParsedProgram<'_>,
     handler: Option<&str>,
-    has_prelude: bool,
 ) -> Vec<ExitReturn> {
     let target_block: Option<Block> = if let Some(name) = handler.filter(|h| *h != "main") {
         prog.working_set
@@ -96,11 +94,11 @@ pub(crate) fn collect_from_program(
 
     if let Some(block) = target_block {
         collector.loosen_assigned(&block);
-        collector.walk_block(&block, false, false, true);
+        collector.walk_block(&block, false, true);
     } else {
         let root = (*prog.root_block).clone();
         collector.loosen_assigned(&root);
-        collector.walk_block(&root, true, has_prelude, true);
+        collector.walk_block(&root, true, true);
     }
 
     collector.exits
@@ -172,15 +170,9 @@ impl Collector<'_> {
         found.into_iter().reduce(|a, b| a || b)
     }
 
-    fn walk_block(
-        &mut self,
-        block: &Block,
-        skip_preamble: bool,
-        skip_line_one: bool,
-        is_tail: bool,
-    ) -> bool {
+    fn walk_block(&mut self, block: &Block, skip_preamble: bool, is_tail: bool) -> bool {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let after_preamble: Vec<_> = block
+        let pipelines: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
@@ -191,23 +183,14 @@ impl Collector<'_> {
             })
             .collect();
         if skip_preamble
-            && after_preamble.len() == 1
-            && after_preamble[0].elements.len() == 1
-            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let [only] = pipelines.as_slice()
+            && let [elem] = only.elements.as_slice()
+            && let Expr::Collect(_, inner) = &elem.expr.expr
             && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
         {
             let inner_blk = self.prog.working_set.get_block(bid).clone();
-            return self.walk_block(&inner_blk, true, skip_line_one, is_tail);
+            return self.walk_block(&inner_blk, true, is_tail);
         }
-        let pipelines: Vec<_> = after_preamble
-            .into_iter()
-            .filter(|p| {
-                let Some(first) = p.elements.first() else {
-                    return false;
-                };
-                !(skip_line_one && self.prog.line_of(first.expr.span) == 1)
-            })
-            .collect();
 
         if pipelines.is_empty() {
             if is_tail {
@@ -434,7 +417,7 @@ impl Collector<'_> {
                                 && blk.signature.optional_positional.is_empty()
                             {
                                 let saved = self.consts.clone();
-                                self.walk_block(&blk, false, false, true);
+                                self.walk_block(&blk, false, true);
                                 self.consts = saved;
                                 return false;
                             }
@@ -493,7 +476,7 @@ impl Collector<'_> {
             Expr::Subexpression(bid) | Expr::Block(bid) | Expr::RowCondition(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 let saved = self.consts.clone();
-                let term = self.walk_block(&blk, false, false, is_tail);
+                let term = self.walk_block(&blk, false, is_tail);
                 self.consts = saved;
                 term
             }
@@ -537,11 +520,11 @@ impl Collector<'_> {
             Expr::Collect(_, inner) => self.walk_branch_expr(inner, is_tail),
             Expr::Block(bid) | Expr::Subexpression(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
-                self.walk_block(&blk, false, false, is_tail)
+                self.walk_block(&blk, false, is_tail)
             }
             Expr::Closure(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
-                self.walk_block(&blk, false, false, is_tail)
+                self.walk_block(&blk, false, is_tail)
             }
             _ => self.walk_expr(expr, is_tail),
         }
@@ -583,7 +566,7 @@ impl Collector<'_> {
             Expr::Block(bid) | Expr::Subexpression(bid) | Expr::RowCondition(bid) => {
                 let blk = self.prog.working_set.get_block(*bid).clone();
                 let saved = self.consts.clone();
-                self.walk_block(&blk, false, false, false);
+                self.walk_block(&blk, false, false);
                 self.consts = saved;
             }
             Expr::Closure(_) => {

@@ -303,10 +303,12 @@ fn a_plan_lists_what_called_scripts_require() {
         }
     }
 
-    // A call the plan has ruled out requires nothing.
-    assert_eq!(
-        scripts.still_requires(&["maybe.nu", "--", "--deploy"]),
-        [need("script:./need.nu")]
-    );
-    assert_eq!(scripts.still_requires(&["maybe.nu", "--"]), []);
+    // The report covers every call of a script, so the arguments don't matter.
+    for flags in [&[][..], &["--deploy"]] {
+        assert_eq!(
+            scripts.still_requires(&[&["maybe.nu", "--"], flags].concat()),
+            [need("script:./need.nu")],
+            "{flags:?}"
+        );
+    }
 }

@@ -193,7 +193,7 @@ impl Run for Explain {
     }
 }
 
-/// In-process `nus plan` returning a native structured Nu record (or residual script string with `--residual`).
+/// In-process `nus plan` returning a native structured Nu record.
 #[derive(Clone)]
 pub struct Plan(Declared);
 
@@ -282,21 +282,13 @@ impl Run for Plan {
             let has_err = report.diagnostics.iter().any(|d| d.level == "error");
             let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
             let is_unsupported = report.analysis.kind == crate::AnalysisKind::Unsupported;
-            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown
-                || report.partial_eval.verdict == "unknown";
-            let unparseable = !report.partial_eval.residual_parses;
-            if has_err || has_undeclared || is_unsupported || is_unknown || unparseable {
+            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown;
+            if has_err || has_undeclared || is_unsupported || is_unknown {
                 return Err(err_at(
-                    "strict plan check failed (error diagnostics, undeclared tools, unsupported/unknown analysis, or unparseable residual)",
+                    "strict plan check failed (error diagnostics, undeclared tools, or unsupported/unknown analysis)",
                     span,
                 ));
             }
-        }
-        if args.has_flag("residual") {
-            return Ok(PipelineData::value(
-                Value::string(report.partial_eval.residual_script, span),
-                None,
-            ));
         }
         let json = serde_json::to_value(&report).map_err(|e| err_at(e.to_string(), span))?;
         Ok(PipelineData::value(value::from_json(json, span), None))

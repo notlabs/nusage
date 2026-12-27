@@ -23,7 +23,7 @@ Read the note for the part you are changing.
 | How a subcommand finds its code | [[Dispatch]] | A command parses, exits 0 and does nothing |
 | What the CLI, generated commands and editors share | [[Representations]] | An editor rejects a flag the program accepts |
 | Choices, completions and lookups | [[Providers]] | A valid value is refused, or an invalid one is accepted |
-| The planner, or what a plan replays | [[partial evaluation]] | The replay succeeds where the script fails |
+| What `nus plan` reports | [[Plans]] | Someone approves a script without seeing all it does |
 | Errors, requirements and exit codes | [[expected failures]] | A broken program looks like bad user input |
 | Mise tasks and their results | [[Mise]] | A failed task is reported as malformed YAML |
 | `nus observe` and cancellation | [[Execution]] | A stuck reader keeps a cancelled job running |
@@ -33,7 +33,7 @@ Read the note for the part you are changing.
 [Dispatch]: references/dispatch.md "What stays the same when a handler moves?"
 [Representations]: references/representations.md "What belongs in the shared representation?"
 [Providers]: references/providers.md "When does an answer require running code?"
-[partial evaluation]: <references/partial evaluation.md> "When can a known result replace its computation?"
+[Plans]: references/plans.md "What does a closed plan promise?"
 [expected failures]: <references/expected failures.md> "Did the checker fail or did the check fail?"
 [Mise]: references/mise.md "Who owns the run?"
 [Execution]: references/execution.md "What changes just because someone is watching?"

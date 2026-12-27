@@ -833,32 +833,6 @@ pub(crate) fn select_contract_from_args(
     command.select_contract_from_flags(flags)
 }
 
-/// Validate a concrete folded return value (from Phase B partial evaluation or constant literal) against a command's declared output contract and `#NUSAGE nusage-error` variants.
-pub(crate) fn check_known_output(
-    command: &Command,
-    contract: Option<&OutputContract>,
-    value: &Value,
-    line: usize,
-) -> Vec<PlanDiagnostic> {
-    if command.has_errors() {
-        let allowed = contract.map(std::slice::from_ref).unwrap_or(&[]);
-        let ok_has_untyped = contract.is_none_or(|c| c.ty.is_none() && c.schema.is_none());
-        return check_concrete_result_value(command, allowed, ok_has_untyped, value, line);
-    }
-    let Some(contract) = contract else {
-        return Vec::new();
-    };
-    match check_concrete_value_against_contract(value, contract) {
-        Ok(()) => Vec::new(),
-        Err((code, message)) => vec![PlanDiagnostic {
-            level: "error".into(),
-            code: code.into(),
-            message,
-            line,
-        }],
-    }
-}
-
 /// Validate statically collected entrypoint exit returns (`nus check`, `nus lsp`, `nus plan`) against a command's declared output contract(s) and `#NUSAGE nusage-error` variants.
 pub(crate) fn check_static_outputs(
     command: &Command,

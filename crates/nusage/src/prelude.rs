@@ -556,7 +556,6 @@ fn analyze_with_cache_in_env_and_host(
             file: Some(script),
             nu_lib_dirs: &nu_lib_dirs,
             catalog: &error_catalog,
-            has_synthetic_prelude: true,
             check_closed_usage,
             extra_usage: &usage_check_fields,
             output_handlers,
