@@ -129,7 +129,10 @@ fn check_reports_what_nushell_would_change() {
         "vcs push --sign key origin",
         "vcs push origin \"--\" main",
         "vcs push --port \"a 'b'\" 'a \"b\"' r#'a \"b\"'# `a b` $\"it's\"",
-        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob)",
+        "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\"]",
+        "let dir = 'a'; vcs push --port=$\"it's \\\"($dir | str replace \"a\" \"b\")\\\"\"",
+        "vcs push --port=$'a \"b\"'",
+        "vcs push --port=r#'a \"b\"'#",
         "vcs push origin -f # -- not a word of the call",
     ] {
         let out = check_with(&module, &dir, call);
@@ -192,7 +195,7 @@ fn check_reports_what_nushell_would_change() {
             "vcs push origin dir/`a b`/*.md",
             "write `(\"dir/a b/*.md\" | into glob)`",
         ),
-        ("vcs push ...[a~/'b c' ~/'b c']", "write `\"a~/b c\"`"),
+        ("vcs push a~/'b c'", "write `\"a~/b c\"`"),
         (
             "vcs push --port fix:\"a (1 + 1)\" origin",
             "`vcs push` gets the quotes inside `fix:\"a (1 + 1)\"` as they are written; write `\"fix:a (1 + 1)\"`",
@@ -200,6 +203,27 @@ fn check_reports_what_nushell_would_change() {
         (
             "let dir = 'a'; vcs push x($dir)\"b c\"",
             "write `$\"x($dir)b c\"`",
+        ),
+        (
+            "vcs push \"a b\"/*.md",
+            "gets the quotes inside `\"a b\"/*.md` as they are written; write `(\"a b/*.md\" | into glob)`",
+        ),
+        ("vcs push \"v\"1.0", "write `\"v1.0\"`"),
+        ("vcs push ...[a \"v\"/*]", "write `(\"v/*\" | into glob)`"),
+        ("vcs push 'v'(1 + 1)", "write `$\"v(1 + 1)\"`"),
+        ("vcs push --port `a b`/c", "write `\"a b/c\"`"),
+        (
+            "let dir = 'a'; vcs push --port=($dir)\": b\"",
+            "write `$\"($dir): b\"`",
+        ),
+        (
+            "let dir = 'a'; vcs push --port=$\"($dir)\"/\"a b\"",
+            "write `$\"($dir)/a b\"`",
+        ),
+        ("vcs push refs/\"*\"", "write `(\"refs/*\" | into glob)`"),
+        (
+            "let dir = 'a'; vcs push ($dir)/\"a b\"/*.md",
+            "write `($\"($dir)/\\\"a b\\\"/*.md\")` to pass it as it is",
         ),
         ("vcs push ~/'b c'", "write `$\"($nu.home-dir)/b c\"`"),
         (
