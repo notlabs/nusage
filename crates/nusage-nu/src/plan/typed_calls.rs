@@ -247,6 +247,7 @@ fn words(value: &Expression) -> Vec<&Expression> {
 }
 
 /// A pattern in an interpolated operand, `$"($dir)/*.md"`: one word to `^git`, and to Nushell a glob that a command's parameter gets expanded.
+/// `^git` expands one without quotes as well, unless code comes first.
 fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str, String)> {
     let decl = prog.working_set.get_decl(call.decl_id);
     if declared(decl, "arg", "double_dash=preserve").is_empty() {
@@ -262,14 +263,18 @@ fn interpolated_pattern(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'stat
         let (Argument::Positional(value) | Argument::Spread(value)) = arg else {
             return None;
         };
-        let value = words(value).into_iter().find(pattern)?;
-        let word = Word::new(prog, value)?;
-        // `^git` too leaves the quotes in the words of a list.
-        let text = match arg {
-            Argument::Spread(_) => Some(quoted(word.parts)),
-            _ => rewritten(prog, value),
-        };
-        Some((value, text))
+        words(value).into_iter().filter(pattern).find_map(|value| {
+            let word = Word::new(prog, value)?;
+            // `^git` too leaves the quotes in the words of a list.
+            if matches!(arg, Argument::Spread(_)) {
+                return Some((value, Some(quoted(word.parts))));
+            }
+            // It expands the pattern too in `docs/($name)-*.md`, and not in `($dir)/*.md`.
+            match word.external(prog, "") {
+                Some((_, true)) => None,
+                _ => Some((value, rewritten(prog, value))),
+            }
+        })
     })?;
     let advice = text.map_or(QUOTE_ALL.to_string(), |text| {
         format!("write `({text})` to pass it as it is")
@@ -365,6 +370,7 @@ fn quotes_inside(prog: &ParsedProgram<'_>, call: &Call) -> Option<(&'static str,
             let Some(meant) = word.external(prog, before) else {
                 return Some((value, QUOTE_ALL.to_string()));
             };
+            let (meant, _) = meant;
             if interpolation(&word.parts) == interpolation(&meant) {
                 return None;
             }
@@ -453,8 +459,8 @@ impl Word {
         }
     }
 
-    /// What Nushell makes of it for an external command, where `before` is written directly before it, or nothing when that is an error.
-    fn external(&self, prog: &ParsedProgram<'_>, before: &str) -> Option<Vec<Part>> {
+    /// What Nushell makes of it for an external command, where `before` is written directly before it, and whether it expands a pattern there, or nothing when that is an error.
+    fn external(&self, prog: &ParsedProgram<'_>, before: &str) -> Option<(Vec<Part>, bool)> {
         let mut ws = StateWorkingSet::new(prog.working_set.permanent_state);
         let call = format!("^x {before}{}", self.text);
         let block = nu_parser::parse(&mut ws, None, call.as_bytes(), false);
@@ -498,7 +504,11 @@ impl Word {
                 *text = text.replace(&Self::number(index), code);
             }
         }
-        Some(parts)
+        let expands = matches!(
+            value.expr,
+            Expr::GlobPattern(_, false) | Expr::GlobInterpolation(_, false)
+        );
+        Some((parts, expands))
     }
 }
 
@@ -525,7 +535,7 @@ fn rewritten(prog: &ParsedProgram<'_>, value: &Expression) -> Option<String> {
     if word.is_quoted() {
         return Some(prog.span_text(value.span));
     }
-    word.external(prog, "").map(quoted)
+    word.external(prog, "").map(|(parts, _)| quoted(parts))
 }
 
 fn quoted(mut parts: Vec<Part>) -> String {

@@ -132,6 +132,8 @@ fn check_reports_what_nushell_would_change() {
         "let dir = 'a'; vcs push ($dir)/\"b\" (\"a *.md\" | into glob) x=$\"y z\" ...[a\"b c\" \"a\"\"b\"]",
         "let dir = 'a'; vcs push --port=$\"it's \\\"($dir | str replace \"a\" \"b\")\\\"\"",
         "vcs push --port=$'a \"b\"'",
+        // `^vcs` expands the pattern too.
+        "let dir = 'a'; vcs push b/($dir)-*.md ~/($dir)/*.md",
         // The only quotes are in the code.
         "'a' | each { vcs push --port b($in | str replace \"a\" \"b\") c/($in | str join \",\") }",
         "'a' | each { vcs push --port ($in)\" b\" }",
@@ -174,10 +176,6 @@ fn check_reports_what_nushell_would_change() {
         (
             "vcs push ...[a ...[$\"($env.PWD)/*\"]]",
             "Nushell expands the pattern in `$\"($env.PWD)/*\"` for `vcs push`",
-        ),
-        (
-            "let dir = 'a'; vcs push ~/($dir)/*.md",
-            "write `($\"($nu.home-dir)/($dir)/*.md\")` to pass it as it is",
         ),
         (
             "vcs push --port `~/a b` origin",
