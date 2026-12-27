@@ -693,11 +693,14 @@ cmd "pipe" {
     }
 }
 "#;
-        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
-        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("demo.usage.kdl"), &[], &line_of(src)).unwrap();
+        let found = lift(
+            &mut doc,
+            Path::new("demo.usage.kdl"),
+            &[],
+            &crate::lines::line_of(src),
+        )
+        .unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
         assert!(!rest.contains(ENCODE), "{rest}");
@@ -793,7 +796,7 @@ cmd "pipe" {
             ),
             (r#"nusage-input "a"; nusage-input "b""#, "more than once"),
         ] {
-            let line_of = |offset: usize| src[..offset.min(src.len())].matches('\n').count() + 1;
+            let line_of = crate::lines::line_of(src);
             let mut doc: KdlDocument = src.parse().unwrap();
             let err = lift(&mut doc, Path::new("spec.kdl"), &[], &line_of).unwrap_err();
             assert!(err.to_string().contains(expected), "{src}: {err}");

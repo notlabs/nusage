@@ -269,7 +269,7 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandErrors, Diagno
             .then(|| first_arg(node))
             .flatten()
     });
-    let line_of = |offset: usize| kdl[..offset.min(kdl.len())].matches('\n').count() + 1;
+    let line_of = crate::lines::line_of(kdl);
     let mut raw = CommandErrors::new();
     let base_dir = file.parent().unwrap_or(Path::new("."));
     lift_nodes(
@@ -1072,11 +1072,14 @@ cmd "grpc" {
     nusage-error "Missing" grpc_status="not_found"
 }
 "#;
-        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
-        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("tool.usage.kdl"), &[], &line_of(src)).unwrap();
+        let found = lift(
+            &mut doc,
+            Path::new("tool.usage.kdl"),
+            &[],
+            &crate::lines::line_of(src),
+        )
+        .unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
 
@@ -1133,11 +1136,14 @@ cmd "get" {
     nusage-error "NotFound" status=404
 }
 "#;
-        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
-        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("api.usage.kdl"), &[], &line_of(src)).unwrap();
+        let found = lift(
+            &mut doc,
+            Path::new("api.usage.kdl"),
+            &[],
+            &crate::lines::line_of(src),
+        )
+        .unwrap();
 
         let health = effective_errors(
             &found,
@@ -1197,7 +1203,7 @@ cmd "get" {
                 "same wire matcher",
             ),
         ] {
-            let line_of = |offset: usize| src[..offset.min(src.len())].matches('\n').count() + 1;
+            let line_of = crate::lines::line_of(src);
             let mut doc: KdlDocument = src.parse().unwrap();
             let err = lift(&mut doc, Path::new("bad.usage.kdl"), &[], &line_of).unwrap_err();
             assert!(err.to_string().contains(why), "{src}: {err}");

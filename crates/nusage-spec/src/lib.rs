@@ -17,6 +17,7 @@ pub mod forward;
 mod header;
 pub mod http;
 pub mod input;
+mod lines;
 mod merge;
 pub mod mise;
 mod overlay;

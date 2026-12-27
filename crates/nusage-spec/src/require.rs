@@ -145,7 +145,7 @@ pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandRequirements, 
             .then(|| first_arg(node))
             .flatten()
     });
-    let line_of = |offset: usize| kdl[..offset.min(kdl.len())].matches('\n').count() + 1;
+    let line_of = crate::lines::line_of(kdl);
     let raw = lift(&mut doc, file, &line_of)?;
     if let Some(bin_name) = bin {
         let mut prefixed = CommandRequirements::new();
@@ -427,11 +427,13 @@ cmd "pr" {
     }
 }
 "#;
-        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
-        }
         let mut doc: KdlDocument = src.parse().unwrap();
-        let found = lift(&mut doc, Path::new("gh.usage.kdl"), &line_of(src)).unwrap();
+        let found = lift(
+            &mut doc,
+            Path::new("gh.usage.kdl"),
+            &crate::lines::line_of(src),
+        )
+        .unwrap();
         let rest = doc.to_string();
         assert!(!rest.contains(NODE), "{rest}");
 
@@ -470,9 +472,6 @@ cmd "pr" {
 
     #[test]
     fn rejects_invalid_require_nodes() {
-        fn line_of(text: &str) -> impl Fn(usize) -> usize + '_ {
-            move |offset: usize| text[..offset.min(text.len())].matches('\n').count() + 1
-        }
         for (src, expected) in [
             (r#"nusage-require"#, "missing capability"),
             (r#"nusage-require "has space""#, "without whitespace"),
@@ -488,7 +487,8 @@ cmd "pr" {
             ),
         ] {
             let mut doc: KdlDocument = src.parse().unwrap();
-            let err = lift(&mut doc, Path::new("spec.kdl"), &line_of(src)).unwrap_err();
+            let err =
+                lift(&mut doc, Path::new("spec.kdl"), &crate::lines::line_of(src)).unwrap_err();
             assert!(err.to_string().contains(expected), "{src}: {err}");
             assert_eq!(err.line, Some(1), "{src}: {err:?}");
         }
