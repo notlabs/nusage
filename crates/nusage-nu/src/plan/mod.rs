@@ -749,6 +749,8 @@ pub(crate) struct ParsedProgram<'a> {
     pub mise_id: VarId,
     pub nus_mise_id: Option<VarId>,
     pub root_block: Arc<Block>,
+    /// Where the modules of the prelude start, which come before `base_offset`.
+    pub first_offset: usize,
     pub base_offset: usize,
     pub preamble_len: usize,
     pub orig_source: String,
@@ -1129,6 +1131,7 @@ fn parse_program_inner<'a>(
     } else {
         (VarId::new(usize::MAX), VarId::new(usize::MAX))
     };
+    let first_offset = working_set.next_span_start();
     if has_synthetic_prelude {
         load_prelude_modules(&mut working_set, preamble, source);
     }
@@ -1209,6 +1212,7 @@ fn parse_program_inner<'a>(
         mise_id,
         nus_mise_id,
         root_block,
+        first_offset,
         base_offset,
         preamble_len,
         orig_source: source.to_string(),

@@ -250,8 +250,9 @@ fn combine_branch_flows(flows: &[&ControlFlow], stmt: String) -> ControlFlow {
 
 #[derive(Clone, Default)]
 struct Names {
-    /// When the variable was declared that each name stands for: see [`EnvScope::tick`].
-    declared: HashMap<String, u64>,
+    /// When a variable of each name was first and last declared: see [`EnvScope::tick`].
+    /// A text that is older than the first one has the name in a block of its own.
+    declared: HashMap<String, (u64, u64)>,
     /// The names in what the current statement has read so far.
     read: BTreeSet<String>,
 }
@@ -280,6 +281,9 @@ struct PevalState {
     pruned_branches: usize,
     folded_const_calls: usize,
     statements: Vec<String>,
+    /// How many statements there were when the last one was the value of what was just evaluated.
+    /// A value that isn't there yet can have the same text as the last statement.
+    emitted_at: Option<usize>,
     /// The variables of the residual after `statements`.
     names: Names,
     diagnostics: Vec<PlanDiagnostic>,
@@ -293,6 +297,17 @@ struct PevalState {
 }
 
 impl PevalState {
+    /// Add a statement that is also the value of what is evaluated.
+    fn emit(&mut self, statement: String) {
+        self.statements.push(statement);
+        self.emitted_at = Some(self.statements.len());
+    }
+
+    /// Whether the value that was just evaluated is the last statement.
+    fn is_emitted(&self) -> bool {
+        self.emitted_at == Some(self.statements.len())
+    }
+
     /// Start a block, and give the names outside it.
     fn enter_block(&mut self) -> Names {
         let outside = self.names.clone();
@@ -303,15 +318,16 @@ impl PevalState {
     /// Take the statements since `start` for a block of their own, whose variables end with it.
     fn split_block(&mut self, start: usize, outside: Names) -> Vec<String> {
         self.names = outside;
+        self.emitted_at = None;
         self.statements.split_off(start)
     }
 
     /// End a block whose statements go in front of the current one, where their variables hide others.
     fn leave_spliced(&mut self, outside: Names) {
-        let hidden = outside
-            .read
-            .iter()
-            .find(|name| self.names.declared.get(*name) != outside.declared.get(*name));
+        let hidden = outside.read.iter().find(|name| {
+            let before = outside.declared.get(*name);
+            before.is_some() && before != self.names.declared.get(*name)
+        });
         if let Some(name) = hidden.cloned() {
             self.push_hidden(&name);
         }
@@ -330,7 +346,11 @@ impl PevalState {
 
     /// From here on the residual has a variable `name`, which hides another one of that name.
     fn declare(&mut self, scope: &EnvScope, name: &str) {
-        self.names.declared.insert(name.to_string(), scope.tick());
+        let now = scope.tick();
+        // Every script has an `$in`.
+        let first = if name == "in" { 0 } else { now };
+        let times = self.names.declared.entry(name.to_string());
+        times.or_insert((first, now)).1 = now;
     }
 
     /// A residual names variables, and has the bodies of helpers, called scripts and blocks that always run without a scope of their own.
@@ -341,7 +361,12 @@ impl PevalState {
         };
         let made = scope.made_at.get(&id).copied().unwrap_or_default();
         let hidden = names_in(text)
-            .find(|name| self.names.declared.get(*name).is_some_and(|at| *at > made))
+            .find(|name| {
+                self.names
+                    .declared
+                    .get(*name)
+                    .is_some_and(|(first, last)| *first <= made && made < *last)
+            })
             .map(str::to_string);
         if let Some(name) = hidden {
             self.push_hidden(&name);
@@ -802,6 +827,9 @@ fn eval_def_body(
     );
     state.may_exit_guard = prev_may_exit;
     let open_return = std::mem::replace(&mut state.open_return, prev_open_return);
+    if entry {
+        state.open_return |= open_return;
+    }
     let (val, emitted) = match std::mem::take(&mut state.flow) {
         ControlFlow::Next => (val, emitted),
         ControlFlow::Return(rv) => (rv, false),
@@ -814,7 +842,7 @@ fn eval_def_body(
             }
             let wrapped = format!("do {{ {stmt} }}");
             if emit_stmt {
-                state.statements.push(wrapped.clone());
+                state.emit(wrapped.clone());
             }
             (AbsVal::Unknown(Some(wrapped)), emit_stmt)
         }
@@ -835,7 +863,7 @@ fn eval_def_body(
     // The body goes where the call is, and a `return` there would end the caller.
     if open_return && !entry {
         let mut body = state.split_block(start, outside);
-        if !emitted && body.last() != Some(&val.to_nu_expr()) {
+        if !emitted {
             if matches!(val, AbsVal::Unknown(None)) {
                 state.push_unsupported("the returned expression has no replayable value".into());
             }
@@ -848,7 +876,7 @@ fn eval_def_body(
             body.join("; ")
         );
         if emit_stmt {
-            state.statements.push(wrapped.clone());
+            state.emit(wrapped.clone());
         }
         return (AbsVal::Unknown(Some(wrapped)), emit_stmt);
     }
@@ -985,6 +1013,7 @@ fn eval_block_with_input(
             continue;
         }
         state.names.read.clear();
+        state.emitted_at = None;
         let stmts_before = state.statements.len();
         let is_first = std::mem::take(&mut first_real);
         let gets_input = input_at.map_or(is_first, |at| at == index);
@@ -1022,9 +1051,7 @@ fn eval_block_with_input(
         last_emitted = stmt_added
             && match &last {
                 AbsVal::Known(v) => v.is_nothing(),
-                AbsVal::Unknown(Some(s)) => {
-                    state.statements.last().map(String::as_str) == Some(s.as_str())
-                }
+                AbsVal::Unknown(Some(_)) => state.is_emitted(),
                 AbsVal::Unknown(None) => true,
                 AbsVal::UnboundIn | AbsVal::Closure { .. } | AbsVal::RowCondition(_) => false,
             };
@@ -1428,14 +1455,13 @@ fn eval_pipeline(
 
     if !residual_stages.is_empty() {
         let joined = join_residual_stages(&residual_stages);
-        let already_emitted_joined = already_emitted_stmts
-            && state.statements.last().map(String::as_str) == Some(joined.as_str());
+        let already_emitted_joined = already_emitted_stmts && state.is_emitted();
         if emit_stmt
             && !already_emitted_joined
             && ((produced_calls && !already_emitted_stmts)
                 || (already_emitted_stmts && pipeline.elements.len() > 1))
         {
-            state.statements.push(joined.clone());
+            state.emit(joined.clone());
         }
         return AbsVal::Unknown(Some(joined));
     }
@@ -1777,8 +1803,13 @@ fn eval_any_expr(
                 AbsVal::RowCondition(specialized)
             } else {
                 let mut rc_scope = scope.clone();
+                let outside = state.enter_block();
+                state.declare(&rc_scope, "in");
+                // The variable has no value of its own, as `where name == a` reads it without naming it.
+                state.declare(&rc_scope, "it");
                 let (body, _) =
                     eval_block_id_to_text(ctx, *bid, &mut rc_scope, None, Some(&rc_guard), state);
+                state.names = outside;
                 AbsVal::RowCondition(body)
             }
         }
@@ -2054,6 +2085,10 @@ fn materialize_mut_var(vid: VarId, scope: &mut EnvScope, state: &mut PevalState)
     if let Some(info) = scope.mut_vars.get_mut(&vid) {
         let name = info.name.clone();
         if !info.materialized {
+            // What the statement has read so far goes after this one.
+            if state.names.read.contains(&name) && state.names.declared.contains_key(&name) {
+                state.push_hidden(&name);
+            }
             let init = scope
                 .by_id
                 .get(&vid)
@@ -2484,7 +2519,7 @@ fn eval_external_call(
             line,
         });
         if emit_stmt {
-            state.statements.push(residual.clone());
+            state.emit(residual.clone());
         }
         return AbsVal::Unknown(Some(residual));
     };
@@ -2567,7 +2602,7 @@ fn record_concrete_cli(
         line,
     });
     if emit_stmt {
-        state.statements.push(residual.clone());
+        state.emit(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -2697,7 +2732,7 @@ fn eval_call(
                 .working_set
                 .get_block(bid)
                 .span
-                .is_none_or(|s| s.start < ctx.prog.base_offset)
+                .is_none_or(|s| s.start < ctx.prog.first_offset)
         });
         if has_usage_attr || is_imported {
             let mut concrete_args: Vec<String> =
@@ -2995,6 +3030,9 @@ fn eval_call(
                     Some(RunChildOutcome::EmittedStatements) => {
                         return AbsVal::Unknown(None);
                     }
+                    Some(RunChildOutcome::Expression(text)) => {
+                        return AbsVal::Unknown(Some(text));
+                    }
                     _ => {}
                 }
             }
@@ -3112,7 +3150,7 @@ fn eval_call(
                 line,
             });
             if emit_stmt {
-                state.statements.push(residual_call.clone());
+                state.emit(residual_call.clone());
             }
             return AbsVal::Unknown(Some(residual_call));
         }
@@ -3213,7 +3251,7 @@ fn eval_call(
             line,
         });
         if emit_stmt {
-            state.statements.push(residual_call.clone());
+            state.emit(residual_call.clone());
         }
     }
 
@@ -3675,7 +3713,7 @@ fn eval_if(
             state.may_exit_guard = Some(join_guard(state.may_exit_guard.as_deref(), &exit_guard));
         }
         if emit_stmt {
-            state.statements.push(source.clone());
+            state.emit(source.clone());
         }
     }
 
@@ -3813,7 +3851,7 @@ fn eval_match(
             ));
         }
         if emit_stmt {
-            state.statements.push(residual.clone());
+            state.emit(residual.clone());
         }
     }
     AbsVal::Unknown(Some(residual))
@@ -4045,7 +4083,6 @@ fn eval_for(
             } else {
                 unroll_scope.set_named(vid, vname.as_deref(), AbsVal::Known(item));
             }
-            let before = unroll_state.statements.len();
             unroll_state.names.read = state.names.read.clone();
             let last = eval_expr(
                 ctx,
@@ -4063,8 +4100,7 @@ fn eval_for(
             // The last statement of the body is only a value here, and may still print something.
             if let AbsVal::Unknown(Some(text)) = last
                 && unroll_state.flow.is_next()
-                && (unroll_state.statements.len() == before
-                    || unroll_state.statements.last() != Some(&text))
+                && !unroll_state.is_emitted()
             {
                 if !emit_stmt {
                     bailed = true;
@@ -4130,7 +4166,7 @@ fn eval_for(
     state.names = outside;
     let residual = format!("for {vn} in ({iter_str}) {{ {body_txt} }}");
     if emit_stmt {
-        state.statements.push(residual.clone());
+        state.emit(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4169,7 +4205,7 @@ fn eval_while(
     scope.invalidate_env_from_branch(&loop_scope);
     let residual = format!("while ({cond_str}) {{ {body_txt} }}");
     if emit_stmt {
-        state.statements.push(residual.clone());
+        state.emit(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4196,7 +4232,7 @@ fn eval_loop(
     scope.invalidate_env_from_branch(&loop_scope);
     let residual = format!("loop {{ {body_txt} }}");
     if emit_stmt {
-        state.statements.push(residual.clone());
+        state.emit(residual.clone());
     }
     AbsVal::Unknown(Some(residual))
 }
@@ -4291,7 +4327,7 @@ fn eval_try(
             state.may_exit_guard = Some(join_guard(state.may_exit_guard.as_deref(), "try"));
         }
         if emit_stmt {
-            state.statements.push(source.clone());
+            state.emit(source.clone());
         }
     }
 
@@ -4793,6 +4829,8 @@ fn assemble_residual_script(
 enum RunChildOutcome {
     Folded(Value),
     EmittedStatements,
+    /// The script as one expression, where its value is used.
+    Expression(String),
     Unfoldable,
 }
 
@@ -4921,24 +4959,26 @@ fn eval_run_child(
         && !has_unsupported
         && !child_missing_mise
         && !child_reads_in
+        && child_state.statements.is_empty()
         && let AbsVal::Known(v) = child_val
     {
         return RunChildOutcome::Folded(v);
     }
     let ends_with_text = matches!(child_val, AbsVal::Unknown(Some(_)));
-    if emit_stmt && !has_unsupported && (!child_state.statements.is_empty() || ends_with_text) {
+    let has_text = !child_state.statements.is_empty() || ends_with_text;
+    let as_value = !emit_stmt && !child_had_calls && !child_had_reqs && !child_reads_in;
+    if (emit_stmt || as_value) && !has_unsupported && has_text {
         let mut body = child_state.statements;
         // What the script ends with is its output.
         match &child_val {
             _ if child_emitted => {}
-            AbsVal::Known(value) if value.is_nothing() && !child_state.open_return => {}
-            AbsVal::Known(_) | AbsVal::Unknown(Some(_)) => {
-                let text = child_val.to_nu_expr();
-                if body.last() != Some(&text) {
-                    body.push(text);
-                }
+            AbsVal::Known(value) if value.is_nothing() && !child_state.open_return && emit_stmt => {
             }
+            AbsVal::Known(_) | AbsVal::Unknown(Some(_)) => body.push(child_val.to_nu_expr()),
             _ => {}
+        }
+        if as_value {
+            return RunChildOutcome::Expression(format!("do {{ {} }}", body.join("; ")));
         }
         let declared = &state.names.declared;
         let hides = child_state
