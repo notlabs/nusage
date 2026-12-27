@@ -7,10 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+autotests = false
 
 [[bin]]
 name = "nus"
 path = "src/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [dependencies]
 blake3 = "1"
@@ -66,6 +71,7 @@ win32job = "2.1"
 winapi-util = "0.1"
 
 [dev-dependencies]
+automod = "1"
 openapi-usage = { path = "../openapi-usage" }
 opentelemetry-proto = { version = "0.33", default-features = false, features = [
   "gen-tonic-messages",

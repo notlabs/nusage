@@ -2,6 +2,7 @@
 //! Here the script has no plugin and asks the `nus` program.
 #![cfg(unix)]
 
+#[path = "mise_lookup/mod.rs"]
 mod mise_lookup;
 
 use std::fs;

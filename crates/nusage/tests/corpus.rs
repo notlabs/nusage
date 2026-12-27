@@ -16,7 +16,7 @@ use usage::kdl::{KdlDocument, KdlNode};
 #[test]
 fn usage_corpus_binds_the_same() {
     let corpus = std::env::var("NUS_CORPUS")
-        .expect("`mise run //crates/nusage:test` sets NUS_CORPUS to the Usage corpus");
+        .expect("`mise run //crates:test` sets NUS_CORPUS to the Usage corpus");
     let corpus = Path::new(&corpus);
     let mut files: Vec<_> = std::fs::read_dir(corpus)
         .unwrap_or_else(|err| panic!("{}: {err}", corpus.display()))

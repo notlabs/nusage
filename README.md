@@ -717,7 +717,7 @@ The local binaries are build products on PATH.
 The user-facing `share/nusage.toml` still installs the released tool. Run tasks normally:
 
 ```sh
-mise run //crates/nusage-spec:check
+mise run //crates:check
 ```
 
 Run the pipeline locally with `mise run ci` before pushing.
@@ -725,10 +725,11 @@ The first run is cold; reruns reuse the container and its warm tool and Cargo ca
 
 Mise reads the crates and their dependencies from `Cargo.toml`, and `[monorepo.projects]` in `mise.toml` states those of the other projects.
 `mise tasks graph` lists them, and `mise run --affected check` checks only the projects that a change affects.
-Every crate includes the checks in `crates/tasks.toml`.
 A task that runs the built `nus` has `//:build` in its `depends`.
 
-Each crate's check runs its tests, Clippy and documentation checks, with transitive Cargo inputs; the `nusage` crate's also holds `nus` to the fixtures.
+`//crates:check` runs the tests, Clippy and documentation checks of the whole Cargo workspace, each as one Cargo run, and holds `nus` to the fixtures.
+For one crate, run Cargo itself: `cargo nextest run -p nusage-spec`.
+The integration tests of `nusage` are one program with a module for each file: `cargo nextest run -p nusage plan::` runs those of `tests/plan.rs`.
 `mise run //...:check` checks every project; `//:build` installs the distributed binaries.
 
 Mr Boxington manages build targets under the ignored `.cache/mbx-targets` directory.
