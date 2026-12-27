@@ -77,6 +77,73 @@ fn resolved_calls_and_findings_are_data_without_executing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The lines and codes are those `nus check` prints.
+#[test]
+fn syntax_and_type_errors_are_data_and_match_check() {
+    let dir = std::env::temp_dir().join(format!("nusage-inspect-syntax-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("broken.nu");
+    let check = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
+            .arg("check")
+            .arg(&script)
+            .env_remove("NUS_MODULES")
+            .env_remove("NUS_TOOLS")
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    for (body, line) in [
+        ("let list = [\n", 2),
+        ("let ok = 1\nlet count: int = 'text'\n", 3),
+        ("print $unknown\n", 2),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{body}")).unwrap();
+        let report = inspected(&script);
+        let errors = report["syntax_errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|err| err["line"] == line),
+            "{body}: {errors:?}"
+        );
+        let (passed, stderr) = check();
+        assert!(!passed);
+        for err in errors {
+            let found = format!("line {} [{}]: ", err["line"], err["code"].as_str().unwrap());
+            assert!(stderr.contains(&found), "{found} is not in {stderr}");
+        }
+        assert_eq!(stderr.matches("[nu_parse_error]").count(), errors.len());
+    }
+
+    std::fs::write(&script, "#!/usr/bin/env nus\nprint ok\n").unwrap();
+    assert_eq!(inspected(&script)["syntax_errors"], serde_json::json!([]));
+
+    // A broken header hides no other error, such as one in a file the script imports.
+    std::fs::write(
+        dir.join("library.nu"),
+        "export def a [] {\n  let count: int = 'text'\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env nus\n#USAGE not-valid-kdl {\nuse ./library.nu\nlet count: int = 'text'\n",
+    )
+    .unwrap();
+    let report = inspected(&script);
+    assert!(report["header"]["message"].is_string());
+    let errors = report["syntax_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors[0]["line"], 1);
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("library.nu:2: "), "{message}");
+    assert_eq!(errors[1]["line"], 4);
+    let (_, stderr) = check();
+    assert!(stderr.contains(message), "{message} is not in {stderr}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn package_errors_are_data_for_direct_and_nested_calls() {
     let dir = std::env::temp_dir().join(format!("nusage-inspect-package-{}", std::process::id()));

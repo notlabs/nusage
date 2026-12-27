@@ -317,8 +317,6 @@ fn check_script_file(
             spec_context,
             host,
         )?;
-        let header_failed = analysis.header.is_some();
-        let modules_failed = analysis.modules.is_some();
         if let Some(header) = analysis.header {
             findings.push(format!("header: {header}"));
         }
@@ -333,9 +331,6 @@ fn check_script_file(
             findings.push(format!("line {line}: {}", call_finding.message));
         }
         for syntax_err in analysis.syntax_errors {
-            if !standalone && syntax_err.line == 1 && (header_failed || modules_failed) {
-                continue;
-            }
             findings.push(format!(
                 "line {} [{}]: {}",
                 syntax_err.line, syntax_err.code, syntax_err.message

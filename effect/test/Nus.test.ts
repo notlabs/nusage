@@ -42,6 +42,7 @@ describe("reports", () => {
       assert.strictEqual(explained.valid, true)
       assert.strictEqual(plan.schema_version, Reports.PlanReport.schemaVersion)
       assert.strictEqual(inspection.script, lookup.script)
+      assert.deepStrictEqual(inspection.syntax_errors, [])
     }).pipe(Effect.provide(layer())))
 
   it.live("explain invalid input instead of failing", () =>

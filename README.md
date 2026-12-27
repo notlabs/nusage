@@ -220,7 +220,7 @@ A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` be
 Type annotations such as `arg (int)"<n>"` are kept from the header and the sidecar, not from included or mounted specs, where the value stays a string.
 
 `nus inspect script.nu | from json` gives the calls the analyzer resolves and its findings without running the script, as `crates/nusage/schemas/inspection.schema.json` describes.
-It leaves out what Nushell's parser reports, such as syntax and type errors. Use `nus check` to find out whether a script is correct.
+Syntax and type errors from Nushell's parser are in `syntax_errors`. It succeeds whatever it finds, so use `nus check` to fail on an error.
 It takes a `--context` file, or `--context-json`, as `nus model` does.
 
 ### Edit and resume a draft

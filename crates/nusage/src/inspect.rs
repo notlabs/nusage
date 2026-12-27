@@ -5,13 +5,13 @@ use nusage_spec::{Diagnostic, Texts};
 use serde_json::{Value, json};
 
 /// The version of the document `nus inspect` prints, `schema_version` in `inspection.schema.json`: raised whenever a reader of the last one could misread the next.
-pub const INSPECTION_SCHEMA_VERSION: u32 = 1;
+pub const INSPECTION_SCHEMA_VERSION: u32 = 2;
 
 /// Inspect the calls, handlers, and static diagnostics known to the same analysis the interpreter and language server use.
 ///
 /// Paths are absolute, as they are in the analysis; spans are zero-based, end-exclusive UTF-8 byte offsets in the caller.
 /// Calls list resolved command shadows, not every call occurrence or a complete dependency graph.
-/// Header, package, call, and typed-error findings are data, even when incomplete; failure to read the script or a missing nusage shebang is an error.
+/// Header, package, call, syntax, type and typed-error findings are data, even when incomplete; failure to read the script or a missing nusage shebang is an error.
 /// The wire shape is documented by `crates/nusage/schemas/inspection.schema.json`.
 pub fn inspect(script: &Path) -> Result<Value, Diagnostic> {
     with_context(script, &crate::SpecContext::default(), &[])
@@ -74,6 +74,17 @@ pub(crate) fn with_context_in(
             "message": finding.message,
         })
     });
+    let syntax_errors: Vec<_> = analysis
+        .syntax_errors
+        .iter()
+        .map(|err| {
+            json!({
+                "code": err.code,
+                "message": err.message,
+                "line": err.line,
+            })
+        })
+        .collect();
     let error_diagnostics: Vec<_> = analysis
         .error_diagnostics
         .iter()
@@ -117,6 +128,7 @@ pub(crate) fn with_context_in(
         "findings": findings,
         "header": header,
         "module_error": analysis.modules,
+        "syntax_errors": syntax_errors,
         "error_diagnostics": error_diagnostics,
         "handlers": handlers,
     }))
