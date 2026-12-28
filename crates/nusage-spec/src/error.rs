@@ -10,6 +10,17 @@ pub struct Diagnostic {
     /// End-exclusive UTF-8 bytes in the original file, when known.
     pub span: Option<std::ops::Range<usize>>,
     pub message: String,
+    /// The handler that `path` lacks, when that is the problem.
+    pub missing_handler: Option<Box<MissingHandler>>,
+}
+
+/// A command that a script declares without defining its handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingHandler {
+    /// The name to export, such as `main` or `remote add`.
+    pub name: String,
+    /// The file and the bytes of the `cmd` name that declares it.
+    pub declared: Option<(PathBuf, std::ops::Range<usize>)>,
 }
 
 impl Diagnostic {
@@ -19,6 +30,7 @@ impl Diagnostic {
             line: None,
             span: None,
             message: message.into(),
+            missing_handler: None,
         }
     }
 

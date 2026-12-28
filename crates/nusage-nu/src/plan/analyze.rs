@@ -186,6 +186,7 @@ pub(crate) fn analyze_static(
                     violations.join("; ")
                 ),
                 line,
+                fix: None,
             });
         }
 
@@ -262,6 +263,7 @@ pub(crate) fn analyze_static(
                     cls.verdict
                 ),
                 line: 1,
+                fix: None,
             });
         }
     }
@@ -863,6 +865,7 @@ fn record_cli_invocation(
             code: "undeclared_tool".into(),
             message: format!("External command `{bin}` is not declared in workspace mise [tools]"),
             line,
+            fix: None,
         });
     }
 

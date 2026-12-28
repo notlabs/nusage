@@ -160,6 +160,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nus plan` doesn't support a script with such a constant, default or import, and says so. It used to take the value for `null`.
 - A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
   Generate the client again to get this.
+- `nus check` knows `$NU_LIB_DIRS` and `$NU_PLUGIN_DIRS`.
+- `nus check` finds an undeclared field of `$usage` also in a script that reads `$in` outside a command.
+- In an editor, the quick fix for missing match arms works when a line has two matches, and writes the arms in the form that the match needs.
+- In an editor, a returned error that the script doesn't declare has a quick fix that declares it.
+- The MCP client in `nusage-client` no longer refreshes a login because of the text of an error. A server has to send `WWW-Authenticate` with its 401.
 - `nus plan` lists the effects of a `finally` block, of the `export-env` in an imported module or beside a selected handler, and of the top level of a script with a `main` that plain `nu` runs.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17

@@ -4,7 +4,7 @@
 
 use nu_protocol::{Type, Value};
 use nusage_model::{Command, ErrorVariant, Framing, NuType, OutputContract, nu_type};
-use nusage_nu::plan::{ExitReturn, PlanDiagnostic, ResultLiteral};
+use nusage_nu::plan::{ExitReturn, Fix, PlanDiagnostic, ResultLiteral};
 use nusage_nu::{Expr, Ident, Stmt, SyntaxError};
 
 /// Process exit code used when a `#!/usr/bin/env nus` script returns a declared `#NUSAGE nusage-error` `Err`.
@@ -874,6 +874,7 @@ pub(crate) fn check_static_outputs(
                                 "script declares `nusage-error`, but returns malformed Result: {reason}"
                             ),
                             line: exit.line,
+                            fix: None,
                         });
                     }
                     ResultLiteral::Ok {
@@ -893,6 +894,7 @@ pub(crate) fn check_static_outputs(
                                 code: code.into(),
                                 message: msg,
                                 line: *value_line,
+                                fix: None,
                             });
                         }
                     }
@@ -903,14 +905,7 @@ pub(crate) fn check_static_outputs(
                         data_literal,
                     } => {
                         let Some(variant) = command.errors.iter().find(|v| v.tag == *tag) else {
-                            diags.push(PlanDiagnostic {
-                                level: "error".into(),
-                                code: "undeclared_propagated_error".into(),
-                                message: format!(
-                                    "returned error variant `{tag}` is not declared in `#NUSAGE nusage-error`"
-                                ),
-                                line: exit.line,
-                            });
+                            diags.push(undeclared_variant(tag, exit.line));
                             continue;
                         };
                         if let Some(val) = data_literal {
@@ -920,6 +915,7 @@ pub(crate) fn check_static_outputs(
                                     code: code.into(),
                                     message: msg,
                                     line: *data_line,
+                                    fix: None,
                                 });
                             }
                         } else if !nu_type_statically_compatible(
@@ -940,6 +936,7 @@ pub(crate) fn check_static_outputs(
                                     data_ty
                                 ),
                                 line: *data_line,
+                                fix: None,
                             });
                         }
                     }
@@ -957,6 +954,7 @@ pub(crate) fn check_static_outputs(
                         exit.ty
                     ),
                     line: exit.line,
+                    fix: None,
                 });
             }
         }
@@ -980,6 +978,7 @@ pub(crate) fn check_static_outputs(
                 code: code.into(),
                 message,
                 line: exit.line,
+                fix: None,
             });
         }
     }
@@ -1010,6 +1009,18 @@ fn check_exit_against_contracts(
     first_err
 }
 
+fn undeclared_variant(tag: &str, line: usize) -> PlanDiagnostic {
+    PlanDiagnostic {
+        level: "error".into(),
+        code: "undeclared_propagated_error".into(),
+        message: format!(
+            "returned error variant `{tag}` is not declared in `#NUSAGE nusage-error`"
+        ),
+        line,
+        fix: Fix::declare([tag]),
+    }
+}
+
 fn check_concrete_result_value(
     command: &Command,
     allowed_ok: &[OutputContract],
@@ -1023,6 +1034,7 @@ fn check_concrete_result_value(
             code: code.into(),
             message,
             line,
+            fix: None,
         }]
     };
     let Ok(rec) = value.as_record() else {
@@ -1094,12 +1106,7 @@ fn check_concrete_result_value(
                 );
             };
             let Some(variant) = command.errors.iter().find(|v| v.tag == err_tag) else {
-                return err_diag(
-                    "undeclared_propagated_error",
-                    format!(
-                        "returned error variant `{err_tag}` is not declared in `#NUSAGE nusage-error`"
-                    ),
-                );
+                return vec![undeclared_variant(err_tag, line)];
             };
             match check_concrete_error_payload(variant, err_data) {
                 Ok(()) => Vec::new(),

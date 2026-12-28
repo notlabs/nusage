@@ -29,7 +29,7 @@ mod tree;
 
 pub use args::{NODE as ARGS_NODE, OutputArgs, flag_word};
 pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
-pub use error::Diagnostic;
+pub use error::{Diagnostic, MissingHandler};
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{
     Header, HeaderNode, ScriptHeader, Texts, declares_usage, names_nusage, own_output_type,

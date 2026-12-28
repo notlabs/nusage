@@ -763,6 +763,49 @@ fn a_script_can_define_commands_that_the_prelude_uses() {
     }
 }
 
+/// `nu` knows where it looks for modules and plugins when it reads a script.
+#[test]
+fn check_knows_the_search_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    let modules = dir.path().join("modules");
+    std::fs::create_dir(&modules).unwrap();
+    std::fs::write(modules.join("tool.nu"), "export def hi [] { 'hi' }\n").unwrap();
+    // The directories of the environment come first, also one that doesn't exist.
+    let dirs = std::env::join_paths([&dir.path().join("none"), &modules]).unwrap();
+    for text in [
+        "const tool = ($NU_LIB_DIRS.1 | path join tool.nu)\nuse $tool\nprint (tool hi) $NU_PLUGIN_DIRS",
+        "const home = $nu.home-dir\nuse tool.nu\nprint (tool hi) $home",
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{text}\n")).unwrap();
+        for args in [&[][..], &["check"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .env("NU_LIB_DIRS", &dirs)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{text} {args:?}: {out:?}");
+        }
+    }
+}
+
+/// Nushell wraps a script that reads `$in` at its top level.
+#[test]
+fn check_finds_an_undeclared_field_in_a_script_that_reads_its_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.nu");
+    let text = "#!/usr/bin/env nus\n#USAGE arg \"<name>\"\nlet i = $in\nprint $usage.args.nme\n";
+    std::fs::write(&script, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+        .arg("check")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("line 4 [undeclared_usage_field]"), "{said}");
+}
+
 /// An error at the end of a script is where the module that it imports begins, but not the module's.
 #[test]
 fn an_error_at_the_end_of_a_script_is_not_its_modules() {

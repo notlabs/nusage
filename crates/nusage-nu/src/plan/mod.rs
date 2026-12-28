@@ -673,6 +673,50 @@ pub struct PlanDiagnostic {
     pub code: String,
     pub message: String,
     pub line: usize,
+    /// What an editor can write to resolve this, which reports leave out.
+    #[serde(skip)]
+    pub fix: Option<Fix>,
+}
+
+/// What to write to resolve a [`PlanDiagnostic`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fix {
+    /// Add arms to a `match`.
+    AddArms {
+        /// The bytes of the match's `{ … }` in the script.
+        block: std::ops::Range<usize>,
+        matched: Matched,
+        /// Whether the arm for `Ok` is missing.
+        ok: bool,
+        /// The error tags without an arm.
+        errors: Vec<String>,
+    },
+    /// Declare these error tags with `#NUSAGE nusage-error`.
+    DeclareErrors(Vec<String>),
+}
+
+impl Fix {
+    /// Declare those of the tags that a header can declare.
+    pub fn declare<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let tags = tags
+            .into_iter()
+            .filter(|tag| nusage_spec::errors::is_tag(tag));
+        let tags: Vec<String> = tags.map(str::to_owned).collect();
+        (!tags.is_empty()).then_some(Self::DeclareErrors(tags))
+    }
+}
+
+/// What a `match` on the result of a command looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Matched {
+    /// `$r`
+    Result,
+    /// `$r._tag`
+    ResultTag,
+    /// `$r.error`
+    Error,
+    /// `$r.error._tag`
+    ErrorTag,
 }
 
 /// Parsed `#MISE` header metadata extracted from script comments.
@@ -765,9 +809,36 @@ pub(crate) fn build_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> Engi
     engine_from(&STD_ENGINE, file, nu_lib_dirs)
 }
 
-/// [`build_engine`] for finding the errors that `nu` does, with the values of `$nu` on this machine.
+/// [`build_engine`] for finding the errors that `nu` does, with what `nu` knows on this machine when it reads a script: `$nu`, `$NU_LIB_DIRS` and `$NU_PLUGIN_DIRS`.
+/// The program of `$nu.current-exe` and of the last plugin directory is this one.
 fn build_syntax_engine(file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
-    engine_from(&SYNTAX_ENGINE, file, nu_lib_dirs)
+    let mut engine_state = engine_from(&SYNTAX_ENGINE, file, nu_lib_dirs);
+    let home = &engine_state.config_dirs;
+    let mut modules = nu_lib_dirs.to_vec();
+    modules.extend([
+        home.config_home.join("scripts"),
+        home.data_home.join("completions"),
+    ]);
+    let mut plugins = vec![home.config_home.join("plugins")];
+    if let Ok(program) = std::env::current_exe() {
+        plugins.extend(program.parent().map(Path::to_path_buf));
+    }
+    let mut working_set = StateWorkingSet::new(&engine_state);
+    for (name, dirs) in [("$NU_LIB_DIRS", modules), ("$NU_PLUGIN_DIRS", plugins)] {
+        let span = Span::unknown();
+        let ty = nu_protocol::Type::List(Box::new(nu_protocol::Type::String));
+        let id = working_set.add_variable(name.into(), span, ty, false);
+        let dirs = dirs
+            .iter()
+            .map(|dir| Value::string(dir.to_string_lossy(), span))
+            .collect();
+        working_set.set_variable_const_val(id, Value::list(dirs, span));
+    }
+    let delta = working_set.render();
+    engine_state
+        .merge_delta(delta)
+        .expect("two variables fit any state");
+    engine_state
 }
 
 fn engine_from(base: &EngineState, file: Option<&Path>, nu_lib_dirs: &[PathBuf]) -> EngineState {
@@ -1354,6 +1425,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
         code: error.code.into(),
         message: error.message,
         line: error.line,
+        fix: None,
     }));
     diagnostics.extend(errors::check_program_errors_with_header(
         &program,
@@ -1384,6 +1456,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
                             code: "invalid_pipeline_input".into(),
                             message: msg.clone(),
                             line: inp.line,
+                            fix: None,
                         });
                         input_unsupported.push(msg);
                     }
@@ -1532,6 +1605,7 @@ pub fn plan_script(input: &PlanInput) -> PlanReport {
             code: "unsupported_analysis".into(),
             message: reason.clone(),
             line: 0,
+            fix: None,
         });
     }
 

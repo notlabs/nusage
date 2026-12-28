@@ -49,6 +49,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
                 code: code.into(),
                 message,
                 line: prog.line_of(expr.span),
+                fix: None,
             })
         })
         .collect()

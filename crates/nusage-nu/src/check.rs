@@ -28,7 +28,7 @@ pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
 });
 
 /// [`STD_ENGINE`] with `$nu`, which `nu` knows when it parses a script: a constant can use it, as one in `std/util` does.
-/// It is only for finding syntax errors.
+/// It is only for reading a script as `nu` does on this machine.
 pub(crate) static SYNTAX_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
     let mut engine_state = STD_ENGINE.clone();
     if let Ok((dirs, _)) =

@@ -1125,6 +1125,7 @@ fn verify_declared_effect(
                 declared.authority,
             ),
             line: 0,
+            fix: None,
         });
     }
     let audit = &report.static_audit;
@@ -1155,6 +1156,7 @@ fn verify_declared_effect(
             code: "declared_effect_violation".into(),
             message,
             line: eff.line,
+            fix: None,
         });
     }
     diags
