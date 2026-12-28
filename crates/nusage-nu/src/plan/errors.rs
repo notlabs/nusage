@@ -15,7 +15,7 @@ use nu_protocol::ast::{
     Operator, PathMember, Pattern, PipelineRedirection, RecordItem, RedirectionSource,
     RedirectionTarget,
 };
-use nu_protocol::{DeclId, IN_VARIABLE_ID, Span, Value, VarId};
+use nu_protocol::{DeclId, IN_VARIABLE_ID, ParseError, Span, Value, VarId};
 use nusage_spec::CommandPath;
 use nusage_spec::errors::{
     CommandErrors, effective_errors, parse_attr_tag, parse_catalog_kdl, parse_script_header_errors,
@@ -761,6 +761,23 @@ impl ErrorChecker<'_> {
             return None;
         }
         Some(self.script_len.checked_sub(end - span.start)?..self.script_len - (end - span.end))
+    }
+
+    /// [`Self::in_script`] of a block, unless a missing brace or quote leaves open where it ends.
+    fn whole_block(&self, span: Span) -> Option<std::ops::Range<usize>> {
+        let mut errors = self.prog.working_set.parse_errors.iter();
+        let open_ended = errors.any(|error| {
+            matches!(
+                error,
+                ParseError::Unclosed(..)
+                    | ParseError::Unbalanced(..)
+                    | ParseError::UnexpectedEof(..)
+            ) && self.in_script(error.span()).is_some()
+        });
+        if open_ended {
+            return None;
+        }
+        self.in_script(span)
     }
 
     fn is_helper_def(&self, decl_id: DeclId) -> bool {
@@ -2506,7 +2523,7 @@ impl ErrorChecker<'_> {
                     missing.join(" and ")
                 ),
                 line: match_line,
-                fix: self.in_script(block.span).map(|block| Fix::AddArms {
+                fix: self.whole_block(block.span).map(|block| Fix::AddArms {
                     block,
                     matched,
                     ok: left.ok,
@@ -3029,9 +3046,7 @@ impl ErrorChecker<'_> {
                     missing.join(", ")
                 ),
                 line: rv.line,
-                fix: Some(Fix::DeclareErrors(
-                    missing.iter().map(ToString::to_string).collect(),
-                )),
+                fix: Fix::declare(missing),
             });
         }
     }

@@ -338,6 +338,11 @@ pub fn parse_script_header_errors(source: &str, file: &Path) -> Result<Vec<Error
     effective_errors(&found, &CommandPath::root(), file)
 }
 
+/// Whether an error tag can be declared: it is one word.
+pub fn is_tag(tag: &str) -> bool {
+    !tag.is_empty() && !tag.contains(char::is_whitespace)
+}
+
 /// Extract declared error tag from a single `@usage 'nusage-error ...'` attribute text.
 pub fn parse_attr_tag(attr_text: &str) -> Option<String> {
     let trimmed = attr_text.trim();
@@ -508,7 +513,7 @@ fn parse_error_node(
                         &format!("tag must be a string, got `{}`", entry.value()),
                     ));
                 };
-                if raw.trim().is_empty() || raw.contains(char::is_whitespace) {
+                if !is_tag(raw) {
                     return Err(at(
                         path,
                         file,

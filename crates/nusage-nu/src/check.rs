@@ -27,8 +27,8 @@ pub(crate) static STD_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
     engine_state
 });
 
-/// [`STD_ENGINE`] with `$nu`, `$NU_LIB_DIRS` and `$NU_PLUGIN_DIRS`, which `nu` knows when it parses a script: a constant can use them, as one in `std/util` does.
-/// It is only for finding syntax errors.
+/// [`STD_ENGINE`] with `$nu`, which `nu` knows when it parses a script: a constant can use it, as one in `std/util` does.
+/// It is only for reading a script as `nu` does on this machine.
 pub(crate) static SYNTAX_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
     let mut engine_state = STD_ENGINE.clone();
     if let Ok((dirs, _)) =
@@ -37,37 +37,6 @@ pub(crate) static SYNTAX_ENGINE: LazyLock<EngineState> = LazyLock::new(|| {
         engine_state.config_dirs = dirs;
     }
     engine_state.generate_nu_constant();
-    // The program `nu` defines these two, with the same directories.
-    let home = &engine_state.config_dirs;
-    let mut plugins = vec![home.config_home.join("plugins")];
-    if let Ok(program) = std::env::current_exe() {
-        plugins.extend(program.parent().map(Path::to_path_buf));
-    }
-    let search = [
-        (
-            "$NU_LIB_DIRS",
-            vec![
-                home.config_home.join("scripts"),
-                home.data_home.join("completions"),
-            ],
-        ),
-        ("$NU_PLUGIN_DIRS", plugins),
-    ];
-    let mut working_set = StateWorkingSet::new(&engine_state);
-    for (name, dirs) in search {
-        let span = Span::unknown();
-        let ty = Type::List(Box::new(Type::String));
-        let id = working_set.add_variable(name.into(), span, ty, false);
-        let dirs = dirs
-            .iter()
-            .map(|dir| Value::string(dir.to_string_lossy(), span))
-            .collect();
-        working_set.set_variable_const_val(id, Value::list(dirs, span));
-    }
-    let delta = working_set.render();
-    engine_state
-        .merge_delta(delta)
-        .expect("two variables fit any state");
     engine_state
 });
 

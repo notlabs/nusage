@@ -162,7 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Generate the client again to get this.
 - `nus check` knows `$NU_LIB_DIRS` and `$NU_PLUGIN_DIRS`.
 - `nus check` finds an undeclared field of `$usage` also in a script that reads `$in` outside a command.
-- In an editor, the quick fix for missing match arms works when a line has two of them, and writes the arms in the form that the match needs.
+- In an editor, the quick fix for missing match arms works when a line has two matches, and writes the arms in the form that the match needs.
+- In an editor, a returned error that the script doesn't declare has a quick fix that declares it.
 - The MCP client in `nusage-client` no longer refreshes a login because of the text of an error. A server has to send `WWW-Authenticate` with its 401.
 - `nus plan` lists the effects of a `finally` block, of the `export-env` in an imported module or beside a selected handler, and of the top level of a script with a `main` that plain `nu` runs.
 

@@ -768,15 +768,25 @@ fn a_script_can_define_commands_that_the_prelude_uses() {
 fn check_knows_the_search_directories() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.nu");
-    let text = "#!/usr/bin/env nus\nconst first = $NU_LIB_DIRS.0\nprint $first $NU_PLUGIN_DIRS\n";
-    std::fs::write(&script, text).unwrap();
-    for args in [&[][..], &["check"]] {
-        let out = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .args(args)
-            .arg(&script)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}: {out:?}");
+    let modules = dir.path().join("modules");
+    std::fs::create_dir(&modules).unwrap();
+    std::fs::write(modules.join("tool.nu"), "export def hi [] { 'hi' }\n").unwrap();
+    // The directories of the environment come first, also one that doesn't exist.
+    let dirs = std::env::join_paths([&dir.path().join("none"), &modules]).unwrap();
+    for text in [
+        "const tool = ($NU_LIB_DIRS.1 | path join tool.nu)\nuse $tool\nprint (tool hi) $NU_PLUGIN_DIRS",
+        "const home = $nu.home-dir\nuse tool.nu\nprint (tool hi) $home",
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{text}\n")).unwrap();
+        for args in [&[][..], &["check"]] {
+            let out = Command::new(env!("CARGO_BIN_EXE_nus"))
+                .args(args)
+                .arg(&script)
+                .env("NU_LIB_DIRS", &dirs)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{text} {args:?}: {out:?}");
+        }
     }
 }
 

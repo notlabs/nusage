@@ -530,8 +530,6 @@ impl State {
         for diag in &analysis.error_diagnostics {
             let diag_line = diag.line.saturating_sub(1);
             match &diag.fix {
-                // In a script that does not parse, the block can end anywhere.
-                Some(Fix::AddArms { .. }) if !analysis.syntax_errors.is_empty() => {}
                 Some(Fix::AddArms {
                     block,
                     matched,
@@ -1971,6 +1969,43 @@ if $s._tag == "Err" {
                 .iter()
                 .all(|a| !a["title"].as_str().unwrap().contains("missing match arms"))
         );
+
+        // Another error in the script doesn't move the block, whatever the text around it is.
+        let other_path = dir.join("other.nu");
+        let other_src = "#!/usr/bin/env nus\r\nuse missing.nu\r\nlet é = 'ā𝄞'; match (gate check) { { _tag: \"Ok\" } => {} }\r\n";
+        let uri = open(&mut state, &other_path, other_src);
+        let actions = actions_at(&mut state, &uri, 2);
+        let fix = actions
+            .iter()
+            .find(|a| a["title"].as_str().unwrap().contains("missing match arms"))
+            .expect("expected match quickfix");
+        let patched = apply_text_edits(
+            other_src,
+            fix["edit"]["changes"][&uri].as_array().unwrap(),
+            state.encoding,
+        );
+        let (before, after) = patched.split_once("=> {}").unwrap();
+        assert!(before.ends_with("{ { _tag: \"Ok\" } "), "{patched}");
+        assert!(after.contains("\"Missing\""), "{patched}");
+        assert!(after.ends_with("}\r\n"), "{patched}");
+
+        // A tag that a header can't declare gets no declaration.
+        let tag_path = dir.join("tag.nu");
+        for (tag, data, offered) in [
+            ("NotFound", "$n", true),
+            ("NotFound", "null", true),
+            ("not found", "$n", false),
+            ("not found", "null", false),
+        ] {
+            let source = format!(
+                "#!/usr/bin/env nus\n#NUSAGE nusage-error \"Other\"\nlet n = 1 + 1\n{{_tag: \"Err\", error: {{_tag: \"{tag}\", data: {data}}}}}\n"
+            );
+            let uri = open(&mut state, &tag_path, &source);
+            let found = actions_at(&mut state, &uri, 3)
+                .iter()
+                .any(|a| a["title"].as_str().unwrap().contains("nusage-error"));
+            assert_eq!(found, offered, "{tag} {data}");
+        }
 
         // 3. `run "a;b.nu"` preserves safe backtick quoting instead of emitting `./a;b.nu`.
         let semi_path = dir.join("semi.nu");
