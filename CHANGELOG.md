@@ -60,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
-- `nus plan`, its report and its schema. `nus model` and `nus explain` show the declared effects and requirements of a script, and a script still doesn't start without the variables it requires.
+- `nus plan`, its report and its schema. `nus model` and `nus explain` show the declared requirements of a script, and a script still doesn't start without the variables it requires.
 - `--context` and `--context-json` no longer take the facts that only `nus plan` used, such as `vars`, `capabilities` and `selected_tools`. Leave them out.
+- `nusage-effect` in headers and specs, and `x-nusage-effect` in OpenRPC documents. Use Usage's own `effect="read"`, `"write"` or `"destructive"` on a command, flag or argument. Extract specs again to get rid of it in them. The `effect` in the reports of `nus model`, `explain` and `inspect` is now one of these words, and `nus extract openapi` writes it for each operation.
 
 ### Fixed
 
@@ -70,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A typed `mise run` of a `nus` script returns the errors that the `mod.nu` above it declares. Its result now has the `_tag` of a command with errors, also when the script declares none itself.
 - `nus check` names the missing module when a `use` fails.
 - `nus check` no longer counts a `nothing` return after a `loop` or `while true` without a `break`.
-- `nus inspect` lists the syntax and type errors that Nushell's parser reports, in `syntax_errors`. Its `schema_version` is now 2.
+- `nus inspect` lists the syntax and type errors that Nushell's parser reports, in `syntax_errors`. Its `schema_version` is now 3.
 - `nus check` reports the errors in imported files also when the script's header or a module can't be read.
 - `nus inspect` and `nus lsp` report undeclared `$usage` fields on the same lines as `nus check`.
 - `nus check` accepts an error guard that leaves the loop iteration with `break` or `continue`.

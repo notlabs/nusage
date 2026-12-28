@@ -1,4 +1,4 @@
-//! Convert a Protobuf `FileDescriptorSet` (from `protoc --descriptor_set_out`, `buf build`, or live gRPC Server Reflection) into a canonical `.usage.kdl` spec, `.grpc.kdl` wire mapping, optional capability/effect overlay, and Draft 2020-12 JSON Schemas for request and response messages.
+//! Convert a Protobuf `FileDescriptorSet` (from `protoc --descriptor_set_out`, `buf build`, or live gRPC Server Reflection) into a canonical `.usage.kdl` spec, `.grpc.kdl` wire mapping, optional overlay with the requirements, and Draft 2020-12 JSON Schemas for request and response messages.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -131,7 +131,7 @@ pub struct Transformed {
     pub spec: String,
     /// Companion `.grpc.kdl` mapping.
     pub grpc: String,
-    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    /// Optional overlay with the requirements (`nusage-require`).
     pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
@@ -222,7 +222,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
     }
     grpc_nodes.extend(auth_nodes(&options.auths));
 
-    let mut overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
+    let overlay_nodes = auth_requirements(&bin, "gRPC", &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_service_cmds = BTreeSet::new();
 
@@ -231,7 +231,6 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
         let svc_help = source_comment_line(&svc.parent_file(), svc.path())
             .unwrap_or_else(|| format!("gRPC service {}", svc.full_name()));
         let mut s_group = Node::new("cmd").arg(&svc_cmd_name).prop("help", svc_help);
-        let mut o_group = Node::new("cmd").arg(&svc_cmd_name);
 
         let mut methods: Vec<_> = svc.methods().collect();
         methods.sort_by(|a, b| a.name().cmp(b.name()));
@@ -249,20 +248,12 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
 
             let method_help = source_comment_line(&method.parent_file(), method.path())
                 .unwrap_or_else(|| format!("{} ({streaming})", method.full_name()));
-            let (usage_effect, overlay_kind) = method_effect(&method);
+            let effect = method_effect(&method);
 
             let mut s_cmd = Node::new("cmd")
                 .arg(&method_cmd)
                 .prop("help", method_help)
-                .prop("effect", usage_effect);
-
-            let mut o_cmd = Node::new("cmd").arg(&method_cmd);
-            o_cmd.push(
-                Node::new("nusage-effect")
-                    .arg(overlay_kind)
-                    .prop("authority", "network"),
-            );
-            o_group.push(o_cmd);
+                .prop("effect", effect);
 
             let mut g_cmd = Node::new("cmd")
                 .arg(format!("{svc_cmd_name} {method_cmd}"))
@@ -364,9 +355,6 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
         }
 
         spec_nodes.push(s_group);
-        if !o_group.children.is_empty() {
-            overlay_nodes.push(o_group);
-        }
     }
 
     Ok(Transformed {
@@ -378,7 +366,7 @@ pub fn transform_pool(pool: &DescriptorPool, options: &Options) -> Result<Transf
     })
 }
 
-fn method_effect(method: &prost_reflect::MethodDescriptor) -> (&'static str, &'static str) {
+fn method_effect(method: &prost_reflect::MethodDescriptor) -> &'static str {
     // MethodOptions.IdempotencyLevel: 0=IDEMPOTENCY_UNKNOWN, 1=NO_SIDE_EFFECTS, 2=IDEMPOTENT
     match method
         .method_descriptor_proto()
@@ -386,9 +374,8 @@ fn method_effect(method: &prost_reflect::MethodDescriptor) -> (&'static str, &'s
         .as_ref()
         .and_then(|o| o.idempotency_level)
     {
-        Some(1) => ("read", "observe"),
-        Some(2) => ("write", "write"),
-        _ => ("write", "mutate"),
+        Some(1) => "read",
+        _ => "write",
     }
 }
 
@@ -1067,21 +1054,13 @@ mod tests {
             out.spec
         );
 
-        // MethodOptions.idempotency_level -> Usage effect + overlay nusage-effect + nusage-require.
+        // MethodOptions.idempotency_level -> Usage effect, and `--auth` -> nusage-require.
         assert!(out.spec.contains("effect=\"read\""), "{}", out.spec);
         let overlay = out.overlay.as_deref().expect("overlay");
         assert!(
             overlay.contains(
                 r#"nusage-require "credential:catalog" env="CATALOG_TOKEN" secret=#true help="catalog gRPC authentication token""#
             ),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains("nusage-effect \"observe\" authority=\"network\""),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains("nusage-effect \"write\" authority=\"network\""),
             "{overlay}"
         );
 

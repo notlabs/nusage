@@ -15,7 +15,6 @@ use std::path::Path;
 
 use usage::kdl::{KdlDocument, KdlNode};
 
-use crate::effect::{EffectKind, EffectSpec};
 use crate::http::{
     Auth, Http, bool_prop, first_arg, parse_auth, prop, read_http, read_schema_file,
 };
@@ -29,31 +28,6 @@ pub enum Protocol {
     Rpc(Rpc),
     Mcp(Mcp),
     Grpc(Grpc),
-}
-
-impl Protocol {
-    /// Derive a fallback static effect for a command when no explicit `nusage-effect` is declared.
-    pub fn effect(&self, path: &CommandPath) -> Option<EffectSpec> {
-        match self {
-            Protocol::Http(http) => http
-                .commands
-                .get(path)
-                .map(|req| EffectSpec::from_http_method(&req.method)),
-            Protocol::Graphql(gql) => gql.commands.get(path).map(|op| {
-                let kind = match op.operation.as_str() {
-                    "mutation" => EffectKind::Mutate,
-                    _ => EffectKind::Observe,
-                };
-                EffectSpec {
-                    kind,
-                    authority: "network".to_string(),
-                    reads: Vec::new(),
-                    writes: Vec::new(),
-                }
-            }),
-            Protocol::Rpc(_) | Protocol::Mcp(_) | Protocol::Grpc(_) => None,
-        }
-    }
 }
 
 /// Read a protocol mapping sidecar, detecting the protocol from an explicit `protocol "..."` root node or from the filename extension (`.http.kdl`, `.graphql.kdl`, `.rpc.kdl`, `.mcp.kdl`, `.grpc.kdl`).

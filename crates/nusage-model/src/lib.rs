@@ -21,9 +21,7 @@ pub use nusage_spec::http::{Auth, Location};
 pub use nusage_spec::protocol::{
     GrpcStreaming, McpOpKind, McpTransport, ParamStructure, RpcFraming, RpcTransport,
 };
-pub use nusage_spec::{
-    CommandPath, Diagnostic, EffectKind, EffectSpec, ErrorChannel, ErrorMatcher, RequirementSpec,
-};
+pub use nusage_spec::{CommandPath, Diagnostic, ErrorChannel, ErrorMatcher, RequirementSpec};
 pub use nushell_schema::{Conversion, Fill, NuType, Shape, Step};
 
 use nu_protocol::Type;
@@ -235,9 +233,9 @@ pub struct Command {
     /// Header nodes carried verbatim, in header order.
     pub attributes: Vec<String>,
     pub execution: Execution,
-    /// Static effect & authority metadata declared via `nusage-effect` or derived from `.http.kdl`.
+    /// The worst that a call can do, from the `effect=` of the command and its parameters.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effect: Option<EffectSpec>,
+    pub effect: Option<usage::SpecCommandEffect>,
     /// Declared capability requirements (`nusage-require`), distinct from `effect`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<RequirementSpec>,

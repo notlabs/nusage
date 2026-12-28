@@ -7,7 +7,7 @@ bin "swagger-petstore"
 about "Swagger Petstore"
 long_about "A sample API that uses a petstore as an example.\n\nThe long story."
 version "1.0.0"
-cmd "list-pets" help="List all pets" {
+cmd "list-pets" effect="read" help="List all pets" {
     flag "--limit" help="How many items to return at one time (max 100)" {
         arg (int)"<LIMIT>"
     }
@@ -26,18 +26,18 @@ cmd "list-pets" help="List all pets" {
         schema file="schemas/list-pets.schema.json"
     }
 }
-cmd "create-pets" help="Create a pet" {
+cmd "create-pets" effect="write" help="Create a pet" {
     output "json" framing="json" default=#true {
         schema file="schemas/create-pets.schema.json"
     }
 }
-cmd "show-pet-by-id" help="Info for a specific pet" {
+cmd "show-pet-by-id" effect="read" help="Info for a specific pet" {
     arg (int)"<pet-id>" help="The id of the pet"
     output "json" framing="json" default=#true {
         schema file="schemas/show-pet-by-id.schema.json"
     }
 }
-cmd "delete-pets-pet-id" help="Remove a pet." deprecated=#true {
+cmd "delete-pets-pet-id" effect="destructive" help="Remove a pet." deprecated=#true {
     flag "--force" required=#true {
         arg (bool)"<FORCE>"
     }

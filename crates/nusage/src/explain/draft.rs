@@ -299,7 +299,7 @@ impl Draft {
                 original_argv: None,
                 injected: None,
                 wire: None,
-                effect: selected.and_then(|c| super::ExplainEffect::from_command(c, None)),
+                effect: selected.and_then(|c| c.effect),
                 requirements: selected.map(|c| c.requirements.clone()).unwrap_or_default(),
             })
         };

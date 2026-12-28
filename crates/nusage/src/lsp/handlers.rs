@@ -447,7 +447,7 @@ impl State {
         // Hovering on the `#USAGE` or `#NUSAGE` directive marker itself.
         if !is_kdl_file && col < prefix_len {
             let md = if is_nusage {
-                "**`#NUSAGE`** — nusage extension header block.\n\nDeclares typed script contracts outside `#USAGE` (`nusage-error`, `nusage-input`, `nusage-effect`, `nusage-require`) so Mise and raw `usage` parse `#USAGE` cleanly."
+                "**`#NUSAGE`** — nusage extension header block.\n\nDeclares typed script contracts outside `#USAGE` (`nusage-error`, `nusage-input`, `nusage-require`) so Mise and raw `usage` parse `#USAGE` cleanly."
             } else {
                 "**`#USAGE`** — Usage KDL interface header.\n\nDeclares CLI arguments, flags, subcommands, clauses, and typed outputs; nusage derives `$usage`'s static Nushell type and argument parser from these nodes."
             };
@@ -1030,10 +1030,6 @@ fn describe_header_node(
             }
             Some("**`nusage-input`** — Declares the typed pipeline (`$in`) contract accepted by this command.".into())
         }
-        "nusage-effect" => Some(
-            "**`nusage-effect`** — Declares the static effect kind (`pure`, `read`, `write`, `observe`, `mutate`, `delegate`) and authority of this command, which `nus model` and `nus explain` show."
-                .into(),
-        ),
         "nusage-require" => Some(
             "**`nusage-require`** — Declares a host capability or environment variable required by this command. A script does not start without the variable in `env=`. With `secret=#true`, no parameter may take that variable."
                 .into(),

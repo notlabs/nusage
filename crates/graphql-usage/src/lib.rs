@@ -1,4 +1,4 @@
-//! A GraphQL schema (introspection JSON or SDL) as a canonical Usage spec, with the `.graphql.kdl` wire mapping, capability/effect overlay, and bundled JSON Schemas beside it.
+//! A GraphQL schema (introspection JSON or SDL) as a canonical Usage spec, with the `.graphql.kdl` wire mapping, overlay with the requirements, and bundled JSON Schemas beside it.
 //!
 //! Root `Query` and `Mutation` fields are auto-generated directly from the schema—no hand-written `.graphql` operation files are required.
 //! Pagination/connection envelopes (`items`, `nodes`, `edges`, `pageInfo`) and polymorphic union/interface types emit inline fragments (`... on Type { ... }`) while skipping heavy or cyclic nested collections by default, exposing skipped nested fields via `--select` (plus `--fields` and raw `query`).
@@ -153,7 +153,7 @@ pub struct Transformed {
     pub spec: String,
     /// Companion `.graphql.kdl` mapping.
     pub graphql: String,
-    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    /// Optional overlay with the requirements (`nusage-require`).
     pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas keyed by relative path (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
@@ -866,7 +866,7 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     }
     gql_nodes.extend(auth_nodes(&options.auths));
 
-    let mut overlay_nodes = auth_requirements(&bin, "GraphQL", &options.auths);
+    let overlay_nodes = auth_requirements(&bin, "GraphQL", &options.auths);
     let mut schemas = BTreeMap::new();
     let mut used_names = BTreeSet::new();
 
@@ -883,7 +883,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                     build_root_field_cmd(schema, "query", field, &cmd_name, &mut schemas);
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
-                overlay_nodes.push(effect_overlay_cmd(&cmd_name, "observe"));
             }
         }
         if let Some(m_name) = &schema.mutation_type
@@ -898,7 +897,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                     build_root_field_cmd(schema, "mutation", field, &cmd_name, &mut schemas);
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
-                overlay_nodes.push(effect_overlay_cmd(&cmd_name, "mutate"));
             }
         }
     }
@@ -955,14 +953,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
                 );
                 spec_nodes.push(s_node);
                 gql_nodes.push(g_node);
-                overlay_nodes.push(effect_overlay_cmd(
-                    &cmd_name,
-                    if op_kind == "mutation" {
-                        "mutate"
-                    } else {
-                        "observe"
-                    },
-                ));
             }
         }
     }
@@ -992,7 +982,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
     );
     raw_spec.push(json_output());
     spec_nodes.push(raw_spec);
-    overlay_nodes.push(effect_overlay_cmd(raw_cmd_name, "mutate"));
 
     let mut raw_gql = Node::new("cmd").arg(raw_cmd_name).prop_bool("raw", true);
     raw_gql.push(Node::new("query_arg").arg("query"));
@@ -1006,16 +995,6 @@ fn transform_schema(schema: &Schema, options: &Options) -> Result<Transformed, E
         overlay: (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes)),
         schemas,
     })
-}
-
-fn effect_overlay_cmd(cmd_name: &str, effect: &str) -> Node {
-    let mut cmd = Node::new("cmd").arg(cmd_name);
-    cmd.push(
-        Node::new("nusage-effect")
-            .arg(effect)
-            .prop("authority", "network"),
-    );
-    cmd
 }
 
 fn unique_name(base: String, suffix: &str, used: &mut BTreeSet<String>) -> String {
@@ -2058,9 +2037,6 @@ mod tests {
             .find(|line| line.starts_with(r#"cmd "query""#))
             .unwrap();
         assert!(raw.contains(r#"effect="write""#));
-        let overlay = out.overlay.as_deref().unwrap();
-        assert!(overlay.contains("cmd \"query\" {\n    nusage-effect \"mutate\""));
-        assert!(overlay.contains("cmd \"traces\" {\n    nusage-effect \"observe\""));
 
         assert!(out.graphql.contains(
             "default_selection \"items { traceId serviceName hasError __EXTRA__ } hasNextPage endCursor\""
@@ -2204,20 +2180,12 @@ mod tests {
             "{find_schema}"
         );
         assert!(out.schemas.contains_key("schemas/run-reindex.schema.json"));
-        // Overlay emits `nusage-require` from `--auth` and `nusage-effect` per command.
+        // Overlay emits `nusage-require` from `--auth`.
         let overlay = out.overlay.as_deref().unwrap();
         assert!(
             overlay.contains(
                 r#"nusage-require "credential:library" env="LIBRARY_TOKEN" secret=#true"#
             ),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains(r#"nusage-effect "observe" authority="network""#),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains(r#"nusage-effect "mutate" authority="network""#),
             "{overlay}"
         );
 

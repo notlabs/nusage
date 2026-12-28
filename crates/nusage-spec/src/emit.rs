@@ -469,7 +469,7 @@ pub struct OutputBundle<'a> {
     pub sidecar_ext: &'a str,
     /// Companion protocol mapping KDL document.
     pub sidecar: &'a str,
-    /// Optional capability/effect overlay (`<name>.overlay.kdl`).
+    /// Optional overlay with the requirements (`<name>.overlay.kdl`).
     pub overlay: Option<&'a str>,
     /// Optional typed-error overlay (`<name>.errors.overlay.kdl`).
     pub errors_overlay: Option<&'a str>,
@@ -488,9 +488,11 @@ impl OutputBundle<'_> {
             &out_dir.join(format!("{stem}.{}.kdl", self.sidecar_ext)),
             self.sidecar,
         )?;
-        if let Some(overlay) = self.overlay {
-            write_text(&out_dir.join(format!("{stem}.overlay.kdl")), overlay)?;
-        }
+        // Written even when nothing is required, so that a command line can always name it and no old one stays.
+        write_text(
+            &out_dir.join(format!("{stem}.overlay.kdl")),
+            self.overlay.unwrap_or_default(),
+        )?;
         if let Some(errors) = self.errors_overlay {
             write_text(&out_dir.join(format!("{stem}.errors.overlay.kdl")), errors)?;
         }

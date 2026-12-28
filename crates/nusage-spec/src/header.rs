@@ -102,8 +102,6 @@ pub struct ScriptHeader {
     pub errors: crate::errors::CommandErrors,
     /// Declared `nusage-input` contracts lifted from this script's header (and nested `cmd` blocks).
     pub inputs: crate::input::CommandInputs,
-    /// Declared `nusage-effect` annotations lifted from this script's header (and nested `cmd` blocks).
-    pub effects: crate::effect::CommandEffects,
     /// Declared `nusage-require` capability requirements lifted from this script's header.
     pub requirements: crate::require::CommandRequirements,
 }
@@ -115,7 +113,7 @@ fn header_line(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("# [USAGE]"))
 }
 
-/// Lines that declare nusage-only extensions (`nusage-input`, `nusage-error`, `nusage-effect`, `nusage-require`) outside `#USAGE`, so Mise and raw `usage` parse `#USAGE` without warnings or dropped contracts.
+/// Lines that declare nusage-only extensions (`nusage-input`, `nusage-error`, `nusage-require`) outside `#USAGE`, so Mise and raw `usage` parse `#USAGE` without warnings or dropped contracts.
 fn nusage_header_line(line: &str) -> Option<&str> {
     line.strip_prefix("#NUSAGE")
         .or_else(|| line.strip_prefix("#[NUSAGE]"))
@@ -165,7 +163,7 @@ pub fn extract_nusage_lines(path: &Path, source: &str) -> Result<Vec<(usize, Str
 pub(crate) fn is_nusage_extension_node(name: &str) -> bool {
     matches!(
         name,
-        crate::errors::NODE | crate::input::NODE | crate::effect::NODE | crate::require::NODE
+        crate::errors::NODE | crate::input::NODE | crate::require::NODE
     )
 }
 
@@ -231,10 +229,9 @@ fn validate_nusage_only_nodes(
         return Err(Diagnostic::new(
             path,
             format!(
-                "`#NUSAGE` only accepts nusage extension nodes (`{}`, `{}`, `{}`, `{}`, or `output` carrying `{}`/`{DECODE}`); declare `{name}` in `#USAGE`",
+                "`#NUSAGE` only accepts nusage extension nodes (`{}`, `{}`, `{}`, or `output` carrying `{}`/`{DECODE}`); declare `{name}` in `#USAGE`",
                 crate::input::NODE,
                 crate::errors::NODE,
-                crate::effect::NODE,
                 crate::require::NODE,
                 crate::args::NODE,
             ),
@@ -1096,14 +1093,12 @@ fn read_source(
         }
     };
     let mut output_args = crate::args::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
-    let mut effects = crate::effect::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
     let mut inputs = crate::input::lift(&mut merged_doc, spec_path_ref, &[], &merged_line_of)?;
     let mut requirements = crate::require::lift(&mut merged_doc, spec_path_ref, &merged_line_of)?;
     let mut errors = crate::errors::lift(&mut merged_doc, spec_path_ref, &[], &merged_line_of)?;
     let mut for_usage = merged_doc.clone();
     let stripped_decodes = strip_decodes(&mut for_usage);
     let lifted_any = !output_args.is_empty()
-        || !effects.is_empty()
         || !inputs.is_empty()
         || !requirements.is_empty()
         || !errors.is_empty()
@@ -1147,14 +1142,12 @@ fn read_source(
             &mut nusage_decodes,
         )?;
         let n_output_args = crate::args::lift(&mut nusage_doc, path, &nusage_line_of)?;
-        let n_effects = crate::effect::lift(&mut nusage_doc, path, &nusage_line_of)?;
         let n_inputs = crate::input::lift(&mut nusage_doc, path, &[], &nusage_line_of)?;
         let n_requirements = crate::require::lift(&mut nusage_doc, path, &nusage_line_of)?;
         let n_errors = crate::errors::lift(&mut nusage_doc, path, &[], &nusage_line_of)?;
         for (p, by_output) in n_output_args {
             output_args.entry(p).or_default().extend(by_output);
         }
-        effects.extend(n_effects);
         inputs.extend(n_inputs);
         for (p, reqs) in n_requirements {
             requirements.entry(p).or_default().extend(reqs);
@@ -1254,7 +1247,6 @@ fn read_source(
         output_args,
         errors,
         inputs,
-        effects,
         requirements,
     })
 }

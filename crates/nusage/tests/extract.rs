@@ -154,7 +154,7 @@ fn openapi_194_warnings_name_fields_and_auth_uses_the_service_variables() {
     assert!(!stderr.contains("s3cret"));
     let out = openapi_usage::transform(&doc, &Default::default()).unwrap();
     assert!(out.http.contains(r#"auth "bearer""#) && !out.http.contains(r#"auth "query""#));
-    assert!(!out.overlay.unwrap().contains("nusage-require"));
+    assert_eq!(out.overlay, None);
 
     doc["info"] = json!({"title":123, "description": null});
     doc["components"] = json!({"securitySchemes":null});

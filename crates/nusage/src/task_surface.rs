@@ -343,9 +343,6 @@ fn merge_backing_subtree(
             }
         }
     }
-    if let Some(effect) = script.effect(prefix) {
-        target.effects.insert(CommandPath::root(), effect);
-    }
     let inherited_reqs = script.requirements(prefix);
     if !inherited_reqs.is_empty() {
         target
@@ -376,13 +373,6 @@ fn merge_backing_subtree(
             if !duplicate {
                 root_header.nodes.push(node);
             }
-        }
-    }
-    for (path, effect) in script.effects {
-        if let Some(rebased) = rebase_path(&path, prefix)
-            && !rebased.is_root()
-        {
-            target.effects.insert(rebased, effect);
         }
     }
     for (path, reqs) in script.requirements {

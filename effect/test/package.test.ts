@@ -3,6 +3,7 @@ import { NodeServices } from "@effect/platform-node"
 import { Effect, FileSystem } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { join } from "node:path"
+import { Reports } from "@notlabs/nusage"
 import { command, scripts } from "./support.ts"
 
 const here = join(import.meta.dirname, "..")
@@ -42,6 +43,6 @@ const { id } = await Effect.runPromise(Effect.provide(lookup({ id: "a1" }), laye
 console.log(id, Model.schemaVersion)
 `
       )
-      assert.strictEqual((yield* run(project, process.execPath, "call.ts")).trim(), "a1 1")
+      assert.strictEqual((yield* run(project, process.execPath, "call.ts")).trim(), `a1 ${Reports.Model.schemaVersion}`)
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)))
 })

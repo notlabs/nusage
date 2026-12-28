@@ -2787,7 +2787,7 @@ fn binary_completions_travel_with_the_module_and_include_overlays() {
             "src/tool.usage.kdl",
             r#"name tool
 bin tool
-nusage-effect "read"
+nusage-require "toolchain"
 cmd show {
     arg "[name]"
     flag "--config <path>" require_equals=#true
@@ -2836,7 +2836,7 @@ cmd show {
         );
     }
     let spec = std::fs::read_to_string(&sidecar).unwrap();
-    assert!(!spec.contains("nusage-effect"));
+    assert!(!spec.contains("nusage-require"));
     assert!(spec.contains("complete name"));
     std::fs::remove_dir_all(dir.join("src")).unwrap();
     std::fs::rename(dir.join("stage"), dir.join("installed")).unwrap();

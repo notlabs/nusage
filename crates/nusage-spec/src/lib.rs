@@ -7,7 +7,6 @@
 //! What usage's grammar cannot hold inside an `output`, nusage's own nodes, is taken out before usage reads the spec.
 
 mod args;
-pub mod effect;
 pub mod emit;
 mod error;
 pub mod errors;
@@ -28,7 +27,6 @@ mod secret;
 mod tree;
 
 pub use args::{NODE as ARGS_NODE, OutputArgs, flag_word};
-pub use effect::{CommandEffects, EffectKind, EffectSpec, NODE as EFFECT_NODE};
 pub use error::{Diagnostic, MissingHandler};
 pub use errors::{CommandErrors, ErrorChannel, ErrorMatcher, ErrorSpec, NODE as ERROR_NODE};
 pub use header::{

@@ -60,7 +60,7 @@ root = "packages/jj"
 depends_add = ["cargo:nusage", "cargo:clap-usage"]
 
 [task_config]
-includes = [".mise/tasks", ".config/mise/tasks"]
+includes = [".mise/tasks"]
 global_inputs = ["mise.toml"]
 # A task that declares what it reads, and what it writes or that it writes nothing, keeps
 # its result in mise's task cache.
