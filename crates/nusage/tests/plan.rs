@@ -816,10 +816,24 @@ fn a_plan_needs_the_input_that_a_called_script_reads() {
         "#!/usr/bin/env nus\n$in | str length\n",
     )
     .unwrap();
+    std::fs::write(
+        dir.join("first.nu"),
+        "export-env { $in }\nexport-env { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("later.nu"),
+        "export-env { 1 }\nexport-env { $in }\n",
+    )
+    .unwrap();
     let script = dir.join("script.nu");
     for (body, kind) in [
         ("./reads.nu", AnalysisKind::Open),
         ("def main [] { ./reads.nu }", AnalysisKind::Open),
+        ("export-env { ./reads.nu }", AnalysisKind::Open),
+        ("use first.nu", AnalysisKind::Open),
+        ("overlay use first.nu", AnalysisKind::Open),
+        ("use later.nu", AnalysisKind::Closed),
         ("'text' | ./reads.nu", AnalysisKind::Closed),
         ("let n = 1\n./reads.nu", AnalysisKind::Closed),
     ] {

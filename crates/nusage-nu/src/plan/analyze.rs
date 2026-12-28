@@ -922,8 +922,11 @@ fn walk_call(
             _ => None,
         };
         if let Some(id) = module {
+            // Only the first of them gets the input.
+            let mut input = ctx.passed();
             for &bid in &ctx.prog.working_set.get_module(id).env_blocks {
-                walk_block(ctx, bid, Input::Other, guard, state);
+                walk_block(ctx, bid, input, guard, state);
+                input = Input::Other;
             }
             return;
         }
@@ -1095,6 +1098,8 @@ fn walk_call(
             Expr::Closure(bid) | Expr::RowCondition(bid) if is_builtin => {
                 walk_closure(ctx, *bid, passed, guard, state);
             }
+            // The body of `export-env` gets it too.
+            Expr::Block(_) => walk_expr(ctx, e, guard, state),
             _ => walk_part(ctx, e, guard, state),
         }
     }
@@ -1611,6 +1616,10 @@ mod tests {
                 "stdin:undeclared",
             ),
             ("with-env {A: 1} { $in }", "stdin:undeclared"),
+            (
+                "export-env { read }\ndef read [] { $in }",
+                "stdin:undeclared",
+            ),
             ("let n = 1\n$in", "stdin:undeclared"),
             (
                 "def main [] { 1 }\ndef \"main show\" [] { $in }",
