@@ -1,7 +1,6 @@
 use std::path::Path;
 
-use nusage::{AnalysisKind, EffectStatus, PlanOptions, parse_context_json, plan};
-use nushell_schema::validate::Schema;
+use nusage::parse_context_json;
 use serde_json::json;
 
 #[test]
@@ -15,10 +14,9 @@ fn task_only_choices_survive_the_script_handoff() {
             "usage_spec":{"name":"project:report","cmd":{"name":"project:report",
               "args":[{"name":"name","usage":"<name>","required":true,"choices":choices}]}}
         });
-        std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
             .args([
-                "plan",
-                "--strict",
+                "explain",
                 "--context-json",
                 &task.to_string(),
                 "report",
@@ -26,31 +24,28 @@ fn task_only_choices_survive_the_script_handoff() {
                 "outside",
             ])
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
     let provider = format!("echo touched > '{}' && echo dev", marker.display());
     let unresolved = run(json!({"choices":[],"run":provider,"strict":true}));
-    assert_eq!(unresolved.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&unresolved.stdout).unwrap();
-    assert!(
-        report["analysis"]["unsupported_reasons"]
-            .to_string()
-            .contains("$usage.args.name")
+    assert!(unresolved["valid"].is_null(), "{unresolved}");
+    assert_eq!(
+        unresolved["diagnostics"][0]["path"],
+        json!(["args", "name"])
     );
-    assert!(
-        run(json!({"choices":[],"run":provider,"strict":false}))
-            .status
-            .success()
-    );
-    assert!(!run(json!({"choices":["dev"]})).status.success());
+    let open = run(json!({"choices":[],"run":provider,"strict":false}));
+    assert_eq!(open["valid"], true, "{open}");
+    let refused = run(json!({"choices":["dev"]}));
+    assert_eq!(refused["valid"], false, "{refused}");
     assert!(!marker.exists());
 }
 
 #[test]
-fn native_run_entries_survive_planning_without_expansion() {
+fn native_run_entries_keep_their_templates() {
     let task = json!({
         "name": "demo:produce",
-        "outputs": {"auto": true},
         "run": [
             "echo before",
             {"task": "declare", "args": ["two words", "--format={{ usage.format }}"]},
@@ -65,40 +60,16 @@ fn native_run_entries_survive_planning_without_expansion() {
     });
     let context = parse_context_json(&task.to_string()).unwrap();
     let snapshot = serde_json::to_value(&context.task).unwrap();
-    assert_eq!(snapshot["outputs"], task["outputs"]);
+    assert_eq!(snapshot["run"], task["run"]);
     assert_eq!(snapshot["usage_spec"], task["usage_spec"]);
-
-    let report = plan(
-        Path::new("demo:produce"),
-        &PlanOptions {
-            context: Some(context),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(report.analysis.kind, AnalysisKind::Unsupported);
-    assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
-    assert!(
-        report
-            .analysis
-            .still_requires
-            .iter()
-            .any(|r| r.capability == "mise:run-expansion")
-    );
-    let document = serde_json::to_value(report).unwrap();
-    assert_eq!(document["call"]["task_run"], task["run"]);
-    let schema = serde_json::from_str(include_str!("../schemas/plan-report.schema.json")).unwrap();
-    let findings = Schema::new(&schema).unwrap().findings(&document);
-    assert!(findings.is_empty(), "{findings:?}");
 }
 
 #[test]
 fn task_snapshots_keep_paths_and_reject_malformed_entries() {
-    let raw = json!({"task": {"name": "build", "outputs": ["dist/*"], "run": ["build"]}});
+    let raw = json!({"task": {"name": "build", "run": ["build"]}});
     let context = parse_context_json(&raw.to_string()).unwrap();
     assert_eq!(serde_json::to_value(context.task).unwrap(), raw["task"]);
     for bad in [
-        json!({"name":"build", "outputs":{"auto":"yes"}}),
         json!({"name":"build", "run":[{"task":"build","args":"--flag"}]}),
         json!({"name":"build", "run":[{"task":"a","tasks":["b"]}]}),
     ] {

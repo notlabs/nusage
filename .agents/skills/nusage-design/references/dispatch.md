@@ -27,7 +27,7 @@ Both layouts still receive the same record, and `$usage.cmd` is `[show]` in each
 {cmd: [show], args: {id: 41}, flags: {env: dev}}
 ```
 
-Only the plan changes. It names the new file and `main`, so a reader can find the code.
+`nus parse` and `nus explain` give the same answer for each, too.
 The test runs both layouts with only Nu on `PATH`, because neither may depend on [[Mise]].
 
 ## What `nus check` can prove

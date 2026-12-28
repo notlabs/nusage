@@ -37,11 +37,6 @@ export interface ModelOptions
 
 export interface ExplainOptions extends ReportOptions, Flags<Cli.ExplainArgs, "script" | "args" | "mise" | Files> {}
 
-/** Without `strict`: it changes the exit code, and the report says as much. */
-export interface PlanOptions
-  extends ReportOptions, Flags<Cli.PlanArgs, "script" | "args" | "mise" | "strict" | Files>
-{}
-
 export interface InspectOptions extends ReportOptions, Flags<Cli.InspectArgs, "script" | "context" | "context_json"> {}
 
 export interface ObserveOptions
@@ -172,8 +167,6 @@ export class Nus extends Context.Service<Nus, {
     input: Input,
     options?: ExplainOptions
   ): Effect.Effect<Reports.ExplainReport.ExplainReport, NusFailure>
-  /** What running the script would do: effects, requirements and the program left to run. */
-  plan(target: Target, input: Input, options?: PlanOptions): Effect.Effect<Reports.PlanReport.PlanReport, NusFailure>
   /** The calls a script makes and the findings on it. */
   inspect(script: string | URL, options?: InspectOptions): Effect.Effect<Reports.Inspection.Inspection, NusFailure>
   /**
@@ -269,7 +262,6 @@ export class Nus extends Context.Service<Nus, {
         }
         const model = report(Cli.model)
         const explain = report(Cli.explain)
-        const plan = report(Cli.plan)
         const inspect = report(Cli.inspect)
         const event = decode(Cli.observe)
 
@@ -316,10 +308,6 @@ export class Nus extends Context.Service<Nus, {
           explain: Effect.fn("Nus.explain")(function*(target, input, { context, ...flags } = {}) {
             const { name, ...given } = yield* invocation(target, input, context)
             return yield* explain({ ...flags, ...given, script: name })
-          }, Effect.scoped),
-          plan: Effect.fn("Nus.plan")(function*(target, input, { context, ...flags } = {}) {
-            const { name, ...given } = yield* invocation(target, input, context)
-            return yield* plan({ ...flags, ...given, script: name })
           }, Effect.scoped),
           inspect: Effect.fn("Nus.inspect")(function*(script, { context, ...flags } = {}) {
             return yield* inspect({ ...flags, ...yield* files({ context }), script: yield* file(script) })

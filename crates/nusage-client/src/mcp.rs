@@ -1,4 +1,4 @@
-//! Persistent `rmcp` MCP client pool supporting stateful stdio child processes and Streamable HTTP servers, full server introspection (`tools`, `resources`, `resource_templates`, `prompts`), `completion/complete`, server notifications (`progress`, `logging`, `list_changed`, `resource_updated`), and OAuth2 bearer refresh.
+//! Persistent `rmcp` MCP client pool supporting stateful stdio child processes and Streamable HTTP servers, full server introspection (`tools`, `resources`, `resource_templates`, `prompts`), `completion/complete`, and server notifications (`progress`, `logging`, `list_changed`, `resource_updated`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -120,16 +120,6 @@ pub enum McpEvent {
     ResourceUpdated {
         uri: String,
     },
-}
-
-/// OAuth2 `refresh_token` configuration for refreshing HTTP MCP bearer tokens on 401 responses.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OAuth2RefreshConfig {
-    pub token_url: String,
-    pub refresh_token: String,
-    pub client_id: String,
-    pub client_secret: Option<String>,
-    pub scope: Option<String>,
 }
 
 #[derive(Default)]
@@ -264,7 +254,7 @@ impl PooledMcpSession {
     }
 }
 
-type McpSessionKey = (McpTarget, Option<PathBuf>, Option<OAuth2RefreshConfig>);
+type McpSessionKey = (McpTarget, Option<PathBuf>);
 
 struct ActiveOp {
     key: McpSessionKey,
@@ -276,7 +266,6 @@ struct ActiveOp {
 struct McpPoolState {
     sessions: HashMap<McpSessionKey, PooledMcpSession>,
     key_locks: HashMap<McpSessionKey, Weak<AsyncMutex<()>>>,
-    bearer_overrides: HashMap<McpSessionKey, String>,
     next_op_id: u64,
     active_ops: HashMap<u64, ActiveOp>,
 }
@@ -310,7 +299,7 @@ impl Drop for OpGuard {
 }
 
 fn key_matches_filter(key: &McpSessionKey, filter: Option<&str>) -> bool {
-    let (target, cwd, _) = key;
+    let (target, cwd) = key;
     filter.is_none_or(|f| {
         target.describe().contains(f)
             || cwd
@@ -343,14 +332,6 @@ pub(crate) fn build_streamable_http_transport(
     url: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
-    build_streamable_http_transport_with_override(url, headers, None)
-}
-
-fn build_streamable_http_transport_with_override(
-    url: &str,
-    headers: &BTreeMap<String, String>,
-    override_token: Option<&str>,
-) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
     let mut cfg =
         StreamableHttpClientTransportConfig::with_uri(url).reinit_on_expired_session(false);
     let mut custom = HashMap::new();
@@ -369,9 +350,6 @@ fn build_streamable_http_transport_with_override(
             custom.insert(name, val);
         }
     }
-    if let Some(fresh) = override_token {
-        cfg.auth_header = Some(fresh.to_string());
-    }
     cfg.custom_headers = custom;
     Ok(StreamableHttpClientTransport::with_client(
         mcp_http_client(url).clone(),
@@ -383,7 +361,6 @@ async fn serve_transport(
     target: &McpTarget,
     cwd: Option<&Path>,
     handler: McpClientHandler,
-    override_token: Option<&str>,
 ) -> Result<RunningService<RoleClient, McpClientHandler>, Error> {
     match target {
         McpTarget::Stdio { command, args } => {
@@ -401,8 +378,7 @@ async fn serve_transport(
                 .map_err(|e| Error::Mcp(format!("MCP stdio initialize failed: {e}")))
         }
         McpTarget::Http { url, headers } => {
-            let transport =
-                build_streamable_http_transport_with_override(url, headers, override_token)?;
+            let transport = build_streamable_http_transport(url, headers)?;
             handler
                 .serve(transport)
                 .await
@@ -420,7 +396,6 @@ async fn serve_transport(
 pub struct McpPool {
     state: Arc<StdMutex<McpPoolState>>,
     cwd: Option<PathBuf>,
-    oauth_refresh: Option<OAuth2RefreshConfig>,
 }
 
 impl McpPool {
@@ -433,15 +408,7 @@ impl McpPool {
         Self {
             state: self.state.clone(),
             cwd,
-            oauth_refresh: self.oauth_refresh.clone(),
         }
-    }
-
-    /// Return a handle configured with OAuth2 refresh-token credentials for HTTP MCP targets.
-    pub fn with_oauth_refresh(&self, config: OAuth2RefreshConfig) -> Self {
-        let mut cloned = self.clone();
-        cloned.oauth_refresh = Some(config);
-        cloned
     }
 
     fn session_key(&self, target: &McpTarget) -> McpSessionKey {
@@ -452,11 +419,7 @@ impl McpPool {
                 .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
             McpTarget::Http { .. } | McpTarget::WebMcp { .. } => None,
         };
-        let oauth_id = match target {
-            McpTarget::Http { .. } => self.oauth_refresh.clone(),
-            McpTarget::Stdio { .. } | McpTarget::WebMcp { .. } => None,
-        };
-        (target.clone(), cwd, oauth_id)
+        (target.clone(), cwd)
     }
 
     fn begin_op(&self, key: &McpSessionKey) -> OpGuard {
@@ -489,106 +452,6 @@ impl McpPool {
         let lock = Arc::new(AsyncMutex::new(()));
         state.key_locks.insert(key.clone(), Arc::downgrade(&lock));
         lock
-    }
-
-    async fn refresh_oauth_token(&self, key: &McpSessionKey) -> Result<Option<String>, Error> {
-        let Some(cfg) = &self.oauth_refresh else {
-            return Ok(None);
-        };
-        let mut form = vec![
-            ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", cfg.refresh_token.clone()),
-            ("client_id", cfg.client_id.clone()),
-        ];
-        if let Some(secret) = &cfg.client_secret {
-            form.push(("client_secret", secret.clone()));
-        }
-        if let Some(scope) = &cfg.scope {
-            form.push(("scope", scope.clone()));
-        }
-        let resp = crate::http_client()
-            .post(&cfg.token_url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(encode_form_urlencoded(&form))
-            .send()
-            .await
-            .map_err(|e| {
-                Error::Http(format!(
-                    "OAuth2 refresh `{}`: {}",
-                    crate::shown_url(&cfg.token_url),
-                    e.without_url()
-                ))
-            })?;
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| Error::Http(format!("OAuth2 refresh body: {}", e.without_url())))?;
-        if !status.is_success() {
-            return Err(Error::Http(format!(
-                "OAuth2 refresh `{}` answered {status}: {body}",
-                crate::shown_url(&cfg.token_url)
-            )));
-        }
-        let json: Value = serde_json::from_str(&body)?;
-        let token = json
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Mcp("OAuth2 refresh response missing `access_token`".into()))?
-            .to_string();
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.bearer_overrides.insert(key.clone(), token.clone());
-        }
-        Ok(Some(token))
-    }
-
-    async fn serve_with_oauth_retry(
-        &self,
-        key: &McpSessionKey,
-        target: &McpTarget,
-        handler: McpClientHandler,
-    ) -> Result<RunningService<RoleClient, McpClientHandler>, Error> {
-        match target {
-            McpTarget::Http { url, headers } => {
-                let override_token = {
-                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state.bearer_overrides.get(key).cloned()
-                };
-                let transport = build_streamable_http_transport_with_override(
-                    url,
-                    headers,
-                    override_token.as_deref(),
-                )?;
-                match handler.clone().serve(transport).await {
-                    Ok(svc) => Ok(svc),
-                    Err(err)
-                        if self.oauth_refresh.is_some()
-                            && is_structured_init_auth_challenge(&err) =>
-                    {
-                        if let Some(fresh_token) = self.refresh_oauth_token(key).await? {
-                            let fresh_transport = build_streamable_http_transport_with_override(
-                                url,
-                                headers,
-                                Some(&fresh_token),
-                            )?;
-                            handler
-                                .serve(fresh_transport)
-                                .await
-                                .map_err(http_init_error)
-                        } else {
-                            Err(http_init_error(err))
-                        }
-                    }
-                    Err(err) => Err(http_init_error(err)),
-                }
-            }
-            _ => serve_transport(target, self.cwd.as_deref(), handler, None).await,
-        }
     }
 
     async fn connect_with_op(
@@ -632,7 +495,7 @@ impl McpPool {
             _ = op.cancel.cancelled() => {
                 return Err(Error::Mcp("MCP session was closed".into()));
             }
-            res = target.discovery("initialize", self.serve_with_oauth_retry(&key, target, handler.clone())) => res??,
+            res = target.discovery("initialize", serve_transport(target, self.cwd.as_deref(), handler.clone())) => res??,
         };
 
         let entry = PooledMcpSession::new(service, handler);
@@ -919,7 +782,6 @@ impl McpPool {
     /// Call an MCP tool on a warm pooled session and convert the result into structured JSON.
     ///
     /// Replaces a dead cached session before dispatch, but never retries `tools/call` on a dead transport once dispatched because the server may have already committed a non-idempotent mutation before disconnecting.
-    /// When an HTTP target receives an authorization challenge and OAuth2 refresh is configured, refreshes the bearer token and retries once.
     pub async fn call_tool(
         &self,
         target: &McpTarget,
@@ -941,25 +803,8 @@ impl McpPool {
         let key = self.session_key(target);
         let op = self.begin_op(&key);
         let entry = self.connect_live_before_dispatch(target, &op).await?;
-        match entry.service.call_tool(params.clone()).await {
+        match entry.service.call_tool(params).await {
             Ok(result) => Ok(result),
-            Err(err)
-                if is_structured_service_auth_challenge(&err) && self.oauth_refresh.is_some() =>
-            {
-                if matches!(target, McpTarget::Http { .. })
-                    && self.refresh_oauth_token(&key).await?.is_some()
-                {
-                    self.evict_if_same(&key, &entry);
-                    let fresh = self.connect_with_op(target, &op).await?;
-                    fresh
-                        .service
-                        .call_tool(params)
-                        .await
-                        .map_err(|e| map_mcp_service_error(&op_name, e))
-                } else {
-                    Err(map_mcp_service_error(&op_name, err))
-                }
-            }
             Err(err) => {
                 if is_dead_transport_error(&entry.service, &err) {
                     self.evict_if_same(&key, &entry);
@@ -1102,7 +947,7 @@ impl McpPool {
         let mut out: Vec<String> = state
             .sessions
             .keys()
-            .map(|(target, _, _)| target.describe())
+            .map(|(target, _)| target.describe())
             .collect();
         out.sort();
         out
@@ -1125,9 +970,6 @@ impl McpPool {
                     removed.push(entry);
                 }
             }
-            state
-                .bearer_overrides
-                .retain(|k, _| !key_matches_filter(k, filter));
             let mut ops_to_cancel = Vec::new();
             for op in state.active_ops.values() {
                 if key_matches_filter(&op.key, filter) {
@@ -1198,7 +1040,7 @@ pub(crate) fn complete_params(
 }
 
 // rmcp wraps the reqwest error in both initialization and later calls.
-// Wait until after the OAuth and retry decisions, which need the original error.
+// Wait until after the retry decision, which needs the original error.
 fn transport_message(error: DynamicTransportError) -> String {
     let http = match error
         .error
@@ -1327,96 +1169,9 @@ pub(crate) fn tool_result_to_json(result: CallToolResult) -> Result<Value, Error
     Ok(raw)
 }
 
-/// Whether the server refused the token, going by the types of the error and not by its text.
-/// A 401 without a `WWW-Authenticate` header in answer to a POST is not among them: `rmcp` reports that one only as text.
-fn is_structured_http_401(err: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(http_err) = e.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
-            match http_err {
-                StreamableHttpError::AuthRequired(_) => return true,
-                StreamableHttpError::HttpStatus(status_err) if status_err.status == 401 => {
-                    return true;
-                }
-                StreamableHttpError::Client(req_err)
-                    if req_err.status() == Some(reqwest::StatusCode::UNAUTHORIZED) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        if let Some(req_err) = e.downcast_ref::<reqwest::Error>()
-            && req_err.status() == Some(reqwest::StatusCode::UNAUTHORIZED)
-        {
-            return true;
-        }
-        cur = e.source();
-    }
-    false
-}
-
-fn is_structured_service_auth_challenge(err: &rmcp::ServiceError) -> bool {
-    if err.is_authorization_required() || err.auth_challenge().is_some() {
-        return true;
-    }
-    match err {
-        rmcp::ServiceError::TransportSend(dyn_err) => {
-            is_structured_http_401(dyn_err.error.as_ref())
-        }
-        _ => false,
-    }
-}
-
-fn is_structured_init_auth_challenge(err: &rmcp::service::ClientInitializeError) -> bool {
-    if err.is_authorization_required() || err.auth_challenge().is_some() {
-        return true;
-    }
-    match err {
-        rmcp::service::ClientInitializeError::TransportError { error, .. } => {
-            is_structured_http_401(error.error.as_ref())
-        }
-        rmcp::service::ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
-            is_structured_init_auth_challenge(discover)
-                || is_structured_init_auth_challenge(fallback)
-        }
-        _ => false,
-    }
-}
-
-fn encode_form_urlencoded(pairs: &[(&str, String)]) -> String {
-    let mut out = String::new();
-    for (idx, (k, v)) in pairs.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        percent_encode_form(k, &mut out);
-        out.push('=');
-        percent_encode_form(v, &mut out);
-    }
-    out
-}
-
-fn percent_encode_form(input: &str, out: &mut String) {
-    use std::fmt::Write as _;
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::ErrorData as McpErrorData;
-    use rmcp::transport::streamable_http_client::{AuthRequiredError, HttpStatusError};
 
     #[tokio::test]
     async fn mcp_transport_errors_hide_credentials() {
@@ -1442,124 +1197,5 @@ mod tests {
             serde_json::from_str::<Introspected>("{}").is_err(),
             "empty JSON object must not deserialize as a valid Introspected catalog"
         );
-    }
-
-    #[test]
-    fn bearer_overrides_are_scoped_per_identity_and_cleared_on_close() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let base_pool = McpPool::new();
-        let oauth_a = OAuth2RefreshConfig {
-            token_url: "https://auth.example.com/token".into(),
-            refresh_token: "rt-account-a".into(),
-            client_id: "client-a".into(),
-            client_secret: None,
-            scope: None,
-        };
-        let oauth_b = OAuth2RefreshConfig {
-            token_url: "https://auth.example.com/token".into(),
-            refresh_token: "rt-account-b".into(),
-            client_id: "client-b".into(),
-            client_secret: None,
-            scope: None,
-        };
-        let pool_a = base_pool.with_oauth_refresh(oauth_a);
-        let pool_b = base_pool.with_oauth_refresh(oauth_b);
-
-        let url = "https://mcp.example.com/mcp".to_string();
-        let target_same = McpTarget::Http {
-            url: url.clone(),
-            headers: BTreeMap::new(),
-        };
-        let mut headers_b = BTreeMap::new();
-        headers_b.insert("Authorization".into(), "Bearer initial-b".into());
-        let target_b_headers = McpTarget::Http {
-            url,
-            headers: headers_b,
-        };
-
-        let key_a = pool_a.session_key(&target_same);
-        let key_b_same_target = pool_b.session_key(&target_same);
-        let key_b_diff_headers = pool_a.session_key(&target_b_headers);
-        let key_unauth = base_pool.session_key(&target_same);
-
-        assert_ne!(key_a, key_b_same_target);
-        assert_ne!(key_a, key_b_diff_headers);
-        assert_ne!(key_a, key_unauth);
-
-        {
-            let mut state = base_pool.state.lock().unwrap();
-            state
-                .bearer_overrides
-                .insert(key_a.clone(), "fresh-token-a".into());
-        }
-        {
-            let state = base_pool.state.lock().unwrap();
-            assert_eq!(
-                state.bearer_overrides.get(&key_a).map(String::as_str),
-                Some("fresh-token-a")
-            );
-            assert!(!state.bearer_overrides.contains_key(&key_b_same_target));
-            assert!(!state.bearer_overrides.contains_key(&key_b_diff_headers));
-            assert!(!state.bearer_overrides.contains_key(&key_unauth));
-        }
-
-        rt.block_on(base_pool.close(Some("mcp.example.com")));
-        assert!(base_pool.state.lock().unwrap().bearer_overrides.is_empty());
-    }
-
-    #[test]
-    fn oauth_retry_ignores_jsonrpc_text_and_requires_structured_auth_challenge() {
-        // Application / JSON-RPC errors mentioning "401" or "Unauthorized" must NEVER trigger retry.
-        let rpc_401 = rmcp::ServiceError::McpError(McpErrorData::internal_error("order 401", None));
-        assert!(!is_structured_service_auth_challenge(&rpc_401));
-
-        let rpc_unauth = rmcp::ServiceError::McpError(McpErrorData::invalid_params(
-            "Unauthorized action on record",
-            None,
-        ));
-        assert!(!is_structured_service_auth_challenge(&rpc_unauth));
-
-        // Structured HTTP 401 / AuthRequired transport challenges MUST match.
-        let auth_required = rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
-            StreamableHttpClientTransport<reqwest::Client>,
-            _,
-        >(StreamableHttpError::<
-            reqwest::Error,
-        >::AuthRequired(
-            AuthRequiredError::new("Bearer realm=\"mcp\"".into()),
-        )));
-        assert!(is_structured_service_auth_challenge(&auth_required));
-
-        let http_401 =
-            rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
-                StreamableHttpClientTransport<reqwest::Client>,
-                _,
-            >(
-                StreamableHttpError::<reqwest::Error>::HttpStatus(HttpStatusError::new(401, None)),
-            ));
-        assert!(is_structured_service_auth_challenge(&http_401));
-
-        // `rmcp` has no type for this one, and its text can hold anything the server wrote.
-        let untyped_401 = rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
-            StreamableHttpClientTransport<reqwest::Client>,
-            _,
-        >(StreamableHttpError::<
-            reqwest::Error,
-        >::UnexpectedServerResponse(
-            std::borrow::Cow::Borrowed("HTTP 401 Unauthorized: expired token"),
-        )));
-        assert!(!is_structured_service_auth_challenge(&untyped_401));
-
-        let http_500 =
-            rmcp::ServiceError::TransportSend(DynamicTransportError::new::<
-                StreamableHttpClientTransport<reqwest::Client>,
-                _,
-            >(
-                StreamableHttpError::<reqwest::Error>::HttpStatus(HttpStatusError::new(500, None)),
-            ));
-        assert!(!is_structured_service_auth_challenge(&http_500));
     }
 }

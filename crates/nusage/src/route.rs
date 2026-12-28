@@ -730,35 +730,13 @@ pub(crate) fn script_tree(
     Ok((model_with_context(&assembled, Some(facts))?, prefix))
 }
 
-/// A saved record already names a canonical path, so no argv probe is needed.
-pub(crate) fn bound(
-    root: &Path,
-    path: &CommandPath,
-    texts: &Texts,
-    explicit: Option<&SpecContext>,
-) -> Result<(Assembled, CommandTree), Diagnostic> {
-    let empty = SpecContext::default();
-    let facts = explicit.unwrap_or(&empty);
-    let mut assembled = nusage_spec::declare_for_record(root, texts, facts, path)?;
-    if let Some(missing) = assembled
-        .unresolved
-        .iter()
-        .find(|d| path.words().starts_with(d.command.words()))
-    {
-        return Err(missing.diagnostic());
-    }
-    prepare_choices(&mut assembled, false);
-    let tree = model_with_context(&assembled, Some(facts))?;
-    Ok((assembled, tree))
-}
-
 fn validator(arg: &usage::SpecArg) -> Option<&usage::SpecChoices> {
     arg.choices
         .as_ref()
         .filter(|c| c.strict && c.run().is_some())
 }
 
-/// Deferred checks keep the source field through planning and explanation.
+/// Deferred checks keep the source field through explanation.
 /// A provider check is distinct from an unsuccessful validation.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Pending {
@@ -877,18 +855,16 @@ pub(crate) fn pending_argv(out: &ParseOutput) -> Vec<Pending> {
     pending.into_iter().collect()
 }
 
-/// A saved record can only establish facts about the values it retains.
+/// The task type conversions that the values of a record still need.
 pub(crate) fn pending(
     command: &nusage_model::Command,
     record: &serde_json::Map<String, serde_json::Value>,
-    argv_checks: Option<&[Pending]>,
 ) -> Vec<Pending> {
     use nusage_model::identifier;
-    let mut pending = argv_checks.unwrap_or_default().to_vec();
+    let mut pending = Vec::new();
     let mut check = |row: Option<(&str, usize)>,
                      section: &'static str,
                      key: &str,
-                     arg: Option<&usage::SpecArg>,
                      task: bool,
                      value: Option<&serde_json::Value>| {
         let Some(value) = value else {
@@ -899,18 +875,6 @@ pub(crate) fn pending(
         }
         if task {
             pending.push(Pending::field(row, section, key, true));
-        }
-        if argv_checks.is_none()
-            && let Some(choices) = arg.and_then(validator)
-        {
-            // Usage accepts declared values and aliases before consulting run=.
-            let accepted = |v: &serde_json::Value| v.as_str().is_some_and(|s| choices.matches(s));
-            if !value
-                .as_array()
-                .map_or_else(|| accepted(value), |items| items.iter().all(accepted))
-            {
-                pending.push(Pending::field(row, section, key, false));
-            }
         }
     };
     for (section, params) in [("args", &command.positionals), ("flags", &command.flags)] {
@@ -930,7 +894,6 @@ pub(crate) fn pending(
                             Some((&key, i)),
                             section,
                             &param.key,
-                            param.argument(),
                             !param.task_types.is_empty(),
                             row[section].get(&param.key),
                         );
@@ -941,44 +904,11 @@ pub(crate) fn pending(
                     None,
                     section,
                     &param.key,
-                    param.argument(),
                     !param.task_types.is_empty(),
                     record.get(section).and_then(|v| v.get(&param.key)),
                 );
             }
         }
-    }
-    if argv_checks.is_some() {
-        return pending;
-    }
-    // These are bound by Usage even though they have no Nu signature parameter.
-    let parents = &command.usage.ancestors;
-    for arg in parents.iter().flat_map(|parent| &parent.args) {
-        let key = identifier(&arg.name).key;
-        check(
-            None,
-            "args",
-            &key,
-            Some(arg),
-            false,
-            record.get("args").and_then(|v| v.get(&key)),
-        );
-    }
-    for flag in parents
-        .iter()
-        .flat_map(|parent| &parent.flags)
-        .chain(&command.usage.hidden_flags)
-    {
-        check(
-            None,
-            "flags",
-            &identifier(&flag.name).key,
-            flag.arg.as_ref(),
-            false,
-            record
-                .get("flags")
-                .and_then(|v| v.get(identifier(&flag.name).key)),
-        );
     }
     pending
 }

@@ -1,4 +1,4 @@
-//! A saved Usage record and the original words must plan as the same call, with the types the script sees.
+//! The binding that `nus explain` reports has the types the script sees.
 
 use std::fs;
 use std::path::Path;
@@ -25,8 +25,8 @@ fn result(cmd: &mut Command) -> Value {
     nuon::from_nuon(success(cmd.output().unwrap()).trim(), None).unwrap()
 }
 
-/// Return the binding that `nus explain` reports, after planning the call with it and with the words.
-fn round_trip(dir: &Path, script: &str, args: &[&str]) -> Json {
+/// Return the binding that `nus explain` reports.
+fn explained(dir: &Path, script: &str, args: &[&str]) -> Json {
     let explain = success(
         nus(dir)
             .args(["explain", script, "--"])
@@ -36,23 +36,7 @@ fn round_trip(dir: &Path, script: &str, args: &[&str]) -> Json {
     );
     let report: Json = serde_json::from_str(&explain).unwrap();
     assert_eq!(report["valid"], true, "{report}");
-    let usage = &report["usage"];
-    let saved = usage.to_string();
-    for words in [
-        [&[script, "--"][..], args].concat(),
-        vec!["--args-json", &saved, script],
-    ] {
-        let out = success(
-            nus(dir)
-                .args(["plan", "--strict"])
-                .args(words)
-                .output()
-                .unwrap(),
-        );
-        let plan: nusage_nu::plan::PlanReport = serde_json::from_str(&out).unwrap();
-        assert_eq!(&plan.call.bound_arguments, usage.as_object().unwrap());
-    }
-    usage.clone()
+    report["usage"].clone()
 }
 
 #[test]
@@ -64,7 +48,7 @@ fn migration_dates_retain_the_default_or_explicit_offset_and_precision() {
         (&["--since", WHEN], WHEN),
     ] {
         let args = [&base[..], extra].concat();
-        let usage = round_trip(&dir, "mod.nu", &args);
+        let usage = explained(&dir, "mod.nu", &args);
         let parsed = result(nus(&dir).args(["parse", "mod.nu", "--"]).args(&args));
         let flags = parsed.as_record().unwrap()["flags"].as_record().unwrap();
         assert_eq!(flags["since"].as_date().unwrap().to_rfc3339(), expected);
@@ -102,7 +86,7 @@ export def report [usage] {
     let args = [
         "report", WHEN, "--at", WHEN, "--at", other, "--took", "12ms", "--size", "2KiB",
     ];
-    let mut usage = round_trip(&dir, "tool.nu", &args);
+    let usage = explained(&dir, "tool.nu", &args);
     let live = result(nus(&dir).arg("tool.nu").args(args));
     let row = live.as_record().unwrap();
     assert_eq!(row["label"].as_str().unwrap(), WHEN);
@@ -115,21 +99,6 @@ export def report [usage] {
     assert_eq!(
         usage["flags"],
         json!({"at": [WHEN, other], "took": 12_000_000, "size": 2048})
-    );
-    usage["flags"]["at"][1] = json!("not a date");
-    let bad = nus(&dir)
-        .args([
-            "plan",
-            "--strict",
-            "--args-json",
-            &usage.to_string(),
-            "tool.nu",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("$usage.flags.at"),
-        "{bad:?}"
     );
     fs::remove_dir_all(dir).unwrap();
 }

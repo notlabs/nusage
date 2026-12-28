@@ -182,7 +182,7 @@ $usage.cmd | str join ' '
 }
 
 #[test]
-fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
+fn mounted_kdl_annotations_survive_live_invocation_and_supplied_parsing() {
     let nu = Command::new("nu")
         .args(["-n", "-c", "$nu.current-exe"])
         .output()
@@ -228,7 +228,7 @@ fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
         .unwrap();
     assert!(!bad_live.status.success(), "{bad_live:?}");
 
-    // 2. Supplied-context `parse_with_context` and `nus plan` bind mounted `(int)` flag as `int`.
+    // 2. Supplied-context `parse_with_context` binds mounted `(int)` flag as `int`.
     let mut facts = SpecContext::default();
     facts
         .mount_outputs
@@ -258,29 +258,6 @@ fn mounted_kdl_annotations_survive_live_invocation_and_supplied_planning() {
         )
         .is_err(),
         "supplied-context parse should reject non-int mounted flag"
-    );
-
-    let facts_json = serde_json::to_string(&facts).unwrap();
-    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&dir)
-        .args([
-            "plan",
-            "--strict",
-            "--context-json",
-            &facts_json,
-            "tool.nu",
-            "--",
-            "build",
-            "--jobs",
-            "4",
-        ])
-        .output()
-        .unwrap();
-    assert!(planned.status.success(), "{planned:?}");
-    let report: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
-    assert_eq!(
-        report["call"]["bound_arguments"]["flags"]["jobs"], 4,
-        "{report}"
     );
 
     fs::remove_dir_all(dir).unwrap();

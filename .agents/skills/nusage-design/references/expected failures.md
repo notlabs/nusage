@@ -59,7 +59,6 @@ A guard or a test on `data` can fail, so such an arm uses up nothing.
 If the variable isn't set, the script exits with 2, as it does for a missing argument, and a script that calls it stops.
 The calling code couldn't do anything useful with an `Err`.
 The person running it has to set the variable.
-They can find out in advance, because `nus plan` lists the requirements of every script that would be called.
 
 The check covers only whether the variable exists.
 An expired token still gets through, so a script that wants its callers to handle that has to declare an error for it.
@@ -67,5 +66,5 @@ An expired token still gets through, so a script that wants its callers to handl
 The README lists the [exit codes and declarations][].
 
 [review test]: ../../../../crates/nusage/tests/typed_errors.rs "binary_typed_errors_and_static_checks_end_to_end"
-[static checker]: ../../../../crates/nusage-nu/src/plan/errors.rs
+[static checker]: ../../../../crates/nusage-nu/src/static_check/errors.rs
 [exit codes and declarations]: ../../../../README.md#errors-and-requirements

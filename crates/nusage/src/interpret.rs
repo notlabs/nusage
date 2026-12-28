@@ -38,34 +38,21 @@ pub fn parse_with_context(
     args: &[String],
     context: Option<&SpecContext>,
 ) -> Result<Parsed, Diagnostic> {
-    Ok(route_offline(script, args, context)?.0)
+    Ok(route_with(script, args, false, context)?.0)
 }
 
-/// The selected command and its original input declaration for planning.
-/// Both come from the assembled tree, including sidecars and inherited contracts.
+/// The selected command, with its declared output.
 pub(crate) struct Selected {
     pub command: Command,
     /// The command as it is [`called`].
     pub name: String,
-    pub input: Option<nusage_spec::InputSpec>,
     /// Resolved output contract for the parsed invocation, when declared.
     pub output: Option<OutputContract>,
-    /// Only an offline argv parse can say which occurrences still need a provider.
-    pub argv_checks: Option<Vec<crate::route::Pending>>,
 }
 
 /// The command as it is called: the name of the program and the words after it.
 pub(crate) fn called(bin: &str, command: &Command) -> String {
     format!("{bin} {}", command.path).trim_end().to_string()
-}
-
-pub(crate) fn route_offline(
-    script: &Path,
-    args: &[String],
-    context: Option<&SpecContext>,
-) -> Result<(Parsed, Option<Selected>), Diagnostic> {
-    let (parsed, _, command) = route_with(script, args, false, context)?;
-    Ok((parsed, command))
 }
 
 /// [`parse`], with the script of the command the arguments selected: the one to run.
@@ -103,7 +90,7 @@ fn route_with_host(
             format!("the tree at {} has no command `{path}`", root.display()),
         )
     })?;
-    route_parsed(script, &mut route, run_choices)
+    route_parsed(script, &mut route)
 }
 
 fn route_inline(
@@ -120,13 +107,12 @@ fn route_inline(
         .body(&nusage_spec::CommandPath::root())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| base_dir.join("<inline>"));
-    route_parsed(&anchor, &mut route, run_choices)
+    route_parsed(&anchor, &mut route)
 }
 
 fn route_parsed(
     script: &Path,
     route: &mut crate::route::Route,
-    run_choices: bool,
 ) -> Result<(Parsed, PathBuf, Option<Selected>), Diagnostic> {
     let parsed = match route.explain()? {
         crate::route::RouteExplain::Parsed(parsed) => {
@@ -185,9 +171,7 @@ fn route_parsed(
     let selected = Selected {
         command: command.clone(),
         name: called(&tree.bin, command),
-        input: route.assembled.input(&command.path),
         output,
-        argv_checks: (!run_choices).then(|| crate::route::pending_argv(&parsed)),
     };
     Ok((Parsed::Record(record), run, Some(selected)))
 }
@@ -329,7 +313,7 @@ fn interpret_file(
         let path = std::path::absolute(script)
             .map_err(|err| Diagnostic::new(script, format!("cannot resolve: {err}")))?;
         let mut route = crate::route::select_script(&path, args, &texts, &mut host)?.for_binding();
-        route_parsed(script, &mut route, true)?
+        route_parsed(script, &mut route)?
     } else {
         route_with_host(script, args, true, None, &texts, &mut host)?
     };
@@ -1575,7 +1559,6 @@ mod tests {
         assert_eq!(flags.get_data_by_key("count").unwrap().as_int().unwrap(), 5);
 
         let sel = selected.unwrap();
-        assert!(sel.input.as_ref().is_some_and(|i| i.required));
         assert!(sel.output.is_some());
         assert_eq!(sel.command.errors.len(), 1);
         assert_eq!(sel.command.errors[0].tag, "BadName");

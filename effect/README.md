@@ -88,18 +88,18 @@ const program = Effect.gen(function*() {
 })
 ```
 
-`nus explain` does the checking, so a form takes exactly what the command line does. `checked.draft` is what `Nus.plan` previews and `Nus.observe` runs.
+`nus explain` does the checking, so a form takes exactly what the command line does. `checked.draft` is what `Nus.observe` runs.
 `Form.initial` gives the default to fill a field in with. Text in a form is read as if typed on the command line, so `2024` can be a number. In a call to a generated function a string stays one.
 
 ## Read the reports
 
-The `Nus` service has a method for each report: `model`, `explain`, `plan`, `inspect` and `observe`, which runs a script and streams its output.
+The `Nus` service has a method for each report: `model`, `explain`, `inspect` and `observe`, which runs a script and streams its output.
 Their types and schemas are under `Reports`, generated from the JSON Schemas in `crates/nusage/schemas`.
 
 The options of a method are the flags of its command, generated from the Usage spec of `nus` itself:
 
 ```ts
-nus.plan({ script: "deploy.nu" }, { args: ["eu"] }, { capability: ["env:DEPLOY_KEY"] })
+nus.observe({ script: "deploy.nu" }, { args: ["eu"] }, { grace: "10 seconds" })
 ```
 
 Input that a script would refuse is a successful `explain` with `valid: false`, not a failure.

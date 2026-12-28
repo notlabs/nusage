@@ -15,6 +15,7 @@ mod client_common;
 pub mod commands;
 mod common;
 mod conform;
+mod context;
 mod explain;
 pub mod extract;
 mod granted;
@@ -28,7 +29,6 @@ mod modules;
 mod nu;
 mod observe;
 mod packages;
-mod plan;
 pub mod plugin_cmd;
 mod prelude;
 mod protocol;
@@ -43,6 +43,7 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
+pub use context::{MiseContext, MiseTaskContext, parse_context_json};
 pub use explain::{
     DiagnosticProvider, Draft, EXPLAIN_REPORT_SCHEMA_VERSION, ExplainAlternative, ExplainAutomatic,
     ExplainClauseOrigins, ExplainDependency, ExplainDiagnostic, ExplainEffect, ExplainInput,
@@ -52,13 +53,8 @@ pub use explain::{
 pub use inspect::{INSPECTION_SCHEMA_VERSION, inspect};
 pub use interpret::{Parsed, interpret, interpret_inline, parse, parse_with_context, route};
 pub use nusage_model::MODEL_REPORT_SCHEMA_VERSION;
-pub use nusage_nu::plan::{
-    AnalysisKind, EffectStatus, MiseContext, MiseContextKind, MiseTaskContext, MiseTool,
-    PLAN_REPORT_SCHEMA_VERSION, PipelineInput,
-};
 pub use nusage_spec::{SpecContext, SuppliedTaskType, SuppliedTemplate};
 pub use observe::OBSERVE_EVENT_SCHEMA_VERSION;
-pub use plan::{PlanOptions, parse_context_json, plan};
 #[cfg(unix)]
 pub use trace::{WITNESS, witness};
 pub use validate::validate;
@@ -350,12 +346,12 @@ fn check_script_file(
             )?;
         }
         let no_extra = nusage_nu::UsageCheckFields::default();
-        let mut catalog = nusage_nu::plan::EffectCatalog::with_defaults();
+        let mut catalog = nusage_nu::static_check::ErrorCatalog::default();
         for spec_path in specs {
-            catalog.load_spec_file(spec_path)?;
+            catalog.load_spec_file(spec_path);
         }
-        let static_analysis =
-            nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {
+        let static_analysis = nusage_nu::static_check::analyze_script_static(
+            &nusage_nu::static_check::StaticScriptCheck {
                 parse_source: &source,
                 header_source: &source,
                 file: Some(abs),
@@ -364,7 +360,8 @@ fn check_script_file(
                 check_closed_usage: false,
                 extra_usage: &no_extra,
                 output_handlers: Vec::new(),
-            });
+            },
+        );
         for syntax_err in static_analysis.syntax_errors {
             findings.push(format!(
                 "line {} [{}]: {}",

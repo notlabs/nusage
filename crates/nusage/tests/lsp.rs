@@ -702,7 +702,7 @@ fn a_script_with_its_own_first_leaves_the_module_nushells() {
     for call in calls {
         let text = format!("#!/usr/bin/env nus\ndef first [a: string] {{ $a }}\n{call}");
         std::fs::write(&script, &text).unwrap();
-        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+        for args in [&[][..], &["check"]] {
             let out = std::process::Command::new(env!("CARGO_BIN_EXE_nus"))
                 .args(args)
                 .arg(&script)
@@ -715,10 +715,7 @@ fn a_script_with_its_own_first_leaves_the_module_nushells() {
                 !said.contains("Missing required"),
                 "{args:?} {call}: {said}"
             );
-            assert!(
-                out.status.success() || args.contains(&"plan"),
-                "{args:?} {call}: {said}"
-            );
+            assert!(out.status.success(), "{args:?} {call}: {said}");
         }
     }
     // An error where the module ends and the script begins is the module's.
@@ -752,7 +749,7 @@ fn a_script_can_define_commands_that_the_prelude_uses() {
     ] {
         let text = format!("#!/usr/bin/env nus\n{own}\nwith-span step {{ print hi }}\n");
         std::fs::write(&script, text).unwrap();
-        for args in [&[][..], &["check"], &["plan", "--strict"]] {
+        for args in [&[][..], &["check"]] {
             let out = Command::new(env!("CARGO_BIN_EXE_nus"))
                 .args(args)
                 .arg(&script)

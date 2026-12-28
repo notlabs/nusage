@@ -1,14 +1,13 @@
-//! End-to-end integration tests for Slice 1 (`nusage-input` typed stdin & absent-vs-`null` `PipelineInput` / `Option<FiniteValue>`):
+//! End-to-end integration tests for Slice 1 (`nusage-input` typed stdin, absent or `null`):
 //!
 //! - Canonical `.usage.kdl` lifting (`nusage-input`, `nusage-encode`, `nusage-via`)
 //! - Binary wrapper with `via="-"`, `replaces="arg:file"`, JSON + Draft 2020-12 schema validation, JSONL framing, custom `nusage-encode`, and composition with `nusage-error` Result envelopes
 //! - Script shim + `nus` interpreter enforcement of `#USAGE nusage-input`
-//! - Explicit distinction between `PipelineInput::Absent` and `PipelineInput::Present { value: null }` and rejection of undeclared `$in` as a pure/closed input.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nusage::{AnalysisKind, EffectStatus, PipelineInput, PlanOptions, generate_with, plan, spec};
+use nusage::{generate_with, spec};
 use serde_json::json;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -326,23 +325,6 @@ $in | to nuon
     let mut event = json!({
         "at": "2026-03-22T01:02:03+01:00", "epoch": 5, "elapsed": 12, "size": 8, "data": "AP8="
     });
-    let strict = |value: &serde_json::Value| {
-        Command::new(env!("CARGO_BIN_EXE_nus"))
-            .args(["plan", "--strict", "--input-json", &value.to_string()])
-            .arg(&script)
-            .output()
-            .unwrap()
-    };
-    let out = strict(&event);
-    assert!(out.status.success(), "{out:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        report.call.pipeline_input,
-        PipelineInput::Present {
-            value: event.clone()
-        }
-    );
-
     let live = |value: &serde_json::Value| {
         run_nu(
             &format!(
@@ -365,13 +347,12 @@ $in | to nuon
 
     // The minimum applies to the count of kB before conversion to bytes.
     event["size"] = json!(1);
-    for bad in [strict(&event), live(&event)] {
-        assert!(
-            !bad.status.success()
-                && String::from_utf8_lossy(&bad.stderr).contains("does not match declared schema"),
-            "{bad:?}"
-        );
-    }
+    let bad = live(&event);
+    assert!(
+        !bad.status.success()
+            && String::from_utf8_lossy(&bad.stderr).contains("does not match declared schema"),
+        "{bad:?}"
+    );
 
     // JSONL uses one schema per line. A second row exercises the optional field and a fraction.
     let rows = dir.join("rows.nu");
@@ -386,18 +367,6 @@ $in | to nuon
     let mut second = event.clone();
     second["elapsed"] = json!(1.5);
     second["extra"] = json!(3);
-    let batch = json!([event, second]);
-    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .args(["plan", "--strict", "--input-json", &batch.to_string()])
-        .arg(&rows)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        report.call.pipeline_input,
-        PipelineInput::Present { value: batch }
-    );
     let pipe = format!(
         "'{event}\n{second}' | ^nus {}",
         nusage_nu::word(&rows.to_string_lossy())
@@ -415,8 +384,8 @@ $in | to nuon
 }
 
 #[test]
-fn planner_distinguishes_absent_input_from_explicit_null_and_flags_undeclared_stdin() {
-    let dir = temp_dir("plan-input");
+fn absent_input_empty_input_and_explicit_null_stay_distinct() {
+    let dir = temp_dir("absent-input");
 
     // 1. Script declaring a required nullable `nusage-input` (`oneof<record<x: int>, nothing>`)
     //    via `#NUSAGE` while keeping `#USAGE` 100% canonical for Mise and raw `usage`.
@@ -432,128 +401,6 @@ if $in == null { 0 } else { $in.x }
 "#,
     )
     .unwrap();
-
-    // Absent pipeline input -> OpenAnalysis with `still_requires: ["input:payload"]`!
-    let rep_absent = plan(
-        &declared_script,
-        &PlanOptions {
-            pipeline_input: PipelineInput::Absent,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(rep_absent.call.pipeline_input, PipelineInput::Absent);
-    assert_eq!(rep_absent.analysis.kind, AnalysisKind::Open);
-    assert!(!rep_absent.analysis.pure);
-    assert!(
-        rep_absent
-            .analysis
-            .still_requires
-            .iter()
-            .any(|r| r.capability == "input:payload"),
-        "{:?}",
-        rep_absent.analysis.still_requires
-    );
-
-    // Explicit `null` pipeline input -> Present { value: null } -> Closed + EffectFree = Pure!
-    let rep_null = plan(
-        &declared_script,
-        &PlanOptions {
-            pipeline_input: PipelineInput::Present { value: json!(null) },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        rep_null.call.pipeline_input,
-        PipelineInput::Present { value: json!(null) }
-    );
-    assert_eq!(rep_null.analysis.kind, AnalysisKind::Closed);
-    assert_eq!(rep_null.analysis.effect_status, EffectStatus::EffectFree);
-    assert!(rep_null.analysis.pure);
-    assert!(rep_null.analysis.still_requires.is_empty());
-
-    // Explicit `{"x": 42}` and record with extra fields -> Closed + EffectFree = Pure!
-    for valid_record in [json!({ "x": 42 }), json!({ "x": 42, "extra": "ok" })] {
-        let rep_val = plan(
-            &declared_script,
-            &PlanOptions {
-                pipeline_input: PipelineInput::Present {
-                    value: valid_record.clone(),
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(rep_val.analysis.kind, AnalysisKind::Closed);
-        assert_eq!(rep_val.analysis.effect_status, EffectStatus::EffectFree);
-        assert!(rep_val.analysis.pure);
-    }
-
-    // Negative regressions: invalid pipeline inputs MUST be rejected natively!
-    for invalid_payload in [
-        json!({ "x": "42" }),
-        json!({}),
-        json!("wrong"),
-        json!({ "x": null }),
-    ] {
-        let err = plan(
-            &declared_script,
-            &PlanOptions {
-                pipeline_input: PipelineInput::Present {
-                    value: invalid_payload.clone(),
-                },
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.message.contains("invalid pipeline input"),
-            "expected planner to reject invalid input {invalid_payload}, got: {err}"
-        );
-    }
-
-    // Also verify schema-backed `nusage-input` validates against Draft 2020-12 JSON Schema in `plan`.
-    let schema_script = dir.join("schema-in.nu");
-    std::fs::write(
-        &schema_script,
-        r#"#!/usr/bin/env nus
-#USAGE output (int)"result" default=#true
-#NUSAGE nusage-input "payload" framing="json" required=#true {
-#NUSAGE   schema "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"x\"],\"additionalProperties\":false}"
-#NUSAGE }
-
-$in.x
-"#,
-    )
-    .unwrap();
-    let rep_schema_ok = plan(
-        &schema_script,
-        &PlanOptions {
-            pipeline_input: PipelineInput::Present {
-                value: json!({ "x": 7 }),
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(rep_schema_ok.analysis.pure);
-    let err_schema_min = plan(
-        &schema_script,
-        &PlanOptions {
-            pipeline_input: PipelineInput::Present {
-                value: json!({ "x": 0 }),
-            },
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(
-        err_schema_min
-            .message
-            .contains("does not match declared schema"),
-        "expected schema violation for x=0, got: {err_schema_min}"
-    );
 
     // 2. Run the SAME `nullable-in.nu` fixture through native Nu shim AND the `nus` interpreter,
     //    verifying JSON framing parity and distinct diagnostics for missing stream, empty pipe,
@@ -698,7 +545,7 @@ $in.x
             "expected malformed json diagnostic, got: {err_bad}"
         );
 
-        // Valid JSON but wrong Nu type -> exit 2 + invalid-type diagnostic (parity with planner!)
+        // Valid JSON but wrong Nu type -> exit 2 + invalid-type diagnostic
         for wrong_json in [
             br#"{"x":"42"}"#.as_slice(),
             br#"{}"#.as_slice(),
@@ -859,95 +706,8 @@ $in.x
                 "expected malformed json from mise run: {}",
                 String::from_utf8_lossy(&mise_bad.stderr)
             );
-
-            // Also verify scoped Mise task name (`hook:nullable-in`) input parity via `nus plan --strict`:
-            // valid `{"x":42}`, `{"x":42,"extra":"ok"}`, `null` pass; invalid shapes exit non-zero!
-            let scoped_dir = mise_dir.join(".mise/tasks/hook");
-            std::fs::create_dir_all(&scoped_dir).unwrap();
-            let scoped_file = scoped_dir.join("nullable-in");
-            std::fs::copy(&declared_script, &scoped_file).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&scoped_file).unwrap().permissions();
-                perms.set_mode(0o755);
-                std::fs::set_permissions(&scoped_file, perms).unwrap();
-            }
-            for payload in [r#"{"x":42}"#, r#"{"x":42,"extra":"ok"}"#, "null"] {
-                let out = Command::new(&nus_exe)
-                    .args([
-                        "plan",
-                        "--strict",
-                        "--workspace",
-                        ".",
-                        "--input-json",
-                        payload,
-                        "hook:nullable-in",
-                    ])
-                    .current_dir(&mise_dir)
-                    .env("PATH", &path_with_tools)
-                    .output()
-                    .unwrap();
-                assert!(
-                    out.status.success(),
-                    "scoped plan {payload} failed:\nstdout: {}\nstderr: {}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let rep: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-                assert_eq!(rep["call"]["public_task"], "hook:nullable-in");
-                assert_eq!(rep["analysis"]["pure"], true);
-            }
-            for bad_payload in [r#"{"x":"42"}"#, "{}", r#""wrong""#, r#"{"x":null}"#] {
-                let out = Command::new(&nus_exe)
-                    .args([
-                        "plan",
-                        "--strict",
-                        "--workspace",
-                        ".",
-                        "--input-json",
-                        bad_payload,
-                        "hook:nullable-in",
-                    ])
-                    .current_dir(&mise_dir)
-                    .env("PATH", &path_with_tools)
-                    .output()
-                    .unwrap();
-                assert!(
-                    !out.status.success(),
-                    "expected scoped plan to reject {bad_payload}, stdout: {}",
-                    String::from_utf8_lossy(&out.stdout)
-                );
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                assert!(
-                    stderr.contains("invalid pipeline input"),
-                    "expected invalid pipeline input diagnostic for {bad_payload}, got: {stderr}"
-                );
-            }
         }
     }
-
-    // 4. Script reading `$in` WITHOUT declaring `nusage-input` -> NEVER pure/closed!
-    let undeclared_script = dir.join("undeclared-in.nu");
-    std::fs::write(
-        &undeclared_script,
-        r#"#!/usr/bin/env nus
-let v = $in
-$v
-"#,
-    )
-    .unwrap();
-    let rep_undeclared = plan(&undeclared_script, &PlanOptions::default()).unwrap();
-    assert!(!rep_undeclared.analysis.pure);
-    assert!(
-        rep_undeclared
-            .analysis
-            .still_requires
-            .iter()
-            .any(|r| r.capability == "stdin:undeclared"),
-        "expected stdin:undeclared requirement, got: {:?}",
-        rep_undeclared.analysis
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -92,10 +92,8 @@ fn a_command_that_runs_no_task_leaves_the_project_untrusted() {
     };
     let checked = nus(&["check", "caller.nu"]);
     assert!(checked.status.success(), "{checked:?}");
-    nus(&["plan", "caller.nu"]);
     for args in [
-        &["plan", "rows"][..],
-        &["model", "rows"],
+        &["model", "rows"][..],
         &["explain", "rows"],
         &["mise-output", "--", "rows"],
     ] {

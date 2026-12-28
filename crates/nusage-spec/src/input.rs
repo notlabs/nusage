@@ -109,7 +109,7 @@ pub(crate) fn lift(
     Ok(found)
 }
 
-/// Parse declared `#NUSAGE nusage-input` directly from a script's source text without loading external schema files from disk (used for static planning and contract checks).
+/// Parse declared `#NUSAGE nusage-input` directly from a script's source text without loading external schema files from disk (used for contract checks).
 pub fn parse_script_header_input(
     source: &str,
     file: &Path,

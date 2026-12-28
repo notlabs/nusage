@@ -3,7 +3,7 @@ import { Deferred, Duration, Effect, Fiber, Record, Stream } from "effect"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
 import { existsSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { Nus, NusFailure, type PlanOptions, Reports } from "@notlabs/nusage"
+import { Nus, NusFailure } from "@notlabs/nusage"
 import { altered, command, layer, recording, scripts } from "./support.ts"
 
 const lookup = { script: join(scripts, "lookup.nu") }
@@ -32,15 +32,13 @@ describe("reports", () => {
     Effect.gen(function*() {
       const nus = yield* Nus
       const input = { args: ["a1", "--times", "2"] }
-      const [model, explained, plan, inspection] = yield* Effect.all([
+      const [model, explained, inspection] = yield* Effect.all([
         nus.model(lookup),
         nus.explain(lookup, input),
-        nus.plan(lookup, input),
         nus.inspect(lookup.script)
       ], { concurrency: "unbounded" })
       assert.deepStrictEqual(model.commands.map(({ errors }) => errors?.map(({ tag }) => tag)), [["NotFound", "Forbidden"]])
       assert.strictEqual(explained.valid, true)
-      assert.strictEqual(plan.schema_version, Reports.PlanReport.schemaVersion)
       assert.strictEqual(inspection.script, lookup.script)
       assert.deepStrictEqual(inspection.syntax_errors, [])
     }).pipe(Effect.provide(layer())))
@@ -88,7 +86,6 @@ describe("failures", () => {
     return {
       model: nus.model(lookup),
       explain: nus.explain(lookup, input),
-      plan: nus.plan(lookup, input),
       inspect: nus.inspect(lookup.script),
       observe: Stream.runDrain(nus.observe(lookup, input))
     }
@@ -145,18 +142,6 @@ describe("failures", () => {
 })
 
 describe("options", () => {
-  it.live("are the flags of the command", () =>
-    Effect.gen(function*() {
-      const nus = yield* Nus
-      const missing = (options?: PlanOptions) =>
-        nus.plan({ script: join(scripts, "deploy.nu") }, { args: ["eu"] }, options).pipe(
-          Effect.map(({ analysis }) => analysis.still_requires.map(({ capability }) => capability))
-        )
-      assert.deepStrictEqual(yield* missing(), ["env:DEPLOY_KEY"])
-      assert.deepStrictEqual(yield* missing({ capability: ["network"] }), ["env:DEPLOY_KEY"])
-      assert.deepStrictEqual(yield* missing({ capability: ["network", "env:DEPLOY_KEY"] }), [])
-    }).pipe(Effect.provide(layer())))
-
   it.live("leave nus the time it gives the script before it is killed itself", () => {
     const started: Array<ChildProcess.StandardCommand> = []
     return Effect.gen(function*() {
@@ -194,12 +179,11 @@ describe("contexts and drafts", () => {
       const report = yield* nus.explain(target, { draft }, { context })
       assert.strictEqual(report.valid, true)
       assert.deepInclude(report.usage?.flags, { region: secret, note: secret })
-      yield* nus.plan(target, { draft }, { context })
       yield* nus.model(target, { context })
       yield* nus.inspect(target.script, { context })
       yield* Stream.runDrain(nus.observe(target, { draft }, { context }))
 
-      assert.strictEqual(started.length, 5)
+      assert.strictEqual(started.length, 4)
       for (const { args, files } of started) {
         assert.isNotEmpty(files)
         assert.notInclude(args.join(" "), secret)

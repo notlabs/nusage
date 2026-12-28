@@ -1,8 +1,7 @@
-//! Interactive and agent inspection commands served in-process by `nu_plugin_nus`: `nus explain`, `nus plan`, `nus model`, `nus parse`, `nus inspect`, and `nus search`.
+//! Interactive and agent inspection commands served in-process by `nu_plugin_nus`: `nus explain`, `nus model`, `nus parse`, `nus inspect`, and `nus search`.
 //!
 //! Each returns native structured Nushell values directly (preserving native `datetime`, `duration`, `filesize`, and `binary` values on `nus parse` and `nus search`) with zero JSON/NUON round-trips.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nusage_plugin::nu_plugin::{Plugin, PluginCommand};
@@ -69,7 +68,6 @@ fn read_invocation_input(
 #[derive(Clone)]
 pub struct InspectionCommands {
     pub explain: Explain,
-    pub plan: Plan,
     pub model: Model,
     pub parse: Parse,
     pub inspect: Inspect,
@@ -80,7 +78,6 @@ impl InspectionCommands {
     pub fn new(tree: &CommandTree) -> Result<Self, String> {
         Ok(Self {
             explain: Explain::new(tree)?,
-            plan: Plan::new(tree)?,
             model: Model::new(tree)?,
             parse: Parse::new(tree)?,
             inspect: Inspect::new(tree)?,
@@ -91,7 +88,6 @@ impl InspectionCommands {
     pub fn adapters<P: Plugin + 'static>(&self) -> Vec<Box<dyn PluginCommand<Plugin = P>>> {
         vec![
             Box::new(Adapter::new(self.explain.clone())),
-            Box::new(Adapter::new(self.plan.clone())),
             Box::new(Adapter::new(self.model.clone())),
             Box::new(Adapter::new(self.parse.clone())),
             Box::new(Adapter::new(self.inspect.clone())),
@@ -187,108 +183,6 @@ impl Run for Explain {
 
         if draft.is_none() {
             crate::explain::attach(&mut report);
-        }
-        let json = serde_json::to_value(&report).map_err(|e| err_at(e.to_string(), span))?;
-        Ok(PipelineData::value(value::from_json(json, span), None))
-    }
-}
-
-/// In-process `nus plan` returning a native structured Nu record.
-#[derive(Clone)]
-pub struct Plan(Declared);
-
-impl Plan {
-    pub fn new(tree: &CommandTree) -> Result<Self, String> {
-        Ok(Self(Declared::from_spec(tree, &["plan"])?))
-    }
-}
-
-impl Run for Plan {
-    fn declared(&self) -> &Declared {
-        &self.0
-    }
-
-    fn run(
-        &self,
-        cx: &dyn Context,
-        args: &Args,
-        _input: PipelineData,
-    ) -> Result<PipelineData, LabeledError> {
-        let span = args.head;
-        let cwd = PathBuf::from(cx.cwd()?);
-        let env = super::hotpaths::env_map(cx)?;
-        let script_raw: String = args.req(0)?;
-        let tail = args.rest_strings(1)?;
-        let (draft, context) = read_invocation_input(&cwd, args, &tail)?;
-        let script = resolve_target(&cwd, &script_raw);
-        let specs: Vec<PathBuf> = args
-            .get_flag_strings("spec")?
-            .into_iter()
-            .map(|p| resolve_path(&cwd, &p))
-            .collect();
-        let tools = args.get_flag_strings("tool")?;
-        let capabilities = args.get_flag_strings("capability")?;
-        let mut vars = BTreeMap::new();
-        for raw in args.get_flag_strings("var")? {
-            let (k, v) = crate::plan::parse_kv(&raw).map_err(|e| err_at(e, span))?;
-            vars.insert(k, v);
-        }
-        let args_json = match args.get_flag::<String>("args-json")? {
-            Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
-                Ok(serde_json::Value::Object(map)) => Some(map),
-                Ok(_) => return Err(err_at("--args-json must be a JSON object", span)),
-                Err(err) => return Err(err_at(format!("invalid --args-json: {err}"), span)),
-            },
-            None => None,
-        };
-        if draft.is_some() && args_json.is_some() {
-            return Err(err_at(
-                "supply either a draft, --args-json or arguments",
-                span,
-            ));
-        }
-        let pipeline_input = match args.get_flag::<String>("input-json")? {
-            Some(raw) => {
-                let value = serde_json::from_str::<serde_json::Value>(&raw)
-                    .map_err(|err| err_at(format!("invalid --input-json: {err}"), span))?;
-                crate::PipelineInput::Present { value }
-            }
-            None => crate::PipelineInput::Absent,
-        };
-        let workspace_root = args
-            .get_flag::<String>("workspace")?
-            .map(|p| resolve_path(&cwd, &p));
-        let options = crate::PlanOptions {
-            specs,
-            tools,
-            vars,
-            capabilities,
-            args_json,
-            pipeline_input,
-            cli_args: tail,
-            workspace_root,
-            context,
-            mise: false,
-        };
-        let report = crate::plan::plan_with_draft_in(
-            &script,
-            &options,
-            draft.as_ref(),
-            Some(&cwd),
-            Some(&env),
-        )
-        .map_err(|e| err_at(e.to_string(), span))?;
-        if args.has_flag("strict") {
-            let has_err = report.diagnostics.iter().any(|d| d.level == "error");
-            let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
-            let is_unsupported = report.analysis.kind == crate::AnalysisKind::Unsupported;
-            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown;
-            if has_err || has_undeclared || is_unsupported || is_unknown {
-                return Err(err_at(
-                    "strict plan check failed (error diagnostics, undeclared tools, or unsupported/unknown analysis)",
-                    span,
-                ));
-            }
         }
         let json = serde_json::to_value(&report).map_err(|e| err_at(e.to_string(), span))?;
         Ok(PipelineData::value(value::from_json(json, span), None))

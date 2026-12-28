@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[[bin]]
-name = "openapi-usage"
-path = "src/main.rs"
-
 [dependencies]
 nusage-spec = { workspace = true, features = ["fetch"] }
 serde.workspace = true

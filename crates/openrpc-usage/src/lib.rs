@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use usage_rs::{Args, Run};
 
-/// CLI arguments shared by `openrpc-usage` and `nus extract openrpc`.
+/// The arguments of `nus extract openrpc`.
 ///
 /// Convert an OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) JSON document into a canonical Usage spec (`<name>.usage.kdl`), `.rpc.kdl` mapping, overlays, and JSON Schemas.
 #[derive(Debug, Clone, Default, Args)]

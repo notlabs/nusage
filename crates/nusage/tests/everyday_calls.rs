@@ -295,43 +295,6 @@ fn check_reports_what_nushell_would_change() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// `nus plan` sees the command a generated one runs through its error helper, and nothing the helper adds.
-#[test]
-fn plan_sees_through_the_error_helper() {
-    let dir = temp_dir("plan");
-    let module = nusage_nu::word(&fixture().join("expected/repo.nu").to_string_lossy());
-    let script = dir.join("script.nu");
-    fs::write(&script, format!("use {module} *\nrepo b l\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .arg("plan")
-        .arg(&script)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let audit = &plan["static_audit"];
-    let effects = [&audit["must_effects"], &audit["may_effects"]]
-        .into_iter()
-        .flat_map(|effects| effects.as_array().unwrap());
-    let calls: Vec<_> = effects
-        .filter(|effect| effect["escaped"] == true)
-        .map(|effect| (&effect["command"], &effect["args_summary"]))
-        .collect();
-    assert_eq!(
-        calls,
-        [(
-            &serde_json::json!("repo"),
-            &serde_json::json!("bookmark list --json <unknown>")
-        )],
-        "{plan:#}"
-    );
-    assert_eq!(
-        plan["analysis"]["unsupported_reasons"],
-        serde_json::json!(["the effects of `repo` are unknown"])
-    );
-    fs::remove_dir_all(dir).unwrap();
-}
-
 /// A module written before the generator knew an alias does not carry the spec.
 #[test]
 fn check_reports_a_module_without_an_alias() {

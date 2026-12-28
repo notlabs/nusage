@@ -11,11 +11,10 @@ use nu_protocol::engine::{Command, StateWorkingSet};
 use nu_protocol::{DeclId, ParseError, Span, SyntaxShape, Value, did_you_mean};
 use nusage_spec::forward::Forward;
 
-use super::analyze::static_literal_string;
-use super::{ParsedProgram, PlanDiagnostic};
+use super::{CheckDiagnostic, ParsedProgram, static_literal_string};
 
 /// The findings for every call in the program, those nested in blocks and definitions included.
-pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
+pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<CheckDiagnostic> {
     // A word whose quote or bracket has no end takes in what comes after it.
     let mut errors = prog.working_set.parse_errors.iter();
     if errors.any(|error| matches!(error, ParseError::Unclosed(..))) {
@@ -44,7 +43,7 @@ pub(super) fn check(prog: &ParsedProgram<'_>) -> Vec<PlanDiagnostic> {
             ]
             .into_iter()
             .flatten()
-            .map(|(code, message)| PlanDiagnostic {
+            .map(|(code, message)| CheckDiagnostic {
                 level: "error".into(),
                 code: code.into(),
                 message,

@@ -38,12 +38,10 @@ $usage.args.id
         assert!(!dir.join("called").exists(), "{args:?} invoked a provider");
         out
     };
-    let local = r#"{"cmd":["local"],"args":{"id":41},"flags":{}}"#;
     let irrelevant = serde_json::json!({"mount_outputs":{(provider):"bad {"}}).to_string();
     for args in [
         &["parse", "tool.nu", "--", "local", "41"][..],
-        &["plan", "--strict", "tool.nu", "--", "local", "41"],
-        &["plan", "--strict", "--args-json", local, "tool.nu"],
+        &["explain", "tool.nu", "--", "local", "41"],
     ] {
         let out = run(args);
         assert!(out.status.success(), "{out:?}");
@@ -51,35 +49,20 @@ $usage.args.id
         assert!(out.status.success(), "{out:?}");
     }
     let facts = serde_json::json!({"mount_outputs":{(provider):"cmd list"}}).to_string();
-    let bound = r#"{"cmd":["tasks","list"],"args":{},"flags":{}}"#;
-    for args in [
-        &["parse", "tool.nu", "--", "tasks", "list"][..],
-        &["plan", "--strict", "tool.nu", "--", "tasks", "list"],
-        &["plan", "--strict", "--args-json", bound, "tool.nu"],
-    ] {
-        let missing = run(args);
-        assert!(
-            !missing.status.success()
-                && String::from_utf8_lossy(&missing.stderr).contains("unresolved mount"),
-            "{missing:?}"
-        );
-        let supplied = run(&[&[args[0], "--context-json", &facts], &args[1..]].concat());
-        assert!(supplied.status.success(), "{supplied:?}");
-        if args[0] == "plan" {
-            let report: nusage_nu::plan::PlanReport =
-                serde_json::from_slice(&supplied.stdout).unwrap();
-            assert_eq!(
-                report.call.bound_arguments["cmd"],
-                serde_json::json!(["tasks", "list"])
-            );
-        }
-    }
+    let args = ["tool.nu", "--", "tasks", "list"];
+    let missing = run(&[&["parse"][..], &args].concat());
+    assert!(
+        !missing.status.success()
+            && String::from_utf8_lossy(&missing.stderr).contains("unresolved mount"),
+        "{missing:?}"
+    );
+    let supplied = run(&[&["parse", "--context-json", &facts][..], &args].concat());
+    assert!(supplied.status.success(), "{supplied:?}");
     let invalid = run(&["parse", "tool.nu", "--", "typo"]);
     assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
-    let dynamic = run(&["plan", "--strict", "dynamic.nu", "--", "a"]);
+    let dynamic = run(&["explain", "dynamic.nu", "--", "a"]);
     assert!(
-        !dynamic.status.success()
-            && String::from_utf8_lossy(&dynamic.stdout).contains("dynamic choices"),
+        String::from_utf8_lossy(&dynamic.stdout).contains("dynamic_choices"),
         "{dynamic:?}"
     );
     fs::remove_dir_all(dir).unwrap();

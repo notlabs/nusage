@@ -110,13 +110,14 @@ describe("a form", () => {
       assert.deepStrictEqual(rows.issues.map(({ field, row }) => ({ field, row })), [{ field: "gain", row: 1 }])
     }).pipe(Effect.provide(layer())))
 
-  it.live("previews and runs the draft it checked", () =>
+  it.live("explains and runs the draft it checked", () =>
     Effect.gen(function*() {
       const nus = yield* Nus
       const form = yield* formOf(lookup)
       const { draft } = yield* Form.check(form, { id: "a1", times: "2" })
-      const plan = yield* nus.plan(form.target, { draft })
-      assert.deepInclude(plan.call.bound_arguments, { cmd: [], args: { id: "a1", tags: [] } })
+      const report = yield* nus.explain(form.target, { draft })
+      assert.strictEqual(report.valid, true)
+      assert.deepInclude(report.usage, { cmd: [], args: { id: "a1", tags: [] } })
       const events = yield* Stream.runCollect(nus.observe(form.target, { draft }))
       assert.deepInclude(events.at(-1), { event: "finished", exit_code: 0 })
     }).pipe(Effect.provide(layer())))

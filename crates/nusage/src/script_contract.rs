@@ -4,7 +4,7 @@
 
 use nu_protocol::{Type, Value};
 use nusage_model::{Command, ErrorVariant, Framing, NuType, OutputContract, nu_type};
-use nusage_nu::plan::{ExitReturn, Fix, PlanDiagnostic, ResultLiteral};
+use nusage_nu::static_check::{CheckDiagnostic, ExitReturn, Fix, ResultLiteral};
 use nusage_nu::{Expr, Ident, Stmt, SyntaxError};
 
 /// Process exit code used when a `#!/usr/bin/env nus` script returns a declared `#NUSAGE nusage-error` `Err`.
@@ -824,21 +824,12 @@ fn already_encoded_check_expr(val_var: &str, format: &str, objects: bool) -> Str
     }
 }
 
-/// Select the active [`OutputContract`] from a JSON `$usage` binding map (used by `plan --args-json`).
-pub(crate) fn select_contract_from_args(
-    command: &Command,
-    args: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<OutputContract>, String> {
-    let flags = args.get("flags").and_then(|v| v.as_object());
-    command.select_contract_from_flags(flags)
-}
-
-/// Validate statically collected entrypoint exit returns (`nus check`, `nus lsp`, `nus plan`) against a command's declared output contract(s) and `#NUSAGE nusage-error` variants.
+/// Validate statically collected entrypoint exit returns (`nus check`, `nus lsp`) against a command's declared output contract(s) and `#NUSAGE nusage-error` variants.
 pub(crate) fn check_static_outputs(
     command: &Command,
     active_contract: Option<&OutputContract>,
     exits: &[ExitReturn],
-) -> Vec<PlanDiagnostic> {
+) -> Vec<CheckDiagnostic> {
     let mut diags = Vec::new();
     if exits.is_empty() {
         return diags;
@@ -867,7 +858,7 @@ pub(crate) fn check_static_outputs(
             if let Some(rl) = &exit.result_literal {
                 match rl {
                     ResultLiteral::Malformed { reason } => {
-                        diags.push(PlanDiagnostic {
+                        diags.push(CheckDiagnostic {
                             level: "error".into(),
                             code: "output_type_mismatch".into(),
                             message: format!(
@@ -889,7 +880,7 @@ pub(crate) fn check_static_outputs(
                                 value_literal.as_ref(),
                             )
                         {
-                            diags.push(PlanDiagnostic {
+                            diags.push(CheckDiagnostic {
                                 level: "error".into(),
                                 code: code.into(),
                                 message: msg,
@@ -910,7 +901,7 @@ pub(crate) fn check_static_outputs(
                         };
                         if let Some(val) = data_literal {
                             if let Err((code, msg)) = check_concrete_error_payload(variant, val) {
-                                diags.push(PlanDiagnostic {
+                                diags.push(CheckDiagnostic {
                                     level: "error".into(),
                                     code: code.into(),
                                     message: msg,
@@ -926,7 +917,7 @@ pub(crate) fn check_static_outputs(
                                 .as_ref()
                                 .is_some_and(|s| s.schema.is_some()),
                         ) {
-                            diags.push(PlanDiagnostic {
+                            diags.push(CheckDiagnostic {
                                 level: "error".into(),
                                 code: "output_type_mismatch".into(),
                                 message: format!(
@@ -946,7 +937,7 @@ pub(crate) fn check_static_outputs(
             }
             // Dynamic expression in a `nusage-error` script: must be compatible with a Result record.
             if !type_can_be_record(&exit.ty) {
-                diags.push(PlanDiagnostic {
+                diags.push(CheckDiagnostic {
                     level: "error".into(),
                     code: "output_type_mismatch".into(),
                     message: format!(
@@ -973,7 +964,7 @@ pub(crate) fn check_static_outputs(
         if let Some((code, message)) =
             check_exit_against_contracts(&allowed, &exit.ty, exit.literal.as_ref())
         {
-            diags.push(PlanDiagnostic {
+            diags.push(CheckDiagnostic {
                 level: "error".into(),
                 code: code.into(),
                 message,
@@ -1009,8 +1000,8 @@ fn check_exit_against_contracts(
     first_err
 }
 
-fn undeclared_variant(tag: &str, line: usize) -> PlanDiagnostic {
-    PlanDiagnostic {
+fn undeclared_variant(tag: &str, line: usize) -> CheckDiagnostic {
+    CheckDiagnostic {
         level: "error".into(),
         code: "undeclared_propagated_error".into(),
         message: format!(
@@ -1027,9 +1018,9 @@ fn check_concrete_result_value(
     ok_has_untyped: bool,
     value: &Value,
     line: usize,
-) -> Vec<PlanDiagnostic> {
+) -> Vec<CheckDiagnostic> {
     let err_diag = |code: &str, message: String| {
-        vec![PlanDiagnostic {
+        vec![CheckDiagnostic {
             level: "error".into(),
             code: code.into(),
             message,

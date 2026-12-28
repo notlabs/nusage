@@ -5,14 +5,14 @@
 //! - Negative domain verdicts (`verdict: "fail"`) on exit 0 remain `Ok` (never coerced to `Err`/`Defect`)
 //! - OpenAPI (`typed_errors: true`) -> `.errors.overlay.kdl` -> HTTP wrapper live execution
 //! - OpenRPC (`method.errors`) -> `.errors.overlay.kdl` -> JSON-RPC wrapper live execution
-//! - Nushell's silent unmatched-`match` hazard blocked statically by `nus check` and `nus plan` via self-describing `@usage 'nusage-error ...'` attributes on imported generated modules.
+//! - Nushell's silent unmatched-`match` hazard blocked statically by `nus check` via self-describing `@usage 'nusage-error ...'` attributes on imported generated modules.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nusage::{PlanOptions, check_script, generate_with, plan, spec};
+use nusage::{check_script, generate_with, spec};
 use serde_json::json;
 
 fn make_executable(_path: &Path) {
@@ -322,18 +322,7 @@ let defect_raised = (try {{ checker review --mode defect_undeclared; false }} ca
     assert!(msg.contains("DirtyWorkspace"), "{msg}");
     assert!(msg.contains("NotFound"), "{msg}");
 
-    // 3. Confirm `plan` also emits the blocking error diagnostic.
-    let report = plan(&hazard_script, &PlanOptions::default()).unwrap();
-    assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.level == "error" && d.code == "non_exhaustive_result_match"),
-        "{:?}",
-        report.diagnostics
-    );
-
-    // 4. Exhaustive match passes `check_script` cleanly.
+    // 3. Exhaustive match passes `check_script` cleanly.
     let good_script = dir.join("good.nu");
     std::fs::write(
         &good_script,
@@ -660,7 +649,7 @@ let undeclared_raised = (try {{ calc math divide --a 10 --b 1; false }} catch {{
 }
 
 #[test]
-fn cli_check_and_plan_strict_reject_non_exhaustive_match() {
+fn cli_check_rejects_non_exhaustive_match() {
     let dir = temp_dir("cli-strict");
     let spec_path = dir.join("gate.usage.kdl");
     std::fs::write(
@@ -722,23 +711,6 @@ cmd "verify" {
         check_good.status.success(),
         "{}",
         String::from_utf8_lossy(&check_good.stderr)
-    );
-
-    // `nus plan --strict <bad.nu>` exits non-zero with error diagnostic in JSON report.
-    let plan_bad = Command::new(nus)
-        .args(["plan", "--strict"])
-        .arg(&bad)
-        .output()
-        .unwrap();
-    assert!(!plan_bad.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&plan_bad.stdout).unwrap();
-    assert!(
-        report["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["level"] == "error" && d["code"] == "non_exhaustive_result_match"),
-        "{report}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -821,7 +793,7 @@ match $usage.flags.mode {
     .unwrap();
 
     // 2. Static exhaustiveness across sibling `./query.nu`, `nus query.nu`, `nu query.nu`, and `./tree/mod.nu sub`:
-    //    incomplete match, discarded result, and undeclared propagation MUST all fail `nus check` and `nus plan --strict`.
+    //    incomplete match, discarded result, and undeclared propagation MUST all fail `nus check`.
     let bad_match = dir.join("bad_match.nu");
     std::fs::write(
         &bad_match,
@@ -871,27 +843,6 @@ match $usage.flags.mode {
         assert!(
             stderr.contains("NoVertexShards"),
             "{}: {stderr}",
-            path.display()
-        );
-
-        let pln = Command::new(nus)
-            .args(["plan", "--strict"])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            !pln.status.success(),
-            "nus plan --strict must fail for {}: {pln:?}",
-            path.display()
-        );
-        let rep: serde_json::Value = serde_json::from_slice(&pln.stdout).unwrap();
-        assert!(
-            rep["diagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["level"] == "error" && d["code"] == expected_code),
-            "{}: {rep}",
             path.display()
         );
     }

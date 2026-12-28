@@ -439,7 +439,7 @@ fn check_unique_exports(
     Ok(())
 }
 
-/// Attribute aliases matching Nushell's interpreter and planner scope so `@const`, `@usage`, and `@mise` parse cleanly.
+/// Attribute aliases matching Nushell's interpreter scope so `@const`, `@usage`, and `@mise` parse cleanly.
 const ATTR_PREAMBLE: &str =
     "alias \"attr const\" = echo\nalias \"attr usage\" = echo\nalias \"attr mise\" = echo\n";
 
@@ -1014,12 +1014,12 @@ export def "repo list" [request] {
                 Some((_, rest)) if prelude => format!("#!/usr/bin/env nus\n{rest}"),
                 _ => source.to_string(),
             };
-            crate::plan::analyze_script_static(&crate::plan::StaticScriptCheck {
+            crate::static_check::analyze_script_static(&crate::static_check::StaticScriptCheck {
                 parse_source: source,
                 header_source: &header,
                 file: None,
                 nu_lib_dirs: &[],
-                catalog: &crate::plan::EffectCatalog::default(),
+                catalog: &crate::static_check::ErrorCatalog::default(),
                 check_closed_usage: prelude,
                 extra_usage,
                 output_handlers: vec![],

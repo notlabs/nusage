@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use usage_rs::{Args, Run};
 
-/// CLI arguments shared by `mcp-usage` and `nus extract mcp`.
+/// The arguments of `nus extract mcp`.
 ///
 /// Introspect a live MCP server (stdio, Streamable HTTP, or WebMCP over CDP) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, capability/effect overlay, and schemas.
 #[derive(Debug, Clone, Default, Args)]

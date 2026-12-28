@@ -29,7 +29,7 @@ export interface Checked {
   /** Whether the command takes the values; `null` while only a run can tell. */
   readonly valid: boolean | null
   readonly issues: ReadonlyArray<Issue>
-  /** The values as nus reads them, to preview with `Nus.plan` and to run with `Nus.observe`. */
+  /** The values as nus reads them, to run with `Nus.observe`. */
   readonly draft: Draft.Draft
   readonly report: ExplainReport.ExplainReport
 }
@@ -46,7 +46,7 @@ export const forTarget = Effect.fn("Form.forTarget")(function*(
     .map((model) => ({ ...fieldsOf(model), target, model }))
 })
 
-/** The values as a draft, the input `Nus.plan` and `Nus.observe` take. Text in it is as someone types it. */
+/** The values as a draft, the input `Nus.explain` and `Nus.observe` take. Text in it is as someone types it. */
 export const draft = (form: Form, values: Values): Draft.Draft => toDraft(form, values, "typed")
 
 /** What a field holds before anyone types: the default its parameter declares, as it would be typed. */

@@ -1,4 +1,4 @@
-//! In-process and binary plugin integration tests for `nu_plugin_nus` hot-path (`schema-value`, `mise-output`, `mise-context`) and inspection (`explain`, `plan`, `model`, `parse`, `inspect`, `search`) commands.
+//! In-process and binary plugin integration tests for `nu_plugin_nus` hot-path (`schema-value`, `mise-output`, `mise-context`) and inspection (`explain`, `model`, `parse`, `inspect`, `search`) commands.
 
 use std::path::PathBuf;
 
@@ -29,7 +29,6 @@ fn registers_all_hotpath_and_inspection_commands_with_contract_types() {
         "nus mise-output",
         "nus mise-context",
         "nus explain",
-        "nus plan",
         "nus model",
         "nus parse",
         "nus inspect",
@@ -56,17 +55,12 @@ fn registers_all_hotpath_and_inspection_commands_with_contract_types() {
         sig("nus inspect").input_output_types[0].1,
         Type::Record(_)
     ));
-    assert!(matches!(
-        sig("nus plan").input_output_types[0].1,
-        Type::Record(_)
-    ));
     assert_eq!(sig("nus parse").input_output_types[0].1, Type::Any);
     assert_eq!(sig("nus model").input_output_types[0].1, Type::Any);
     assert_eq!(sig("nus search").input_output_types[0].1, Type::Any);
     assert_eq!(sig("nus mise-context").input_output_types[0].1, Type::Any);
 
     // Public selector flags must not be stripped by `nusage_plugin::commands`.
-    assert!(sig("nus plan").named.iter().any(|f| f.long == "strict"));
     assert!(sig("nus model").named.iter().any(|f| f.long == "json"));
     assert!(
         sig("nus mise-output")
@@ -285,7 +279,7 @@ fi
 }
 
 #[test]
-fn parse_explain_plan_model_inspect_and_search_return_native_nu_values() {
+fn parse_explain_model_inspect_and_search_return_native_nu_values() {
     let dir = scratch("inspect");
     let script = dir.join("typed.nu");
     std::fs::write(
@@ -350,30 +344,19 @@ $usage.flags.count + 1
         9
     );
 
-    // 3. `nus plan`: returns native Nu record!
-    let planned = value(
-        &mut test,
-        "nus plan typed.nu -- 2026-03-22T01:02:03Z --count 41",
-    )
-    .unwrap();
-    let call = &planned.as_record().unwrap()["call"];
-    let bound = &call.as_record().unwrap()["bound_arguments"];
-    let flags = &bound.as_record().unwrap()["flags"];
-    assert_eq!(flags.as_record().unwrap()["count"].as_int().unwrap(), 41);
-
-    // 4. `nus model`: returns native Nu record directly!
+    // 3. `nus model`: returns native Nu record directly!
     let model = value(&mut test, "nus model typed.nu").unwrap();
     let model_rec = model.as_record().unwrap();
     assert_eq!(model_rec["bin"].as_str().unwrap(), "typed");
     assert_eq!(model_rec["commands"].as_list().unwrap().len(), 1);
 
-    // 5. `nus inspect`: returns native Nu record directly!
+    // 4. `nus inspect`: returns native Nu record directly!
     let inspected = value(&mut test, "nus inspect typed.nu").unwrap();
     let insp_rec = inspected.as_record().unwrap();
     assert!(insp_rec["script"].as_str().unwrap().ends_with("typed.nu"));
     assert!(insp_rec["findings"].as_list().unwrap().is_empty());
 
-    // 6. `nus search`: returns native Nu table/list directly!
+    // 5. `nus search`: returns native Nu table/list directly!
     if std::process::Command::new("nu")
         .arg("--version")
         .output()
@@ -528,12 +511,8 @@ $usage.flags.mode
         "NUSAGE_PLUGIN_MODE".into(),
         Value::string("from-caller", Span::test_data()),
     );
-    test.engine_state_mut().add_env_var(
-        "MISE_ENV".into(),
-        Value::string("staging,local", Span::test_data()),
-    );
 
-    // 1. `nus parse`, `nus explain`, and `nus plan` all see caller env for Usage env-backed flags.
+    // 1. `nus parse` and `nus explain` see caller env for Usage env-backed flags.
     let parsed = value(&mut test, "nus parse envflag.nu").unwrap();
     assert_eq!(
         parsed.as_record().unwrap()["flags"].as_record().unwrap()["mode"]
@@ -552,22 +531,6 @@ $usage.flags.mode
         "from-caller"
     );
 
-    let planned = value(&mut test, "nus plan envflag.nu").unwrap();
-    let plan_rec = planned.as_record().unwrap();
-    let bound = &plan_rec["call"].as_record().unwrap()["bound_arguments"];
-    let flags = &bound.as_record().unwrap()["flags"];
-    assert_eq!(
-        flags.as_record().unwrap()["mode"].as_str().unwrap(),
-        "from-caller"
-    );
-    let profiles: Vec<String> = plan_rec["context"].as_record().unwrap()["active_profiles"]
-        .as_list()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(profiles, vec!["staging", "local"]);
-
     // 2. Caller cwd must NOT override an explicit `workspace_root` in `--context-json`.
     let rel_task_script = ws.join("task_body.nu");
     std::fs::write(&rel_task_script, "#!/usr/bin/env nus\n42\n").unwrap();
@@ -582,13 +545,14 @@ $usage.flags.mode
             "file": "task_body.nu"
         }
     });
-    let task_plan = value(
+    let task = value(
         &mut test,
-        &format!("nus plan --context-json r#'{explicit_ctx}'# demo:run"),
+        &format!("nus explain --context-json r#'{explicit_ctx}'# demo:run"),
     )
     .unwrap();
-    let planned = task_plan.as_record().unwrap()["script"].as_str().unwrap();
-    assert_eq!(std::path::Path::new(planned), rel_task_script);
+    let task = &task.as_record().unwrap()["task"];
+    let file = task.as_record().unwrap()["file"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(file), rel_task_script);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

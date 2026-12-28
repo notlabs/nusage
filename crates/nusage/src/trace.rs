@@ -88,12 +88,6 @@ pub(crate) fn step_definitions(source: &str) -> Option<String> {
         .then(|| format!("{SPAN}\n{WITH_SPAN}"))
 }
 
-/// What a plan reads in their place, on one line: the step runs, and recording it is no effect of the script.
-pub(crate) fn step_outline(source: &str) -> Option<String> {
-    (source.contains("with-span") && !has_own_steps(source))
-        .then(|| "def with-span [name: string, step: closure]: any -> any { do $step }".to_string())
-}
-
 /// Run this command line in a second `nus`, trace the script it runs, and give the exit code.
 /// `None` is for the caller to run the script: this is the second one, or there is nothing to trace.
 pub(crate) fn run() -> Option<i32> {

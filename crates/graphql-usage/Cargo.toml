@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[[bin]]
-name = "graphql-usage"
-path = "src/main.rs"
-
 [dependencies]
 graphql-parser = "0.4"
 nusage-spec = { workspace = true, features = ["fetch"] }

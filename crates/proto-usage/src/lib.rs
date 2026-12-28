@@ -16,7 +16,7 @@ use prost_reflect::{DescriptorPool, FieldDescriptor, FileDescriptor, Kind, Messa
 use serde_json::{Map, Value, json};
 use usage_rs::{Args, Run};
 
-/// CLI arguments shared by `proto-usage` and `nus extract proto`.
+/// The arguments of `nus extract proto`.
 ///
 /// Convert a Protobuf `FileDescriptorSet` (`.binpb` / `.pb`) or a live gRPC Server Reflection endpoint (`--reflect` / `--url`) into a canonical Usage spec, `.grpc.kdl` mapping, overlay, and JSON Schemas.
 #[derive(Debug, Clone, Default, Args)]

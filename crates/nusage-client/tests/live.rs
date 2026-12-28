@@ -6747,8 +6747,8 @@ fn supervised_ws_and_jsonrpc_bridge_requests_never_follow_redirects() {
 }
 
 #[test]
-fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oauth_refresh() {
-    use nusage_client::mcp::{McpEvent, OAuth2RefreshConfig};
+fn mcp_client_handler_receives_progress_list_changed_and_resource_templates() {
+    use nusage_client::mcp::McpEvent;
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
@@ -6977,82 +6977,6 @@ fn mcp_client_handler_receives_progress_list_changed_resource_templates_and_oaut
     );
 
     let _ = pool.block_on(pool.mcp.close(None));
-
-    // 5. OAuth2 bearer token refresh on 401 reconnects with the refreshed access token.
-    let refresh_hits = Arc::new(AtomicUsize::new(0));
-    let refresh_hits_srv = refresh_hits.clone();
-    let oauth_addr: SocketAddr = pool.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut cfg = StreamableHttpServerConfig::default();
-        cfg.legacy_session_mode = false;
-        cfg.json_response = true;
-        let svc = StreamableHttpService::new(
-            move || {
-                Ok(RichMcpServer {
-                    list_calls: Arc::new(AtomicUsize::new(0)),
-                    version: Arc::new(AtomicUsize::new(0)),
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            cfg,
-        );
-        let require_fresh = move |req: axum::extract::Request, next: axum::middleware::Next| async move {
-            let auth = req
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if auth != "Bearer fresh-token" {
-                return axum::response::IntoResponse::into_response((
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-                    "expired token",
-                ));
-            }
-            next.run(req).await
-        };
-        let mcp_router = axum::Router::new()
-            .nest_service("/mcp", svc)
-            .layer(axum::middleware::from_fn(require_fresh));
-        let token_router = axum::Router::new().route(
-            "/oauth/token",
-            axum::routing::post(move |body: String| {
-                let hits = refresh_hits_srv.clone();
-                async move {
-                    assert!(body.contains("grant_type=refresh_token"), "{body}");
-                    assert!(body.contains("refresh_token=rt-1"), "{body}");
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    axum::Json(json!({ "access_token": "fresh-token", "token_type": "Bearer" }))
-                }
-            }),
-        );
-        let app = mcp_router.merge(token_router);
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        addr
-    });
-
-    let oauth_pool = pool.mcp.with_oauth_refresh(OAuth2RefreshConfig {
-        token_url: format!("http://{oauth_addr}/oauth/token"),
-        client_id: "cli-client".into(),
-        client_secret: None,
-        refresh_token: "rt-1".into(),
-        scope: Some("read".into()),
-    });
-    let mut stale_headers = BTreeMap::new();
-    stale_headers.insert("Authorization".into(), "Bearer expired-token".into());
-    let oauth_target = McpTarget::Http {
-        url: format!("http://{oauth_addr}/mcp"),
-        headers: stale_headers,
-    };
-    let refreshed_ok = pool
-        .block_on(oauth_pool.call_tool(&oauth_target, "ping", json!({ "mode": "ok" })))
-        .unwrap();
-    assert_eq!(refreshed_ok["ok"], json!(true));
-    assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
-    let _ = pool.block_on(oauth_pool.close(None));
 }
 
 #[test]

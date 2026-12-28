@@ -22,7 +22,7 @@ use crate::modules;
 pub struct AnalysisCache {
     pub(crate) calls: CallsCache,
     catalog_key: Vec<(PathBuf, u64)>,
-    catalog: Option<Arc<nusage_nu::plan::EffectCatalog>>,
+    catalog: Option<Arc<nusage_nu::static_check::ErrorCatalog>>,
 }
 
 impl AnalysisCache {
@@ -43,12 +43,9 @@ impl AnalysisCache {
         }
     }
 
-    fn base_catalog(
-        &mut self,
-        specs: &[PathBuf],
-    ) -> Result<nusage_nu::plan::EffectCatalog, Diagnostic> {
+    fn base_catalog(&mut self, specs: &[PathBuf]) -> nusage_nu::static_check::ErrorCatalog {
         if specs.is_empty() {
-            return Ok(nusage_nu::plan::EffectCatalog::with_defaults());
+            return nusage_nu::static_check::ErrorCatalog::default();
         }
         let key: Vec<(PathBuf, u64)> = specs
             .iter()
@@ -63,15 +60,15 @@ impl AnalysisCache {
         if key == self.catalog_key
             && let Some(cached) = &self.catalog
         {
-            return Ok((**cached).clone());
+            return (**cached).clone();
         }
-        let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
+        let mut cat = nusage_nu::static_check::ErrorCatalog::default();
         for spec_path in specs {
-            cat.load_spec_file(spec_path)?;
+            cat.load_spec_file(spec_path);
         }
         self.catalog_key = key;
         self.catalog = Some(Arc::new(cat.clone()));
-        Ok(cat)
+        cat
     }
 }
 
@@ -229,7 +226,7 @@ pub struct Analysis {
     /// One in a file the script imports has line 1 and names its place in the message.
     pub syntax_errors: Vec<nusage_nu::ScriptCheckError>,
     /// Shared diagnostics for usage fields, typed errors and outputs.
-    pub error_diagnostics: Vec<nusage_nu::plan::PlanDiagnostic>,
+    pub error_diagnostics: Vec<nusage_nu::static_check::CheckDiagnostic>,
 }
 
 /// The analysis of the script at `script` as `source` has it, with the other scripts it reads as `texts` has them: an editor's, saved or not.
@@ -468,11 +465,11 @@ fn analyze_with_cache_in_env_and_host(
         shadows.push((start..line.len(), shadow.target.clone()));
     }
     let mut error_catalog = match cache {
-        Some(c) => c.base_catalog(specs)?,
+        Some(c) => c.base_catalog(specs),
         None => {
-            let mut cat = nusage_nu::plan::EffectCatalog::with_defaults();
+            let mut cat = nusage_nu::static_check::ErrorCatalog::default();
             for spec_path in specs {
-                cat.load_spec_file(spec_path)?;
+                cat.load_spec_file(spec_path);
             }
             cat
         }
@@ -549,8 +546,8 @@ fn analyze_with_cache_in_env_and_host(
         .iter()
         .map(|cmd| cmd.execution.handler().map(str::to_owned))
         .collect();
-    let static_analysis =
-        nusage_nu::plan::analyze_script_static(&nusage_nu::plan::StaticScriptCheck {
+    let static_analysis = nusage_nu::static_check::analyze_script_static(
+        &nusage_nu::static_check::StaticScriptCheck {
             parse_source: &check_src,
             header_source: source,
             file: Some(script),
@@ -559,12 +556,13 @@ fn analyze_with_cache_in_env_and_host(
             check_closed_usage,
             extra_usage: &usage_check_fields,
             output_handlers,
-        });
+        },
+    );
     let mut syntax_errors = static_analysis.syntax_errors;
     let mut error_diagnostics = static_analysis.error_diagnostics;
     // Nu's language server supplies its own parse diagnostics, but only we know these fields.
     for field in syntax_errors.extract_if(.., |err| err.code == "undeclared_usage_field") {
-        error_diagnostics.push(nusage_nu::plan::PlanDiagnostic {
+        error_diagnostics.push(nusage_nu::static_check::CheckDiagnostic {
             level: "error".into(),
             code: field.code.into(),
             message: field.message,

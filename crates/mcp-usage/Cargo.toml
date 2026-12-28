@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[[bin]]
-name = "mcp-usage"
-path = "src/main.rs"
-
 [dependencies]
 nusage-client.workspace = true
 nusage-spec.workspace = true

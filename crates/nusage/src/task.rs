@@ -1,6 +1,6 @@
 //! Resolve public tasks through Mise or a supplied snapshot.
 //! Project-relative files belong to the declaring config even when the task runs elsewhere.
-use nusage_nu::plan::{MiseContext, MiseContextKind, MiseTaskContext, MiseTool};
+use crate::context::{MiseContext, MiseTaskContext};
 use nusage_spec::Diagnostic;
 use std::path::{Path, PathBuf};
 use usage::parse::ParseOutput;
@@ -149,8 +149,7 @@ pub(crate) fn resolve_in_env(
     let name = task_name(target)?;
     if let Some(context) = supplied {
         let task = context.task.as_ref().ok_or_else(|| {
-            let kind = context.kind.map(MiseContextKind::as_str).unwrap_or("explicit");
-            Diagnostic::new(target, format!("context task missing: requested task `{name}`, but supplied `{kind}` context contains no task definition (supply a native `mise tasks info --json` object or an explicit context with `task`)"))
+            Diagnostic::new(target, format!("context task missing: requested task `{name}`, but the supplied context contains no task definition (supply a native `mise tasks info --json` object or an explicit context with `task`)"))
         })?;
         if task.name != name && !task.aliases.iter().any(|a| a == name) {
             return Err(Diagnostic::new(
@@ -342,22 +341,6 @@ pub(crate) fn query_in(
         usage,
         cached,
     })
-}
-
-pub(crate) fn activate(context: &mut MiseContext, task: MiseTaskContext) {
-    context.kind = Some(MiseContextKind::TaskInfo);
-    for (k, v) in &task.tools {
-        context
-            .selected_tools
-            .entry(k.clone())
-            .or_insert_with(|| MiseTool::version(v.clone()));
-    }
-    // A task that names none, also with an empty string, runs in the environments of the caller.
-    let chosen = task.profiles();
-    if !chosen.is_empty() {
-        context.active_profiles = chosen;
-    }
-    context.task = Some(task);
 }
 
 // Native tasks info supplies source and execution dir, but omits config_root.
@@ -1364,30 +1347,8 @@ mod tests {
             "depends": [{"task": "lint", "optional": true}, "test"],
         }))
         .unwrap();
-        assert_eq!(task.tools["jq"], "latest");
-        assert_eq!(task.tools["node"], "26");
         assert_eq!(task.run.len(), 2);
         assert!(task.depends[0].is_optional());
         assert!(!task.depends[1].is_optional());
-    }
-
-    #[test]
-    fn a_task_replaces_the_callers_environments_only_when_it_names_one() {
-        for (mise_env, expected) in [
-            (None, &["dev"][..]),
-            (Some(""), &["dev"]),
-            (Some("ci,test"), &["ci", "test"]),
-        ] {
-            let mut context = MiseContext {
-                active_profiles: vec!["dev".into()],
-                ..MiseContext::default()
-            };
-            let task = MiseTaskContext {
-                mise_env: mise_env.map(str::to_string),
-                ..MiseTaskContext::default()
-            };
-            activate(&mut context, task);
-            assert_eq!(context.active_profiles, expected, "{mise_env:?}");
-        }
     }
 }

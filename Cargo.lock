@@ -4034,7 +4034,6 @@ dependencies = [
  "nu-cmd-plugin",
  "nu-command",
  "nu-config",
- "nu-json",
  "nu-parser",
  "nu-plugin-engine",
  "nu-protocol",
@@ -4043,8 +4042,6 @@ dependencies = [
  "nuon",
  "nusage-spec",
  "serde",
- "serde_json",
- "toml",
 ]
 
 [[package]]

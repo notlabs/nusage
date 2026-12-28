@@ -10,7 +10,6 @@ export {
   type ObserveOptions,
   type Options,
   OutOfDate,
-  type PlanOptions,
   Rejected,
   type ReportOptions,
   type Target,

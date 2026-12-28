@@ -12,7 +12,7 @@ import { basename, join } from "node:path"
 import { type Field, fieldsOf } from "../src/Field.ts"
 import type { Model } from "../src/reports/index.ts"
 
-const commands = ["model", "explain", "plan", "inspect", "observe"]
+const commands = ["model", "explain", "inspect", "observe"]
 const nus = join(import.meta.dirname, "../../target/install/bin/nus")
 const file = join(import.meta.dirname, "../src/Cli.ts")
 

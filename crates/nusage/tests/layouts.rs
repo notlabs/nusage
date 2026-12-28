@@ -108,11 +108,6 @@ fn moving_an_aliased_handler_preserves_its_binding_without_mise() {
             let explanation: serde_json::Value = serde_json::from_str(&explanation).unwrap();
             assert_eq!(explanation["usage"], expected);
             assert_eq!(explanation["command"], serde_json::json!(["show"]));
-            let plan = run(nus, &[&["plan", "--strict"][..], context, argv].concat());
-            let report: nusage_nu::plan::PlanReport = serde_json::from_str(&plan).unwrap();
-            assert_eq!(&report.call.bound_arguments, expected.as_object().unwrap());
-            assert_eq!(Path::new(&report.script), root.join(file));
-            assert_eq!(report.entrypoint, entrypoint);
         }
     }
 

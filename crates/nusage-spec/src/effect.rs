@@ -160,32 +160,6 @@ pub(crate) fn lift(
     Ok(found)
 }
 
-/// Parse `nusage-effect` declarations from a standalone KDL catalog or `.usage.kdl` file without running `usage::Spec` validation (supports multi-tool catalog files with multiple top-level `cmd`s).
-pub fn parse_catalog_kdl(kdl: &str, file: &Path) -> Result<CommandEffects, Diagnostic> {
-    let mut doc: KdlDocument = kdl
-        .parse()
-        .map_err(|err| Diagnostic::new(file, format!("not valid KDL: {err}")))?;
-    let bin = doc.nodes().iter().find_map(|node| {
-        (node.name().value() == "bin")
-            .then(|| first_arg(node))
-            .flatten()
-    });
-    let line_of = crate::lines::line_of(kdl);
-    let raw = lift(&mut doc, file, &line_of)?;
-    if let Some(bin_name) = bin {
-        let mut prefixed = CommandEffects::new();
-        for (path, spec) in raw {
-            let mut words = Vec::with_capacity(path.words().len() + 1);
-            words.push(bin_name.clone());
-            words.extend(path.words().iter().cloned());
-            prefixed.insert(CommandPath(words), spec);
-        }
-        Ok(prefixed)
-    } else {
-        Ok(raw)
-    }
-}
-
 fn lift_nodes(
     nodes: &mut Vec<KdlNode>,
     path: &CommandPath,

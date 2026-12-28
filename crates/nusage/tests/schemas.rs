@@ -57,10 +57,6 @@ fn every_published_schema_is_valid_metaschema_and_cli_contracts_build() {
             "inspection.schema.json",
             include_str!("../schemas/inspection.schema.json"),
         ),
-        (
-            "plan-report.schema.json",
-            include_str!("../schemas/plan-report.schema.json"),
-        ),
     ];
 
     for (name, text) in schemas {
@@ -77,7 +73,6 @@ fn every_published_schema_is_valid_metaschema_and_cli_contracts_build() {
     for sub in [
         "explain",
         "inspect",
-        "plan",
         "observe",
         "model",
         "mise-output",
@@ -284,26 +279,9 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
             "usage_spec": {"name": "demo:build", "cmd": {"name": "demo:build"}}
         }),
         json!({"name": "demo:build", "mise_env": null}),
-        // 2. Native Mise Tera template context with execution env
+        // 2. The fields of `MiseContext`
         json!({
-            "mise_env": ["dev"],
-            "config_root": "/repo",
-            "cwd": "/repo/sub",
-            "tools": {"nu": {"version": "0.117.0", "path": "/usr/bin/nu"}},
-            "vars": {"region": "eu-west-1"},
-            "env": {
-                "MISE_TASK_NAME": "demo:build",
-                "MISE_PROJECT_ROOT": "/repo",
-                "MISE_TASK_MATRIX": "x86_64",
-                "MISE_TASK_LOCKS": "build"
-            }
-        }),
-        // 3. Explicit nusage MiseContext
-        json!({
-            "kind": "explicit",
-            "active_profiles": ["ci"],
-            "selected_tools": {"nu": "0.117.0", "rg": {"version": "14.1.0"}},
-            "capabilities": ["network"],
+            "task": {"name": "demo:build"},
             "workspace_root": "/repo",
             "templates": {"base": {"usage": "flag \"--verbose\""}},
             "task_types": {"demo:item": {"module": "/repo/item.nu", "kind_arg": "demo:item"}},
@@ -325,11 +303,7 @@ fn context_shapes_conform_to_context_schema_and_match_parser() {
     let invalid_cases = [
         json!({}),
         json!({"name": "t", "config_root": "/repo"}),
-        json!({"config_root": "/repo", "capabilities": ["network"]}),
-        json!({"config_root": "/repo", "env": {"PATH": "/usr/bin"}}),
-        json!({"name": "t", "tools": {"nu": {"version": "0.117.0"}}}),
-        json!({"kind": "task_info"}),
-        json!({"kind": "template_context"}),
+        json!({"vars": {"region": "eu-west-1"}}),
         json!({"usage_env": null}),
         json!({"unknown_key": 123}),
     ];
