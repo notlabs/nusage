@@ -60,6 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The URL in the errors of a generated HTTP client names the query parameters that were sent and hides their values, as in `GET https://api.example.com/pets?owner=***&limit=*** answered 400`. Generate the client again to get this.
 - `nus --help` lists commands in sections by what they are for. It leaves out `parse`, `schema-value`, `prelude`, `modules`, `mise-context`, `mise-output` and `bridge`, which other programs call and which work as before.
 
+### Removed
+
+- `nus plan` no longer works out what a script does with certain arguments: `--residual` and the `partial_eval` and `remaining_effects` parts of its report are gone. The report covers every call of the script.
+
 ### Fixed
 
 - Return each declared error of a Mise task as a value when a command declares more than one.
@@ -156,6 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nus plan` doesn't support a script with such a constant, default or import, and says so. It used to take the value for `null`.
 - A generated client reports a timeout as one when the system corrects its clock during the request. It could say "transport error".
   Generate the client again to get this.
+- `nus plan` lists the effects of a `finally` block, of the `export-env` in an imported module or beside a selected handler, and of the top level of a script with a `main` that plain `nu` runs.
 
 ## [0.2.0](https://github.com/notlabs/nusage/compare/v0.1.1...v0.2.0) - 2026-12-17
 

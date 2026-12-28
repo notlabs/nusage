@@ -34,7 +34,7 @@ assert_eq!(report.entrypoint, entrypoint);
 | --- | --- | --- |
 | Add a completer to a sibling command, in the [provider tests][] | Which values this command accepts | Nothing here |
 | Keep the helper and ask for another [[Mise]] task | The code that would run | The task the plan belongs to |
-| Replace a script with its plan, in the [replay tests][] | Output, exit status, errors and files written | Nothing |
+| Plan a script with other arguments, in the [plan tests][] | The effects it lists | The bound arguments |
 
 The first looks irrelevant, which makes it a good test.
 It fails if one command's completer can switch off another's check.
@@ -47,5 +47,5 @@ The [static checker][] tests run thousands of `match` arms through Nushell's own
 
 [layout test]: ../../../../crates/nusage/tests/layouts.rs "moving_an_aliased_handler_preserves_its_binding_without_mise"
 [provider tests]: ../../../../crates/nusage/tests/providers.rs "a_sibling_completer_leaves_other_commands_validation_intact"
-[replay tests]: ../../../../crates/nusage/tests/interpret.rs
+[plan tests]: ../../../../crates/nusage/tests/plan.rs "plan_routes_usage_args_discovers_kdl_effects_and_matches_schema"
 [static checker]: ../../../../crates/nusage-nu/src/plan/errors.rs "arms_receive_every_outcome_nushell_can_give_them"

@@ -91,7 +91,6 @@ enum TagCheck {
 struct ErrorChecker<'a> {
     prog: &'a ParsedProgram<'a>,
     catalog: &'a EffectCatalog,
-    has_synthetic_prelude: bool,
     /// Active declared error tags for the handler currently being checked.
     active_errors: BTreeSet<String>,
     local_fn_returns: HashMap<DeclId, ResultInfo>,
@@ -110,12 +109,10 @@ pub(crate) fn check_program_errors_with_header(
 ) -> Vec<PlanDiagnostic> {
     let path = script_file.unwrap_or_else(|| Path::new("<script>"));
     let (root_errors, handler_errors) = load_header_command_errors(header_source, path);
-    let has_synthetic_prelude = prog.has_synthetic_prelude || prog.orig_source != header_source;
 
     let mut checker = ErrorChecker {
         prog,
         catalog,
-        has_synthetic_prelude,
         active_errors: root_errors.clone(),
         local_fn_returns: HashMap::new(),
         do_return_stack: Vec::new(),
@@ -128,9 +125,6 @@ pub(crate) fn check_program_errors_with_header(
     for _ in 0..max_iters {
         let mut changed = false;
         for &decl_id in &prog.local_decls {
-            if prog.is_prelude_decl(decl_id) {
-                continue;
-            }
             let decl = prog.working_set.get_decl(decl_id);
             if decl.name() == "main" {
                 continue;
@@ -165,7 +159,7 @@ pub(crate) fn check_program_errors_with_header(
     // per-subcommand `#NUSAGE nusage-error` propagation contract; private helpers may return
     // `Result` to callers without declaring `#NUSAGE`.
     for &decl_id in &prog.local_decls {
-        if prog.is_prelude_decl(decl_id) || Some(decl_id) == prog.entrypoint_decl {
+        if Some(decl_id) == prog.entrypoint_decl {
             continue;
         }
         let decl = prog.working_set.get_decl(decl_id);
@@ -200,9 +194,7 @@ pub(crate) fn check_program_errors_with_header(
     // enforcing `#NUSAGE nusage-error` propagation rules for any escaping `Result`.
     let mut entry_scope = Scope::default();
     if let Some(entry_id) = prog.entrypoint_decl {
-        if !prog.is_prelude_decl(entry_id)
-            && let Some(bid) = prog.working_set.get_decl(entry_id).block_id()
-        {
+        if let Some(bid) = prog.working_set.get_decl(entry_id).block_id() {
             let entry_name = prog.working_set.get_decl(entry_id).name().to_string();
             checker.active_errors =
                 subcommand_errors_for_decl(&entry_name, &handler_errors, &root_errors)
@@ -777,7 +769,7 @@ impl ErrorChecker<'_> {
         mut block_in: Option<ResultInfo>,
     ) -> Option<ResultInfo> {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let after_preamble: Vec<_> = block
+        let pipelines: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
@@ -788,25 +780,15 @@ impl ErrorChecker<'_> {
             })
             .collect();
         if skip_preamble
-            && after_preamble.len() == 1
-            && after_preamble[0].elements.len() == 1
-            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let [only] = pipelines.as_slice()
+            && let [elem] = only.elements.as_slice()
+            && let Expr::Collect(_, inner) = &elem.expr.expr
             && let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = &inner.expr
         {
             let inner_block = self.prog.working_set.get_block(*inner_bid).clone();
             return self.infer_block_return(&inner_block, scope, returned, true, block_in);
         }
 
-        let pipelines: Vec<_> = after_preamble
-            .into_iter()
-            .filter(|p| {
-                !skip_preamble
-                    || !self.has_synthetic_prelude
-                    || p.elements
-                        .first()
-                        .is_none_or(|e| self.prog.line_of(e.expr.span) > 1)
-            })
-            .collect();
         let mut last = None;
         for (idx, pipeline) in pipelines.iter().enumerate() {
             let is_last = idx + 1 == pipelines.len();
@@ -1141,7 +1123,7 @@ impl ErrorChecker<'_> {
         mut block_in: Option<ResultInfo>,
     ) -> Option<ResultInfo> {
         let preamble_end = self.prog.base_offset + self.prog.preamble_len;
-        let after_preamble: Vec<_> = block
+        let pipelines: Vec<_> = block
             .pipelines
             .iter()
             .filter(|p| {
@@ -1154,25 +1136,14 @@ impl ErrorChecker<'_> {
         // Top-level scripts referencing `$in` get wrapped by `nu_parser` in a single
         // `Expr::Collect(in_vid, Expr::Block(inner_bid))` spanning from preamble/line-1 to EOF.
         if skip_preamble
-            && after_preamble.len() == 1
-            && after_preamble[0].elements.len() == 1
-            && let Expr::Collect(_, inner) = &after_preamble[0].elements[0].expr.expr
+            && let [only] = pipelines.as_slice()
+            && let [elem] = only.elements.as_slice()
+            && let Expr::Collect(_, inner) = &elem.expr.expr
             && let Expr::Block(inner_bid) | Expr::Subexpression(inner_bid) = &inner.expr
         {
             let inner_block = self.prog.working_set.get_block(*inner_bid).clone();
             return self.check_block(&inner_block, scope, true, policy, block_in);
         }
-
-        let pipelines: Vec<_> = after_preamble
-            .into_iter()
-            .filter(|p| {
-                !skip_preamble
-                    || !self.has_synthetic_prelude
-                    || p.elements
-                        .first()
-                        .is_none_or(|e| self.prog.line_of(e.expr.span) > 1)
-            })
-            .collect();
 
         let mut tail_result = None;
         for (idx, pipeline) in pipelines.iter().enumerate() {
@@ -2547,10 +2518,9 @@ impl ErrorChecker<'_> {
             });
         }
 
-        // A non-prelude local `def` shadowing a catalog binary name MUST NOT fall through to the
+        // A local `def` shadowing a catalog binary name MUST NOT fall through to the
         // shadowed binary's error contract.
-        if self.prog.local_decls.contains(&call.decl_id) && !self.prog.is_prelude_decl(call.decl_id)
-        {
+        if self.prog.local_decls.contains(&call.decl_id) {
             return None;
         }
 

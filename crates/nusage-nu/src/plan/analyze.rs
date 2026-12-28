@@ -1,13 +1,13 @@
-//! Phase A — Static Effect, Authority, Gate, Mise Tool-Graph, and `@const` Purity Analyzer directly on `nu_protocol::ast`.
+//! Reads effects, authorities, gates, tools and `@const` purity from a script's `nu_protocol::ast`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
-    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, ListItem, Operator,
-    PathMember, PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
+    Argument, Assignment, Block, Call, Expr, Expression, ExternalArgument, Operator, PathMember,
+    PipelineRedirection, RecordItem, RedirectionSource, RedirectionTarget,
 };
-use nu_protocol::{BlockId, DeclId, VarId};
+use nu_protocol::{BlockId, DeclId, Signature, SyntaxShape};
 use nusage_spec::EffectKind;
 
 use super::catalog::{
@@ -55,6 +55,18 @@ impl AuditState {
     }
 }
 
+/// What becomes of the input of the entrypoint where a walk is.
+/// Nushell gives it to the first pipeline of a block, and `$in` still reads it in a later one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Input {
+    /// Another pipeline's output is the input, or there is none.
+    Other,
+    /// `$in` reads it.
+    Readable,
+    /// What is called gets it too.
+    Passed,
+}
+
 struct AuditCtx<'a> {
     prog: &'a ParsedProgram<'a>,
     catalog: &'a EffectCatalog,
@@ -63,12 +75,22 @@ struct AuditCtx<'a> {
     nu_lib_dirs: &'a [PathBuf],
     callee_sources: &'a BTreeMap<PathBuf, CalleeSource>,
     visiting: HashSet<DeclId>,
-    visited_files: HashSet<PathBuf>,
-    at_entrypoint_pipeline_head: bool,
+    visited_files: HashSet<(PathBuf, Input)>,
+    input: Input,
 }
 
-/// Run Phase A static audit on `prog`.
-/// Returns `(StaticAudit, statically-proven pure DeclIds, diagnostics, unsupported_reasons, reads_top_level_in)`.
+impl AuditCtx<'_> {
+    /// The input that something called here gets.
+    fn passed(&self) -> Input {
+        match self.input {
+            Input::Passed => Input::Passed,
+            Input::Readable | Input::Other => Input::Other,
+        }
+    }
+}
+
+/// `by_nus` says that `nus` runs the script and not `nu`.
+/// Returns `(StaticAudit, diagnostics, unsupported_reasons, reads_top_level_in)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_static(
     prog: &ParsedProgram<'_>,
@@ -77,27 +99,18 @@ pub(crate) fn analyze_static(
     workspace_root: &str,
     nu_lib_dirs: &[PathBuf],
     callee_sources: &BTreeMap<PathBuf, CalleeSource>,
-    _has_declared_input: bool,
-) -> (
-    StaticAudit,
-    HashSet<DeclId>,
-    Vec<PlanDiagnostic>,
-    Vec<String>,
-    bool,
-) {
+    by_nus: bool,
+) -> (StaticAudit, Vec<PlanDiagnostic>, Vec<String>, bool) {
     let mut diagnostics = Vec::new();
     let mut const_functions = Vec::new();
-    let mut pure_decls = HashSet::new();
     let mut initial_files = HashSet::new();
     if let Some(f) = &prog.file {
-        initial_files.insert(std::path::absolute(f).unwrap_or_else(|_| f.clone()));
+        let file = std::path::absolute(f).unwrap_or_else(|_| f.clone());
+        initial_files.extend([(file.clone(), Input::Other), (file, Input::Passed)]);
     }
 
     // 1. Analyze every local `def` for purity & verify `@const` assertions.
     for &decl_id in &prog.local_decls {
-        if prog.is_prelude_decl(decl_id) {
-            continue;
-        }
         let decl = prog.working_set.get_decl(decl_id);
         let name = decl.name().to_string();
         if Some(decl_id) == prog.entrypoint_decl {
@@ -118,9 +131,9 @@ pub(crate) fn analyze_static(
             callee_sources,
             visiting: HashSet::from([decl_id]),
             visited_files: initial_files.clone(),
-            at_entrypoint_pipeline_head: false,
+            input: Input::Other,
         };
-        walk_block(&mut ctx, bid, None, &mut fn_state);
+        walk_block(&mut ctx, bid, Input::Other, None, &mut fn_state);
 
         let mut violations = Vec::new();
         for eff in fn_state
@@ -158,9 +171,6 @@ pub(crate) fn analyze_static(
         }
 
         let inferred_pure = violations.is_empty();
-        if inferred_pure {
-            pure_decls.insert(decl_id);
-        }
         if declared_const && !inferred_pure {
             let line = prog
                 .working_set
@@ -187,7 +197,7 @@ pub(crate) fn analyze_static(
         });
     }
 
-    // 2. Walk reachable execution from entrypoint (`main` if defined, else top-level statements).
+    // 2. Walk what a run executes.
     let mut state = AuditState::default();
     let mut ctx = AuditCtx {
         prog,
@@ -198,15 +208,32 @@ pub(crate) fn analyze_static(
         callee_sources,
         visiting: HashSet::new(),
         visited_files: initial_files,
-        at_entrypoint_pipeline_head: false,
+        input: Input::Other,
     };
-    if let Some(main_id) = prog.entrypoint_decl {
-        if let Some(bid) = prog.working_set.get_decl(main_id).block_id() {
-            ctx.visiting.insert(main_id);
-            walk_entrypoint_block(&mut ctx, bid, None, &mut state);
+    match prog.entrypoint_decl {
+        // `nus` runs a script with `run`, which calls a `main` that it finds alone.
+        Some(_) if by_nus && prog.entrypoint_name == "main" => {}
+        // It imports any other handler, and an import runs the `export-env` of the script.
+        Some(_) if by_nus => walk_own_export_env(&mut ctx, &mut state),
+        // `nu` runs the top level before `main`, and both run only that without a `main`.
+        _ => walk_block_ref(
+            &mut ctx,
+            &prog.root_block,
+            None,
+            &mut state,
+            true,
+            Input::Passed,
+        ),
+    }
+    if let Some(main_id) = prog.entrypoint_decl
+        && let Some(bid) = prog.working_set.get_decl(main_id).block_id()
+    {
+        ctx.visiting.insert(main_id);
+        walk_block(&mut ctx, bid, Input::Passed, None, &mut state);
+        // `nu script.nu show` calls `main show` in place of `main`.
+        if !by_nus {
+            walk_subcommands(&mut ctx, &mut state);
         }
-    } else {
-        walk_block_ref(&mut ctx, &prog.root_block, None, &mut state, true, true);
     }
 
     let all_effects: Vec<(EffectKind, &str)> = state
@@ -259,21 +286,58 @@ pub(crate) fn analyze_static(
 
     (
         static_audit,
-        pure_decls,
         diagnostics,
         state.unsupported_reasons,
         state.reads_top_level_in,
     )
 }
 
-fn walk_entrypoint_block(
-    ctx: &mut AuditCtx<'_>,
-    bid: BlockId,
-    guard: Option<&str>,
-    state: &mut AuditState,
-) {
-    let block = ctx.prog.working_set.get_block(bid).clone();
-    walk_block_ref(ctx, &block, guard, state, false, true);
+fn walk_own_export_env(ctx: &mut AuditCtx<'_>, state: &mut AuditState) {
+    let block = ctx.prog.root_block.clone();
+    for element in block.pipelines.iter().flat_map(|line| &line.elements) {
+        if let Expr::Call(call) = &element.expr.expr
+            && ctx.prog.working_set.get_decl(call.decl_id).name() == "export-env"
+            && let Some(body) = call.positional_iter().next()
+        {
+            walk_run_closure(ctx, body, None, state);
+        }
+    }
+}
+
+/// `nu script.nu show` calls `main show` in place of `main`, wherever the script has it from.
+fn walk_subcommands(ctx: &mut AuditCtx<'_>, state: &mut AuditState) {
+    let working_set = &ctx.prog.working_set;
+    let in_scope = working_set.find_commands_by_predicate(|name| name.starts_with(b"main "), false);
+    let names: BTreeSet<Vec<u8>> = in_scope.into_iter().map(|(_, name, ..)| name).collect();
+    for name in names {
+        let Some(decl_id) = working_set.find_decl(&name) else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&name);
+        if let Some(bid) = working_set.get_decl(decl_id).block_id() {
+            ctx.visiting.insert(decl_id);
+            walk_block(ctx, bid, Input::Passed, Some(&name), state);
+            ctx.visiting.remove(&decl_id);
+            continue;
+        }
+        state.push_unsupported(format!(
+            "`{name}` is a command of the script that isn't a `def`, so a plan can't bound it"
+        ));
+        state.push_effect(
+            EffectEntry {
+                kind: EffectKind::Unknown,
+                authority: "nu:dynamic".into(),
+                command: name.to_string(),
+                args_summary: None,
+                escaped: false,
+                guard: None,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                line: 1,
+            },
+            Some(&name),
+        );
+    }
 }
 
 fn join_guard(outer: Option<&str>, inner: &str) -> String {
@@ -283,9 +347,69 @@ fn join_guard(outer: Option<&str>, inner: &str) -> String {
     }
 }
 
-fn walk_block(ctx: &mut AuditCtx<'_>, bid: BlockId, guard: Option<&str>, state: &mut AuditState) {
+/// Walk an argument that runs exactly once if it is a closure. It doesn't get the input.
+fn walk_run_closure(
+    ctx: &mut AuditCtx<'_>,
+    expr: &Expression,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    match &expr.expr {
+        Expr::Closure(bid) => walk_block(ctx, *bid, Input::Other, guard, state),
+        _ => walk_expr(ctx, expr, guard, state),
+    }
+}
+
+/// Whether and how often a closure runs is up to what gets it: `each` doesn't run it for an empty list.
+fn walk_closure(
+    ctx: &mut AuditCtx<'_>,
+    bid: BlockId,
+    input: Input,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let guard = join_guard(guard, "closure");
+    walk_block(ctx, bid, input, Some(&guard), state);
+}
+
+/// A closure that isn't written where `command` runs it could do anything.
+fn push_unknown_closure(
+    ctx: &AuditCtx<'_>,
+    command: &str,
+    closure: &Expression,
+    line: usize,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let source = ctx.prog.span_text(closure.span);
+    state.push_unsupported(format!(
+        "closure `{source}` passed to `{command}` cannot be statically bounded"
+    ));
+    state.push_effect(
+        EffectEntry {
+            kind: EffectKind::Unknown,
+            authority: "nu:dynamic".into(),
+            command: command.into(),
+            args_summary: Some(source),
+            escaped: false,
+            guard: None,
+            reads: Vec::new(),
+            writes: Vec::new(),
+            line,
+        },
+        guard,
+    );
+}
+
+fn walk_block(
+    ctx: &mut AuditCtx<'_>,
+    bid: BlockId,
+    input: Input,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
     let block = ctx.prog.working_set.get_block(bid).clone();
-    walk_block_ref(ctx, &block, guard, state, false, false);
+    walk_block_ref(ctx, &block, guard, state, false, input);
 }
 
 fn walk_block_ref(
@@ -294,37 +418,57 @@ fn walk_block_ref(
     guard: Option<&str>,
     state: &mut AuditState,
     skip_preamble: bool,
-    is_entrypoint: bool,
+    input: Input,
 ) {
     let preamble_end = ctx.prog.base_offset + ctx.prog.preamble_len;
-    let prev_head = ctx.at_entrypoint_pipeline_head;
+    let prev_input = ctx.input;
+    let mut input = input;
     for pipeline in &block.pipelines {
-        for (idx, elem) in pipeline.elements.iter().enumerate() {
+        let mut elements = pipeline.elements.iter().peekable();
+        ctx.input = input;
+        // `$in | run x.nu`, which the wrapper of a script does, reads nothing itself.
+        if input != Input::Other
+            && elements.peek().is_some_and(|first| is_in(ctx, &first.expr))
+            && let Some(next) = pipeline.elements.get(1)
+            && let Expr::Call(call) = &next.expr.expr
+            && ctx.prog.working_set.get_decl(call.decl_id).name() == "run"
+        {
+            elements.next();
+            ctx.input = Input::Passed;
+        }
+        for elem in elements {
             if skip_preamble && elem.expr.span.end <= preamble_end {
                 continue;
             }
+            input = input.min(Input::Readable);
             if skip_preamble
                 && let Expr::Collect(_, inner) = &elem.expr.expr
                 && let Expr::Block(bid) | Expr::Subexpression(bid) = inner.expr
             {
                 let inner_blk = ctx.prog.working_set.get_block(bid).clone();
-                walk_block_ref(ctx, &inner_blk, guard, state, true, is_entrypoint);
+                walk_block_ref(ctx, &inner_blk, guard, state, true, ctx.input);
                 continue;
             }
-            if skip_preamble
-                && ctx.prog.has_synthetic_prelude
-                && ctx.prog.line_of(elem.expr.span) == 1
-            {
-                continue;
-            }
-            ctx.at_entrypoint_pipeline_head = is_entrypoint && idx == 0;
             walk_expr(ctx, &elem.expr, guard, state);
             if let Some(redir) = &elem.redirection {
                 walk_redirection(ctx, redir, guard, state);
             }
+            ctx.input = Input::Other;
         }
     }
-    ctx.at_entrypoint_pipeline_head = prev_head;
+    ctx.input = prev_input;
+}
+
+/// Whether an expression is `$in` alone.
+fn is_in(ctx: &AuditCtx<'_>, expr: &Expression) -> bool {
+    match &expr.expr {
+        Expr::Collect(_, inner) => is_in(ctx, inner),
+        Expr::FullCellPath(path) => path.tail.is_empty() && is_in(ctx, &path.head),
+        Expr::Var(vid) => {
+            *vid == nu_protocol::IN_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$in"
+        }
+        _ => false,
+    }
 }
 
 fn walk_redirection(
@@ -382,7 +526,7 @@ fn walk_redirection_target(
     );
 }
 
-pub(crate) fn redirection_op(source: RedirectionSource, append: bool) -> &'static str {
+fn redirection_op(source: RedirectionSource, append: bool) -> &'static str {
     match (source, append) {
         (RedirectionSource::Stdout, false) => "o>",
         (RedirectionSource::Stdout, true) => "o>>",
@@ -391,6 +535,19 @@ pub(crate) fn redirection_op(source: RedirectionSource, append: bool) -> &'stati
         (RedirectionSource::StdoutAndStderr, false) => "o+e>",
         (RedirectionSource::StdoutAndStderr, true) => "o+e>>",
     }
+}
+
+/// Walk a part of an expression: `$in` reads the input there, but what is called gets none.
+fn walk_part(
+    ctx: &mut AuditCtx<'_>,
+    expr: &Expression,
+    guard: Option<&str>,
+    state: &mut AuditState,
+) {
+    let input = ctx.input;
+    ctx.input = input.min(Input::Readable);
+    walk_expr(ctx, expr, guard, state);
+    ctx.input = input;
 }
 
 fn walk_expr(
@@ -435,30 +592,23 @@ fn walk_expr(
                     },
                 );
             }
-            if ctx.at_entrypoint_pipeline_head
-                && (*vid == nu_protocol::IN_VARIABLE_ID || ctx.prog.span_text(expr.span) == "$in")
-            {
+            if ctx.input != Input::Other && is_in(ctx, expr) {
                 state.reads_top_level_in = true;
             }
         }
         Expr::Block(bid) | Expr::Subexpression(bid) => {
-            let block = ctx.prog.working_set.get_block(*bid).clone();
-            walk_block_ref(
-                ctx,
-                &block,
-                guard,
-                state,
-                false,
-                ctx.at_entrypoint_pipeline_head,
-            );
+            walk_block(ctx, *bid, ctx.input, guard, state);
         }
         Expr::Closure(bid) | Expr::RowCondition(bid) => {
-            walk_block(ctx, *bid, guard, state);
+            walk_closure(ctx, *bid, Input::Other, guard, state);
         }
         Expr::Keyword(kw) => {
             walk_expr(ctx, &kw.expr, guard, state);
         }
-        Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) | Expr::Collect(_, inner) => {
+        Expr::UnaryNot(inner) | Expr::UnaryMinus(inner) => {
+            walk_part(ctx, inner, guard, state);
+        }
+        Expr::Collect(_, inner) => {
             walk_expr(ctx, inner, guard, state);
         }
         Expr::BinaryOp(lhs, op_expr, rhs) => {
@@ -467,9 +617,9 @@ fn walk_expr(
                 && is_env_var(ctx, &fcp.head)
             {
                 if *assign != Assignment::Assign {
-                    walk_expr(ctx, lhs, guard, state);
+                    walk_part(ctx, lhs, guard, state);
                 }
-                walk_expr(ctx, rhs, guard, state);
+                walk_part(ctx, rhs, guard, state);
                 let key = fcp.tail.first().map(|m| match m {
                     PathMember::String { val, .. } => val.clone(),
                     PathMember::Int { val, .. } => val.to_string(),
@@ -490,49 +640,49 @@ fn walk_expr(
                 );
                 return;
             }
-            walk_expr(ctx, lhs, guard, state);
-            walk_expr(ctx, rhs, guard, state);
+            walk_part(ctx, lhs, guard, state);
+            walk_part(ctx, rhs, guard, state);
         }
         Expr::StringInterpolation(parts) | Expr::GlobInterpolation(parts, _) => {
             for p in parts {
-                walk_expr(ctx, p, guard, state);
+                walk_part(ctx, p, guard, state);
             }
         }
         Expr::List(items) => {
             for item in items {
-                walk_expr(ctx, item.expr(), guard, state);
+                walk_part(ctx, item.expr(), guard, state);
             }
         }
         Expr::Record(items) => {
             for item in items {
                 match item {
                     RecordItem::Pair(k, v) => {
-                        walk_expr(ctx, k, guard, state);
-                        walk_expr(ctx, v, guard, state);
+                        walk_part(ctx, k, guard, state);
+                        walk_part(ctx, v, guard, state);
                     }
-                    RecordItem::Spread(_, e) => walk_expr(ctx, e, guard, state),
+                    RecordItem::Spread(_, e) => walk_part(ctx, e, guard, state),
                 }
             }
         }
         Expr::Table(tbl) => {
             for col in tbl.columns.iter() {
-                walk_expr(ctx, col, guard, state);
+                walk_part(ctx, col, guard, state);
             }
             for row in tbl.rows.iter() {
                 for cell in row.iter() {
-                    walk_expr(ctx, cell, guard, state);
+                    walk_part(ctx, cell, guard, state);
                 }
             }
         }
         Expr::Range(r) => {
             if let Some(f) = &r.from {
-                walk_expr(ctx, f, guard, state);
+                walk_part(ctx, f, guard, state);
             }
             if let Some(n) = &r.next {
-                walk_expr(ctx, n, guard, state);
+                walk_part(ctx, n, guard, state);
             }
             if let Some(t) = &r.to {
-                walk_expr(ctx, t, guard, state);
+                walk_part(ctx, t, guard, state);
             }
         }
         Expr::FullCellPath(fcp) => {
@@ -619,16 +769,16 @@ fn walk_external_call(
     let escaped = ctx.prog.has_caret_prefix(head.span);
 
     // Walk subexpressions inside head and arguments first.
-    walk_expr(ctx, head, guard, state);
+    walk_part(ctx, head, guard, state);
     let mut arg_strings = Vec::new();
     for arg in args {
         match arg {
             ExternalArgument::Regular(e) => {
-                walk_expr(ctx, e, guard, state);
+                walk_part(ctx, e, guard, state);
                 arg_strings.push(static_literal_string(e).unwrap_or_else(|| "<unknown>".into()));
             }
             ExternalArgument::Spread(e) => {
-                walk_expr(ctx, e, guard, state);
+                walk_part(ctx, e, guard, state);
                 arg_strings.push("<unknown>".into());
             }
         }
@@ -759,6 +909,29 @@ fn walk_call(
     let name = decl.name().to_string();
     let line = ctx.prog.line_of(expr.span);
 
+    // An import runs the `export-env` of its module.
+    let imported = match name.as_str() {
+        "use" | "export use" => Some("import_pattern"),
+        "overlay use" => Some("overlay_expr"),
+        _ => None,
+    };
+    if let Some(info) = imported {
+        let module = match call.get_parser_info(info).map(|info| &info.expr) {
+            Some(Expr::ImportPattern(pattern)) => pattern.head.id,
+            Some(Expr::Overlay(module)) => *module,
+            _ => None,
+        };
+        if let Some(id) = module {
+            // Only the first of them gets the input.
+            let mut input = ctx.passed();
+            for &bid in &ctx.prog.working_set.get_module(id).env_blocks {
+                walk_block(ctx, bid, input, guard, state);
+                input = Input::Other;
+            }
+            return;
+        }
+    }
+
     // Skip declaration-only statements.
     if matches!(
         name.as_str(),
@@ -766,8 +939,6 @@ fn walk_call(
             | "export def"
             | "alias"
             | "export alias"
-            | "use"
-            | "export use"
             | "extern"
             | "export extern"
             | "module"
@@ -791,7 +962,7 @@ fn walk_call(
                 .map(|c| ctx.prog.span_text(c.span))
                 .unwrap_or_else(|| "cond".into());
             if let Some(c) = cond {
-                walk_expr(ctx, c, guard, state);
+                walk_part(ctx, c, guard, state);
             }
             state.gates.push(Gate {
                 guard: cond_src.clone(),
@@ -814,7 +985,7 @@ fn walk_call(
                 .map(|s| ctx.prog.span_text(s.span))
                 .unwrap_or_else(|| "value".into());
             if let Some(s) = scrut {
-                walk_expr(ctx, s, guard, state);
+                walk_part(ctx, s, guard, state);
             }
             state.gates.push(Gate {
                 guard: scrut_src,
@@ -836,9 +1007,20 @@ fn walk_call(
             if let Some(body) = call.positional_iter().next() {
                 walk_expr(ctx, body, Some(&try_guard), state);
             }
-            if let Some(catch_e) = call.positional_iter().nth(1) {
+            for handler in call.positional_iter().skip(1) {
+                let Expr::Keyword(kw) = &handler.expr else {
+                    walk_expr(ctx, handler, guard, state);
+                    continue;
+                };
                 let catch_guard = join_guard(guard, "catch");
-                walk_expr(ctx, catch_e, Some(&catch_guard), state);
+                let (keyword, guard) = match *kw.keyword == *b"finally" {
+                    true => ("finally", guard),
+                    false => ("catch", Some(catch_guard.as_str())),
+                };
+                walk_run_closure(ctx, &kw.expr, guard, state);
+                if !matches!(kw.expr.expr, Expr::Closure(_) | Expr::Block(_)) {
+                    push_unknown_closure(ctx, keyword, &kw.expr, line, guard, state);
+                }
             }
             return;
         }
@@ -848,7 +1030,7 @@ fn walk_call(
                 .map(|i| ctx.prog.span_text(i.span))
                 .unwrap_or_else(|| "iter".into());
             if let Some(it) = iter_expr {
-                walk_expr(ctx, it, guard, state);
+                walk_part(ctx, it, guard, state);
             }
             state.gates.push(Gate {
                 guard: iter_src.clone(),
@@ -857,7 +1039,7 @@ fn walk_call(
             });
             let loop_guard = join_guard(guard, &format!("for {iter_src}"));
             if let Some(body) = call.positional_iter().nth(2) {
-                walk_expr(ctx, body, Some(&loop_guard), state);
+                walk_part(ctx, body, Some(&loop_guard), state);
             }
             return;
         }
@@ -867,7 +1049,7 @@ fn walk_call(
                 .map(|c| ctx.prog.span_text(c.span))
                 .unwrap_or_else(|| "while".into());
             if let Some(c) = cond {
-                walk_expr(ctx, c, guard, state);
+                walk_part(ctx, c, guard, state);
             }
             state.gates.push(Gate {
                 guard: cond_src.clone(),
@@ -876,7 +1058,7 @@ fn walk_call(
             });
             let loop_guard = join_guard(guard, &format!("while {cond_src}"));
             if let Some(body) = call.positional_iter().nth(1) {
-                walk_expr(ctx, body, Some(&loop_guard), state);
+                walk_part(ctx, body, Some(&loop_guard), state);
             }
             return;
         }
@@ -888,21 +1070,37 @@ fn walk_call(
             });
             let loop_guard = join_guard(guard, "loop");
             if let Some(body) = call.positional_iter().next() {
-                walk_expr(ctx, body, Some(&loop_guard), state);
+                walk_part(ctx, body, Some(&loop_guard), state);
             }
             return;
         }
         _ => {}
     }
 
+    let passed = ctx.passed();
+
     // Walk all call argument expressions.
+    let runs_closure = name == "do" || ctx.prog.runs_its_closure(call.decl_id);
+    let is_builtin = decl.block_id().is_none();
     for arg in &call.arguments {
-        match arg {
-            Argument::Positional(e) | Argument::Unknown(e) | Argument::Spread(e) => {
-                walk_expr(ctx, e, guard, state);
+        let (Argument::Positional(e)
+        | Argument::Unknown(e)
+        | Argument::Spread(e)
+        | Argument::Named((_, _, Some(e)))) = arg
+        else {
+            continue;
+        };
+        match &e.expr {
+            Expr::Closure(bid) if runs_closure => {
+                walk_block(ctx, *bid, passed, guard, state);
             }
-            Argument::Named((_, _, Some(e))) => walk_expr(ctx, e, guard, state),
-            Argument::Named((_, _, None)) => {}
+            // A builtin passes its input on to the closure, whole or in parts.
+            Expr::Closure(bid) | Expr::RowCondition(bid) if is_builtin => {
+                walk_closure(ctx, *bid, passed, guard, state);
+            }
+            // The body of `export-env` gets it too.
+            Expr::Block(_) => walk_expr(ctx, e, guard, state),
+            _ => walk_part(ctx, e, guard, state),
         }
     }
 
@@ -968,7 +1166,7 @@ fn walk_call(
     // If custom user `def` (local or imported module helper), traverse its body transitively.
     if let Some(bid) = decl.block_id() {
         if ctx.visiting.insert(call.decl_id) {
-            walk_block(ctx, bid, guard, state);
+            walk_block(ctx, bid, passed, guard, state);
             ctx.visiting.remove(&call.decl_id);
         }
         return;
@@ -985,7 +1183,8 @@ fn walk_call(
                 ctx.nu_lib_dirs,
             )
         {
-            if ctx.visited_files.insert(resolved_path.clone()) {
+            let first = (resolved_path.clone(), passed);
+            if ctx.visited_files.insert(first) {
                 if let Some(callee) = lookup_callee_source(ctx.callee_sources, &resolved_path) {
                     audit_run_child(
                         ctx,
@@ -1088,6 +1287,12 @@ fn walk_call(
         return;
     }
 
+    let signature = decl.signature();
+    if let Some(value) = foreign_closure(&signature, call) {
+        push_unknown_closure(ctx, &name, value, line, guard, state);
+        return;
+    }
+
     // Otherwise Nushell builtin: look up static builtin effect table.
     let mut pos_paths: Vec<Option<String>> =
         call.positional_iter().map(static_literal_string).collect();
@@ -1130,6 +1335,47 @@ fn walk_call(
     }
 }
 
+/// The argument of a builtin that is a closure from elsewhere, which can't be bounded.
+/// One written in the call is walked with the arguments.
+fn foreign_closure<'c>(signature: &Signature, call: &'c Call) -> Option<&'c Expression> {
+    fn is_written_here(value: &Expression) -> bool {
+        match &value.expr {
+            Expr::Closure(_) | Expr::Block(_) | Expr::RowCondition(_) => true,
+            Expr::FullCellPath(path) if path.tail.is_empty() => is_written_here(&path.head),
+            Expr::List(items) => items.iter().all(|item| is_written_here(item.expr())),
+            _ => false,
+        }
+    }
+    let mut positional = 0;
+    call.arguments.iter().find_map(|arg| {
+        let (value, shape) = match arg {
+            Argument::Positional(value) => {
+                let param = signature.get_positional(positional);
+                positional += 1;
+                (value, param.map(|param| &param.shape))
+            }
+            Argument::Spread(value) => {
+                let param = signature.rest_positional.as_ref();
+                (value, param.map(|param| &param.shape))
+            }
+            Argument::Named((long, short, Some(value))) => {
+                let mut flags = signature.named.iter();
+                let flag = flags.find(|flag| match long.item.as_str() {
+                    "" => flag.short.map(String::from) == short.as_ref().map(|s| s.item.clone()),
+                    long => flag.long == long,
+                });
+                (value, flag.and_then(|flag| flag.arg.as_ref()))
+            }
+            Argument::Named(_) | Argument::Unknown(_) => return None,
+        };
+        let runs = matches!(
+            shape,
+            Some(SyntaxShape::Closure(_) | SyntaxShape::RowCondition)
+        );
+        (runs && !is_written_here(value)).then_some(value)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audit_run_child(
     ctx: &AuditCtx<'_>,
@@ -1144,6 +1390,13 @@ fn audit_run_child(
     let child_prog =
         parse_program_with_header(&child_engine, child_src, child_header_src, Some(child_path));
     let mut child_state = AuditState::default();
+    if !child_prog.working_set.parse_errors.is_empty() {
+        let name = child_path.file_name().unwrap_or_default();
+        child_state.push_unsupported(format!(
+            "`{}` does not parse in a plan, which has no values of `$nu`",
+            name.to_string_lossy()
+        ));
+    }
     let mut child_ctx = AuditCtx {
         prog: &child_prog,
         catalog: ctx.catalog,
@@ -1153,23 +1406,26 @@ fn audit_run_child(
         callee_sources: ctx.callee_sources,
         visiting: HashSet::new(),
         visited_files: ctx.visited_files.clone(),
-        at_entrypoint_pipeline_head: false,
+        input: Input::Other,
     };
-    if let Some(main_id) = child_prog.entrypoint_decl {
-        if let Some(bid) = child_prog.working_set.get_decl(main_id).block_id() {
-            child_ctx.visiting.insert(main_id);
-            walk_block(&mut child_ctx, bid, guard, &mut child_state);
-        }
+    // `run` calls `main` alone, and runs the top level of a script without one.
+    if let Some(main_id) = child_prog.entrypoint_decl
+        && let Some(bid) = child_prog.working_set.get_decl(main_id).block_id()
+    {
+        child_ctx.visiting.insert(main_id);
+        walk_block(&mut child_ctx, bid, ctx.passed(), guard, &mut child_state);
     } else {
+        let top_level = &child_prog.root_block;
         walk_block_ref(
             &mut child_ctx,
-            &child_prog.root_block,
+            top_level,
             guard,
             &mut child_state,
             true,
-            false,
+            ctx.passed(),
         );
     }
+    state.reads_top_level_in |= child_state.reads_top_level_in;
     for mut eff in child_state.must_effects {
         eff.line = call_line;
         state.push_effect(eff, guard);
@@ -1200,5 +1456,404 @@ fn audit_run_child(
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: VarId, _: ListItem) {}
+#[cfg(test)]
+mod tests {
+    use super::super::{AnalysisKind, EffectStatus, PlanInput, PlanReport, plan_script};
+    use super::*;
+
+    fn report(source: &str) -> PlanReport {
+        plan_script(&PlanInput {
+            source: source.into(),
+            workspace_root: Some("/repo".into()),
+            catalog: EffectCatalog::with_defaults(),
+            ..PlanInput::default()
+        })
+    }
+
+    /// `must` or `may`, the command and the authority of each effect.
+    fn effects(report: &PlanReport) -> Vec<String> {
+        let audit = &report.static_audit;
+        let phases = [("must", &audit.must_effects), ("may", &audit.may_effects)];
+        phases
+            .into_iter()
+            .flat_map(|(phase, effects)| {
+                effects
+                    .iter()
+                    .map(move |effect| format!("{phase} {} {}", effect.command, effect.authority))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn effects_count_wherever_the_script_can_run_them() {
+        for (source, verdict, expected) in [
+            ("rm x", "workspace", vec!["must rm workspace"]),
+            (
+                "if $env.LIVE? == '1' { rm x } else { touch y }",
+                "workspace",
+                vec!["may rm workspace", "may touch workspace"],
+            ),
+            // The values aren't worked out, so a branch that never runs counts too.
+            ("if false { rm x }", "workspace", vec!["may rm workspace"]),
+            (
+                "match $env.MODE { a => { rm x }, _ => { ls } }",
+                "workspace",
+                vec!["may rm workspace", "may ls workspace"],
+            ),
+            (
+                "for f in [a b] { rm $f }",
+                "mutate",
+                vec!["may rm external-fs"],
+            ),
+            (
+                "try { rm x } catch { touch y } finally { mkdir z }",
+                "workspace",
+                vec![
+                    "must mkdir workspace",
+                    "may rm workspace",
+                    "may touch workspace",
+                ],
+            ),
+            (
+                "[1 2] | each {|n| http get https://example.com }",
+                "observe",
+                vec!["may http get network"],
+            ),
+            (
+                "let clean = {|| rm x }\n{a: 1} | update a $clean",
+                "workspace",
+                vec!["may rm workspace"],
+            ),
+            (
+                "'boom' o>> /etc/hosts",
+                "mutate",
+                vec!["must o>> external-fs"],
+            ),
+            (
+                "'ok' | save -r local --stderr /tmp/errors",
+                "mutate",
+                vec!["must save external-fs"],
+            ),
+            (
+                "nus generate input.kdl -o /tmp/out.nu",
+                "mutate",
+                vec!["must nus generate fs:external"],
+            ),
+            ("$env.FOO = 'bar'", "mutate", vec!["must $env= env"]),
+            (
+                "module tidy { export-env { rm x }; export def hi [] { 1 } }\nuse tidy",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+            (
+                "module tidy { export-env { rm x }; export def hi [] { 1 } }\noverlay use tidy",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+            // `nu` runs the top level before `main`.
+            (
+                "rm x\ndef main [] { touch y }",
+                "workspace",
+                vec!["must rm workspace", "must touch workspace"],
+            ),
+            (
+                "def pick [] { if $env.A? == '1' { return 1 } else { return 2 } }\npick\nrm x",
+                "workspace",
+                vec!["must rm workspace"],
+            ),
+        ] {
+            let report = report(source);
+            assert_eq!(effects(&report), expected, "{source}");
+            assert_eq!(report.static_audit.verdict, verdict, "{source}");
+            assert_eq!(
+                report.analysis.effect_status,
+                EffectStatus::Effectful,
+                "{source}"
+            );
+            assert!(!report.analysis.pure, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_script_without_effects_or_needs_is_pure() {
+        for source in [
+            "[1 2] | each {|n| $n + 1 }",
+            "mut n = 1\n$n += 2\n$n",
+            "def countdown [n] { if $n <= 0 { 0 } else { countdown ($n - 1) } }\ncountdown 3",
+            "const PREFIX = 'v2'\ndef join-all [...rest] { $rest | str join '-' }\ndef main [] { do { join-all $PREFIX a } }",
+            "def double [] { $in * 2 }\n[1 2] | each {|| $in | double } | where $it > 2",
+            "[1 2] | interleave ...[{|| [3] } {|| [4] }] | any {|n| $n > 3 }",
+            "def read [] { $in }\nlet n = 1\nread",
+            "def read [] { $in }\ndef main [] { print (read) }",
+            "let r = {_tag: Ok, value: hi}\nmatch $r { {_tag: Ok, value: $v} => $v, _ => 'no' }",
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Closed, "{source}");
+            assert_eq!(effects(&report), [""; 0], "{source}");
+            assert_eq!(report.static_audit.verdict, "pure", "{source}");
+            assert!(report.analysis.pure, "{source}");
+        }
+    }
+
+    #[test]
+    fn what_a_script_or_a_part_of_it_needs_keeps_it_open() {
+        for (source, capability) in [
+            ("$env.TOKEN", "env:TOKEN"),
+            (
+                "[1 2] | where {|n| $env.TOKEN == ($n | into string) }",
+                "env:TOKEN",
+            ),
+            ("let e = $env\n$e | get PATH", "env:*"),
+            ("'HOME' in $env", "env:*"),
+            (
+                "if $env.LIVE? == '1' { $mise.task.name } else { 'ok' }",
+                "task-context",
+            ),
+            ("if false { $in } else { 'ok' }", "stdin:undeclared"),
+            ("let data = (read)\ndef read [] { $in }", "stdin:undeclared"),
+            (
+                "if true { read }\ndef read [] { do { $in } }",
+                "stdin:undeclared",
+            ),
+            ("with-env {A: 1} { $in }", "stdin:undeclared"),
+            (
+                "export-env { read }\ndef read [] { $in }",
+                "stdin:undeclared",
+            ),
+            ("let n = 1\n$in", "stdin:undeclared"),
+            (
+                "def main [] { 1 }\ndef \"main show\" [] { $in }",
+                "stdin:undeclared",
+            ),
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Open, "{source}");
+            let mut needs = report.analysis.still_requires.iter();
+            assert!(needs.any(|need| need.capability == capability), "{source}");
+            assert!(!report.analysis.pure, "{source}");
+        }
+    }
+
+    #[test]
+    fn mise_is_a_requirement_only_where_it_is_the_binding_of_the_host() {
+        for source in [
+            "# $mise.task.name\n'local'",
+            "'$mise.task.name'",
+            "let mise = {task: {name: 'local'}}\n$mise.task.name",
+            "def read [mise: string] { $mise }\nread 'local'",
+        ] {
+            let report = report(source);
+            assert!(report.static_audit.requirements.is_empty(), "{source}");
+            assert_eq!(report.analysis.kind, AnalysisKind::Closed, "{source}");
+        }
+        for (source, kind) in [
+            ("$mise.task.name", AnalysisKind::Open),
+            ("def read [] { $mise.task.name }\nread", AnalysisKind::Open),
+            ("do { $mise.task.name }", AnalysisKind::Open),
+            ("do ($mise.fn)", AnalysisKind::Unsupported),
+        ] {
+            let report = plan_script(&PlanInput {
+                source: format!("#!/usr/bin/env nus\n{source}"),
+                capabilities: vec!["task-context".into()],
+                ..PlanInput::default()
+            });
+            assert_eq!(report.analysis.kind, kind, "{source}");
+            let mut found = report.static_audit.requirements.iter();
+            assert!(
+                found.any(|need| need.capability == "task-context" && need.line == 2),
+                "{source}"
+            );
+            let mut needs = report.analysis.still_requires.iter();
+            assert!(
+                needs.any(|need| need.capability == "task-context"),
+                "{source}"
+            );
+        }
+    }
+
+    /// Without this, a script would count as closed while a command in it could do anything.
+    #[test]
+    fn what_cannot_be_bounded_is_unsupported() {
+        for (source, reason) in [
+            ("^mystery --flag", "the effects of `mystery` are unknown"),
+            (
+                "if $env.LIVE? == '1' { ^mystery }",
+                "the effects of `mystery` are unknown",
+            ),
+            (
+                "[1 2] | each $env.FN",
+                "closure `$env.FN` passed to `each` cannot be statically bounded",
+            ),
+            (
+                "let f = $env.FN\n[1 2] | any $f",
+                "closure `$f` passed to `any` cannot be statically bounded",
+            ),
+            (
+                "{a: 1} | rename --block $env.FN",
+                "closure `$env.FN` passed to `rename` cannot be statically bounded",
+            ),
+            (
+                "[1 2] | interleave ...$env.FNS",
+                "closure `$env.FNS` passed to `interleave` cannot be statically bounded",
+            ),
+            (
+                "def main [] { 1 }\nalias \"main del\" = rm x",
+                "`main del` is a command of the script that isn't a `def`",
+            ),
+            (
+                "try { 1 } catch $env.FN",
+                "closure `$env.FN` passed to `catch` cannot be statically bounded",
+            ),
+            (
+                "try { 1 } finally $env.FN",
+                "closure `$env.FN` passed to `finally` cannot be statically bounded",
+            ),
+            (
+                "def run-it [f] { do $f }\nrun-it x",
+                "dynamic closure invocation `do $f` cannot be statically bounded",
+            ),
+        ] {
+            let report = report(source);
+            assert_eq!(report.analysis.kind, AnalysisKind::Unsupported, "{source}");
+            assert_eq!(
+                report.analysis.effect_status,
+                EffectStatus::Unknown,
+                "{source}"
+            );
+            assert_eq!(report.static_audit.verdict, "unknown", "{source}");
+            let mut reasons = report.analysis.unsupported_reasons.iter();
+            assert!(
+                reasons.any(|given| given.contains(reason)),
+                "{source}: {:?}",
+                report.analysis.unsupported_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn a_const_function_with_an_effect_or_a_need_is_a_violation() {
+        for body in ["[] { date now }", "[] { $mise.task.name }", "[f] { do $f }"] {
+            let report = report(&format!("@const\ndef bad {body}\n'ok'"));
+            let mut found = report.diagnostics.iter();
+            assert!(found.any(|d| d.code == "const_purity_violation"), "{body}");
+        }
+        let report = report("@const\ndef url [path: string] { $'https://x/($path)' }\nurl a");
+        let [function] = &report.static_audit.const_functions[..] else {
+            panic!("{:?}", report.static_audit.const_functions);
+        };
+        assert!(function.declared_const && function.inferred_pure);
+    }
+
+    #[test]
+    fn what_nus_runs_of_a_script_depends_on_the_handler() {
+        let script = "#!/usr/bin/env nus\nexport-env { rm x }\nexport def main [usage] { touch y }\nexport def show [usage] { mkdir z }\n";
+        let plan = |source: &str, handler: Option<&str>| {
+            effects(&plan_script(&PlanInput {
+                source: source.into(),
+                invocation: handler.map(|name| super::super::Invocation {
+                    handler: Some(name.into()),
+                    input: None,
+                    requirements: Vec::new(),
+                }),
+                workspace_root: Some("/repo".into()),
+                ..PlanInput::default()
+            }))
+        };
+        assert_eq!(plan(script, None), ["must touch workspace"]);
+        assert_eq!(plan(script, Some("main")), ["must touch workspace"]);
+        let shown = ["must rm workspace", "must mkdir workspace"];
+        assert_eq!(plan(script, Some("show")), shown);
+        // The `main` of a module in the script isn't the script's.
+        let inline =
+            "#!/usr/bin/env nus\nmodule tool { export def main [] { touch y } }\nuse tool\nrm x\n";
+        assert_eq!(plan(inline, None), ["must rm workspace"]);
+        // `run` finds no `main` in a script that reads `$in` at its top level, and finds a hidden one.
+        let reads_in = "#!/usr/bin/env nus\nlet data = $in\nrm x\ndef main [] { touch y }\n";
+        assert_eq!(plan(reads_in, None), ["must rm workspace"]);
+        let hidden = "#!/usr/bin/env nus\ndef main [] { touch y }\nhide main\nrm x\n";
+        assert_eq!(plan(hidden, None), ["must touch workspace"]);
+    }
+
+    #[test]
+    fn a_plan_covers_all_that_nu_can_run_of_a_script() {
+        let script =
+            "#!/usr/bin/env nu\nrm x\ndef main [] { touch y }\ndef \"main show\" [] { mkdir z }\n";
+        let expected = [
+            "must rm workspace",
+            "must touch workspace",
+            "may mkdir workspace",
+        ];
+        assert_eq!(effects(&report(script)), expected);
+        // A command tree can hold a script that `nu` runs.
+        let in_tree = plan_script(&PlanInput {
+            source: script.into(),
+            invocation: Some(super::super::Invocation {
+                handler: None,
+                input: None,
+                requirements: Vec::new(),
+            }),
+            workspace_root: Some("/repo".into()),
+            ..PlanInput::default()
+        });
+        assert_eq!(effects(&in_tree), expected);
+        for source in [
+            "module tool { export def \"main show\" [] { rm x } }\nuse tool *\ndef main [] { 1 }",
+            "module main { export def show [] { rm x } }\nuse main\ndef main [] { 1 }",
+            "module tool { export def \"main show\" [] { rm x } }\noverlay use tool\ndef main [] { 1 }",
+        ] {
+            assert_eq!(effects(&report(source)), ["may rm workspace"], "{source}");
+        }
+        let hidden = report("rm x\ndef main [] { touch y }\nhide main");
+        assert_eq!(effects(&hidden), ["must rm workspace"]);
+        let alias = report("def main [] { rm x }\nalias main = ls");
+        assert_eq!(alias.analysis.kind, AnalysisKind::Unsupported);
+    }
+
+    #[test]
+    fn a_tool_that_the_workspace_does_not_declare_is_reported() {
+        let report = report("def main [] { ^mystery-tool --flag }");
+        assert_eq!(report.static_audit.tools.undeclared, ["mystery-tool"]);
+        let mut found = report.diagnostics.iter();
+        assert!(found.any(|d| d.code == "undeclared_tool"));
+    }
+
+    #[test]
+    fn a_called_script_counts_with_what_run_calls() {
+        let dir = std::env::temp_dir().join(format!("nusage-audit-child-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let plan = |child: &str| {
+            std::fs::write(dir.join("child.nu"), child).unwrap();
+            let file = dir.join("script.nu");
+            std::fs::write(&file, "run child.nu\n").unwrap();
+            plan_script(&PlanInput {
+                source: "run child.nu\n".into(),
+                file: Some(file),
+                workspace_root: Some(dir.clone()),
+                ..PlanInput::default()
+            })
+        };
+        let main = plan("rm x\ndef main [] { touch y }\n");
+        assert_eq!(effects(&main), ["must touch workspace"], "{main:?}");
+        let top_level = plan("export-env { touch y }\nrm x\n");
+        let expected = [
+            "must touch workspace",
+            "must export-env env",
+            "must rm workspace",
+        ];
+        assert_eq!(effects(&top_level), expected, "{top_level:?}");
+        for child in [
+            "$in",
+            "def main [] { $in }",
+            "def main [] { read }\ndef read [] { $in }",
+        ] {
+            let reads = plan(child);
+            assert_eq!(reads.analysis.kind, AnalysisKind::Open, "{child}");
+            let mut needs = reads.analysis.still_requires.iter();
+            assert!(needs.any(|need| need.capability == "stdin:undeclared"));
+        }
+        // What can be read of a broken script isn't all that it does.
+        let broken = plan("const pid = $nu.pid\nif $pid == 1 { rm x }\n");
+        assert_eq!(broken.analysis.kind, AnalysisKind::Unsupported);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,6 +1,6 @@
-//! Static effect/requirement audit + invocation-time partial evaluation (`nus plan`).
+//! What a script needs and does, without running it (`nus plan`).
 //!
-//! Combines host-supplied [`MiseContext`] (or live `mise tasks info --json` when resolving an active Mise task by name), authoritative Usage argument binding (`usage::parse::Parser` and `interpret::parse`), `nusage-spec` (`nusage-effect`, `nusage-require`, `nusage-input`, `nusage-error`, `.http.kdl`), and `nusage-nu::plan::plan_script` (native `nu_protocol::ast` Phase A audit + Phase B tri-state `Analysis` & residual emitter).
+//! Takes the [`MiseContext`] of the host, or `mise tasks info --json` for a task named here, checks the arguments with Usage, and has `nusage_nu::plan::plan_script` audit the parsed script with the effects and requirements that its header and the catalog declare.
 //!
 //! Mise owns task activation, discovery, and `run` template expansion; `nusage` never scans `.config/mise` TOML files privately or scrapes shell/Tera `run` lines for helpers or vars.
 
@@ -13,7 +13,7 @@ use nusage_model::Framing as ModelFraming;
 use nusage_nu::plan::{
     EffectCatalog, EffectStatus, InputTypeCheck, MiseContext, MiseContextKind, MiseTaskContext,
     MiseTool, PipelineInput, PlanDiagnostic, PlanInput, PlanReport, RequirementEntry,
-    check_decoded_input_type, plan_script,
+    catalog::is_external_fs_path, check_decoded_input_type, plan_script,
 };
 use nusage_spec::{CommandPath, Diagnostic, EffectKind, EffectSpec, Texts};
 use serde_json::Value as JVal;
@@ -25,7 +25,7 @@ pub struct PlanOptions {
     pub specs: Vec<PathBuf>,
     /// Additional declared tool names on top of host/workspace mise `[tools]`.
     pub tools: Vec<String>,
-    /// Concrete `$env` overrides (`key=value`, parsed as JSON when valid, else string).
+    /// Variables that the host supplies (`key=value`, parsed as JSON when valid, else string).
     pub vars: BTreeMap<String, JVal>,
     /// Explicit capabilities supplied by the host (discharges `nusage-require`, never erases `nusage-effect`).
     pub capabilities: Vec<String>,
@@ -395,7 +395,7 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
     Ok(ctx)
 }
 
-/// Analyze and partially evaluate a Nushell script path (or an active colon-scoped Mise task name).
+/// Analyze a Nushell script path (or an active colon-scoped Mise task name).
 pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnostic> {
     plan_with_draft(target, options, None)
 }
@@ -753,7 +753,6 @@ pub(crate) fn plan_with_draft_in(
         crate::calls::names_nusage(&source) || crate::calls::has_script_parent(script)
     });
     let mut selected = None;
-    let mut usage = None;
     let mut args = if let Some(ref explicit) = options.args_json
         && script_opt.is_none()
         && let Some(task) = &context.task
@@ -794,9 +793,7 @@ pub(crate) fn plan_with_draft_in(
         match parsed {
             crate::Parsed::Record(val) => {
                 selected = command;
-                let fields = usage_json(script, &val)?;
-                usage = Some(val);
-                fields
+                usage_json(script, &val)?
             }
             crate::Parsed::Rejected(why) => {
                 return Err(Diagnostic::new(script, format!("invalid arguments: {why}")));
@@ -811,6 +808,24 @@ pub(crate) fn plan_with_draft_in(
     } else {
         empty_usage_bindings()
     };
+    if let Some(script) = &script_opt
+        && !is_script
+        && (!cli_args.is_empty() || options.args_json.is_some())
+        && crate::calls::is_standalone(script, &source, &Texts::new())
+        && nusage_spec::declares_usage(script, &source, &Texts::new())
+        // A declaration that can't be read could have commands.
+        && !nusage_spec::declare_script(
+            script,
+            &Texts::new(),
+            route_spec_ctx.as_ref().unwrap_or(&nusage_spec::SpecContext::default()),
+        )
+        .is_ok_and(|read| read.unresolved.is_empty() && read.spec.cmd.subcommands.is_empty())
+    {
+        external_unsupported.push(
+            "the arguments can select a command, but a plan only reads them for a script with a `nus` shebang"
+                .into(),
+        );
+    }
 
     // A reified invocation already has a canonical command path. Look up that
     // exact body in the script tree, without reconstructing argv or treating
@@ -873,7 +888,6 @@ pub(crate) fn plan_with_draft_in(
             let record = crate::binding::from_json(&selection.command, args)
                 .map_err(|why| Diagnostic::new(&run, format!("invalid arguments: {why}")))?;
             args = usage_json(&run, &record)?;
-            usage = Some(record);
         }
         if selection.output.is_none() {
             selection.output =
@@ -893,8 +907,8 @@ pub(crate) fn plan_with_draft_in(
 
     // 5. Validate any supplied `PipelineInput::Present` against the script's declared
     //    `nusage-input` contract using native JSON Schema + native Nushell type semantics
-    //    (`Value::is_assignable_to`) BEFORE binding it as `Known` in partial evaluation.
-    let mut pipeline = None;
+    //    (`Value::is_assignable_to`).
+    let mut input_validated = false;
     if let PipelineInput::Present { value } = &options.pipeline_input
         && let Some(ref script) = script_opt
         && let Some(crate::interpret::Selected { command: cmd, .. }) = &selected
@@ -918,7 +932,7 @@ pub(crate) fn plan_with_draft_in(
             let expected_ty = cmd.input_type();
             match check_decoded_input_type(&decoded, expected_ty.as_str()) {
                 InputTypeCheck::Valid => {
-                    pipeline = Some(decoded);
+                    input_validated = true;
                 }
                 InputTypeCheck::Mismatch { expected, actual } => {
                     return Err(Diagnostic::new(
@@ -977,11 +991,14 @@ pub(crate) fn plan_with_draft_in(
         source.clone()
     };
 
-    let input_validated = pipeline.is_some();
     let contract_check = selected
         .as_ref()
         .map(|s| (s.command.clone(), s.output.clone()));
     let script_for_check = script_opt.clone();
+    let root_for_check = workspace_root
+        .as_ref()
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let source_for_check = source.clone();
     let parse_source_for_check = parse_source.clone();
     let nu_lib_dirs_for_check = nu_lib_dirs.clone();
@@ -990,8 +1007,6 @@ pub(crate) fn plan_with_draft_in(
         source: parse_source,
         header_source: Some(source),
         invocation: selected.map(|s| nusage_nu::plan::Invocation {
-            usage,
-            pipeline,
             handler: s.command.execution.handler().map(str::to_owned),
             input: s.input,
             requirements: s.command.requirements,
@@ -1016,18 +1031,15 @@ pub(crate) fn plan_with_draft_in(
         .and_then(|(cmd, _)| cmd.effect.clone())
         .or_else(|| extract_script_declared_effect(&source_for_check, script_for_check.as_deref()));
     if let Some((cmd, output_contract)) = contract_check {
-        let output_diags = if let Some(ref folded) = report.known_output {
-            crate::script_contract::check_known_output(&cmd, output_contract.as_ref(), folded, 0)
-        } else {
-            let exits = nusage_nu::plan::collect_exit_returns(
-                &parse_source_for_check,
-                &source_for_check,
-                script_for_check.as_deref(),
-                cmd.execution.handler(),
-                &nu_lib_dirs_for_check,
-            );
-            crate::script_contract::check_static_outputs(&cmd, output_contract.as_ref(), &exits)
-        };
+        let exits = nusage_nu::plan::collect_exit_returns(
+            &parse_source_for_check,
+            &source_for_check,
+            script_for_check.as_deref(),
+            cmd.execution.handler(),
+            &nu_lib_dirs_for_check,
+        );
+        let output_diags =
+            crate::script_contract::check_static_outputs(&cmd, output_contract.as_ref(), &exits);
         for diag in output_diags {
             let duplicate = report
                 .diagnostics
@@ -1039,7 +1051,7 @@ pub(crate) fn plan_with_draft_in(
         }
     }
     if let Some(ref declared) = declared_effect {
-        for diag in verify_declared_effect(declared, &report) {
+        for diag in verify_declared_effect(declared, &report, &root_for_check) {
             let duplicate = report
                 .diagnostics
                 .iter()
@@ -1094,59 +1106,16 @@ fn effect_violates_declared(
     None
 }
 
-fn floor_unspecialized_static_effect(
-    command: &str,
-    kind: EffectKind,
-    authority: &str,
-    args_summary: Option<&str>,
-) -> (EffectKind, String) {
-    if authority == "external-fs" && args_summary.is_some_and(|s| s.contains("<unknown>")) {
-        if matches!(
-            command,
-            "open"
-                | "glob"
-                | "ls"
-                | "path exists"
-                | "path type"
-                | "path expand"
-                | "du"
-                | "polars open"
-        ) {
-            return (EffectKind::Read, "workspace".into());
-        }
-        if matches!(
-            command,
-            "save" | "mkdir" | "rm" | "mv" | "cp" | "touch" | "polars save"
-        ) {
-            return (EffectKind::Write, "workspace".into());
-        }
-    }
-    (kind, authority.to_string())
-}
-
-fn verify_declared_effect(declared: &EffectSpec, report: &PlanReport) -> Vec<PlanDiagnostic> {
+fn verify_declared_effect(
+    declared: &EffectSpec,
+    report: &PlanReport,
+    workspace_root: &str,
+) -> Vec<PlanDiagnostic> {
     if declared.kind == EffectKind::Unknown {
         return Vec::new();
     }
     let mut diags = Vec::new();
-    let mut specialized_sites = std::collections::HashSet::new();
-
-    for call in &report.partial_eval.concrete_calls {
-        specialized_sites.insert((call.command.clone(), call.line));
-        if let Some(reason) = effect_violates_declared(call.kind, &call.authority, declared) {
-            diags.push(PlanDiagnostic {
-                level: "error".into(),
-                code: "declared_effect_violation".into(),
-                message: format!(
-                    "`{}` violates script effect contract: {reason}",
-                    call.command
-                ),
-                line: call.line,
-            });
-        }
-    }
-
-    if report.analysis.effect_status == EffectStatus::Unknown && diags.is_empty() {
+    if report.analysis.effect_status == EffectStatus::Unknown {
         diags.push(PlanDiagnostic {
             level: "error".into(),
             code: "declared_effect_violation".into(),
@@ -1158,35 +1127,36 @@ fn verify_declared_effect(declared: &EffectSpec, report: &PlanReport) -> Vec<Pla
             line: 0,
         });
     }
-
-    for eff in report
-        .static_audit
-        .must_effects
-        .iter()
-        .chain(&report.static_audit.may_effects)
-    {
-        if specialized_sites.contains(&(eff.command.clone(), eff.line)) {
+    let audit = &report.static_audit;
+    for eff in audit.must_effects.iter().chain(&audit.may_effects) {
+        let Some(reason) = effect_violates_declared(eff.kind, &eff.authority, declared) else {
             continue;
-        }
-        let (eff_kind, eff_auth) = floor_unspecialized_static_effect(
-            &eff.command,
-            eff.kind,
-            &eff.authority,
-            eff.args_summary.as_deref(),
-        );
-        if let Some(reason) = effect_violates_declared(eff_kind, &eff_auth, declared) {
-            diags.push(PlanDiagnostic {
-                level: "error".into(),
-                code: "declared_effect_violation".into(),
-                message: format!(
-                    "`{}` violates script effect contract: {reason}",
-                    eff.command
-                ),
-                line: eff.line,
-            });
-        }
+        };
+        // A path that the plan doesn't know counts as one outside the workspace.
+        let unknown_path = eff.authority == "external-fs"
+            && !eff
+                .reads
+                .iter()
+                .chain(&eff.writes)
+                .any(|path| is_external_fs_path(path, workspace_root));
+        let message = if unknown_path {
+            format!(
+                "cannot prove that `{}` stays within the script effect contract, as the plan doesn't know the path: {reason}",
+                eff.command
+            )
+        } else {
+            format!(
+                "`{}` violates script effect contract: {reason}",
+                eff.command
+            )
+        };
+        diags.push(PlanDiagnostic {
+            level: "error".into(),
+            code: "declared_effect_violation".into(),
+            message,
+            line: eff.line,
+        });
     }
-
     diags
 }
 

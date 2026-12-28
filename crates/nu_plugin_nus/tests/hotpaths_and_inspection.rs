@@ -58,7 +58,7 @@ fn registers_all_hotpath_and_inspection_commands_with_contract_types() {
     ));
     assert!(matches!(
         sig("nus plan").input_output_types[0].1,
-        Type::OneOf(_)
+        Type::Record(_)
     ));
     assert_eq!(sig("nus parse").input_output_types[0].1, Type::Any);
     assert_eq!(sig("nus model").input_output_types[0].1, Type::Any);
@@ -66,7 +66,7 @@ fn registers_all_hotpath_and_inspection_commands_with_contract_types() {
     assert_eq!(sig("nus mise-context").input_output_types[0].1, Type::Any);
 
     // Public selector flags must not be stripped by `nusage_plugin::commands`.
-    assert!(sig("nus plan").named.iter().any(|f| f.long == "residual"));
+    assert!(sig("nus plan").named.iter().any(|f| f.long == "strict"));
     assert!(sig("nus model").named.iter().any(|f| f.long == "json"));
     assert!(
         sig("nus mise-output")
@@ -350,26 +350,16 @@ $usage.flags.count + 1
         9
     );
 
-    // 3. `nus plan` & `nus plan --residual`: returns native Nu record / residual string!
+    // 3. `nus plan`: returns native Nu record!
     let planned = value(
         &mut test,
         "nus plan typed.nu -- 2026-03-22T01:02:03Z --count 41",
     )
     .unwrap();
-    let plan_rec = planned.as_record().unwrap();
-    assert_eq!(
-        plan_rec["partial_eval"].as_record().unwrap()["residual_script"]
-            .as_str()
-            .unwrap()
-            .trim(),
-        "42"
-    );
-    let residual = value(
-        &mut test,
-        "nus plan --residual typed.nu -- 2026-03-22T01:02:03Z --count 41",
-    )
-    .unwrap();
-    assert_eq!(residual.as_str().unwrap().trim(), "42");
+    let call = &planned.as_record().unwrap()["call"];
+    let bound = &call.as_record().unwrap()["bound_arguments"];
+    let flags = &bound.as_record().unwrap()["flags"];
+    assert_eq!(flags.as_record().unwrap()["count"].as_int().unwrap(), 41);
 
     // 4. `nus model`: returns native Nu record directly!
     let model = value(&mut test, "nus model typed.nu").unwrap();
@@ -564,12 +554,11 @@ $usage.flags.mode
 
     let planned = value(&mut test, "nus plan envflag.nu").unwrap();
     let plan_rec = planned.as_record().unwrap();
+    let bound = &plan_rec["call"].as_record().unwrap()["bound_arguments"];
+    let flags = &bound.as_record().unwrap()["flags"];
     assert_eq!(
-        plan_rec["partial_eval"].as_record().unwrap()["residual_script"]
-            .as_str()
-            .unwrap()
-            .trim(),
-        r#""from-caller""#
+        flags.as_record().unwrap()["mode"].as_str().unwrap(),
+        "from-caller"
     );
     let profiles: Vec<String> = plan_rec["context"].as_record().unwrap()["active_profiles"]
         .as_list()
@@ -598,15 +587,8 @@ $usage.flags.mode
         &format!("nus plan --context-json r#'{explicit_ctx}'# demo:run"),
     )
     .unwrap();
-    assert_eq!(
-        task_plan.as_record().unwrap()["partial_eval"]
-            .as_record()
-            .unwrap()["residual_script"]
-            .as_str()
-            .unwrap()
-            .trim(),
-        "42"
-    );
+    let planned = task_plan.as_record().unwrap()["script"].as_str().unwrap();
+    assert_eq!(std::path::Path::new(planned), rel_task_script);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

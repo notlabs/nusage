@@ -960,11 +960,12 @@ impl Run for Inspect {
     }
 }
 
-/// Show what one call would do: its effects, what it requires and the program left to run
+/// Show what a script does and what it needs, without running it
 ///
-/// Statically audits effects, capability requirements, external authorities, mise tools, and `@const` purity, and partially evaluates a script into its tri-state `Analysis` and canonical residual Nushell program.
+/// The report covers every call of the script: the effects it can have, the capabilities, variables and input that it or a part of it needs, and the tools it calls.
+/// The effects of a program come from `nusage-effect` and `nusage-require` in its `.usage.kdl`.
+/// Arguments are checked and select the command, but don't narrow the report down to one call.
 ///
-/// Combines Phase A (AST-based effect/requirement/authority/tool-graph audit using `.usage.kdl` `nusage-effect`, `nusage-require`, `nusage-input`, and `nusage-error` metadata) with Phase B (invocation-time partial evaluation folding concrete arguments and stripping dead branches).
 /// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
 #[derive(Args)]
 #[usage(output(
@@ -973,12 +974,6 @@ impl Run for Inspect {
     media_type = "application/json",
     default,
     schema_fn = plan_report_schema
-))]
-#[usage(output(
-    "text",
-    framing = "text",
-    media_type = "text/plain",
-    select = "--residual"
 ))]
 pub struct Plan {
     #[usage(flatten)]
@@ -995,7 +990,7 @@ pub struct Plan {
     /// Additional declared tool names on top of host/workspace mise `[tools]`
     #[usage(long)]
     tool: Vec<String>,
-    /// Bind an `$env` entry as `KEY=VALUE` (JSON literal or plain string)
+    /// Count the variable of `KEY=VALUE` as supplied
     #[usage(long)]
     var: Vec<String>,
     /// Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`)
@@ -1011,10 +1006,7 @@ pub struct Plan {
     /// Explicit workspace root directory (auto-discovered when absent)
     #[usage(long, value_hint = usage_rs::ValueHint::DirPath)]
     workspace: Option<PathBuf>,
-    /// Print only the canonical residual Nushell script instead of the JSON report
-    #[usage(long)]
-    residual: bool,
-    /// Exit non-zero if analysis is unsupported, effects are unknown, the residual does not parse, or any error diagnostic or undeclared tool is found
+    /// Exit non-zero if analysis is unsupported, effects are unknown, or any error diagnostic or undeclared tool is found
     #[usage(long)]
     strict: bool,
     /// Concrete arguments to bind against the script's `#USAGE` header (or Mise task spec)
@@ -1064,24 +1056,16 @@ impl Run for Plan {
         };
         let report = crate::plan::plan_with_draft(&self.script, &options, draft.as_ref())
             .map_err(|e| e.to_string())?;
-        if self.residual {
-            if !report.partial_eval.residual_script.is_empty() {
-                println!("{}", report.partial_eval.residual_script);
-            }
-        } else {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-            );
-        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
         if self.strict {
             let has_err = report.diagnostics.iter().any(|d| d.level == "error");
             let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
             let is_unsupported = report.analysis.kind == crate::AnalysisKind::Unsupported;
-            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown
-                || report.partial_eval.verdict == "unknown";
-            let unparseable = !report.partial_eval.residual_parses;
-            if has_err || has_undeclared || is_unsupported || is_unknown || unparseable {
+            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown;
+            if has_err || has_undeclared || is_unsupported || is_unknown {
                 std::process::exit(1);
             }
         }

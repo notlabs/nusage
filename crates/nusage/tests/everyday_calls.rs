@@ -309,10 +309,26 @@ fn plan_sees_through_the_error_helper() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(plan["analysis"]["kind"], "closed", "{plan:#}");
-    let script = plan["partial_eval"]["residual_script"].as_str().unwrap();
-    assert!(script.contains("^repo bookmark list --json"), "{script}");
-    assert!(!script.contains("complete"), "{script}");
+    let audit = &plan["static_audit"];
+    let effects = [&audit["must_effects"], &audit["may_effects"]]
+        .into_iter()
+        .flat_map(|effects| effects.as_array().unwrap());
+    let calls: Vec<_> = effects
+        .filter(|effect| effect["escaped"] == true)
+        .map(|effect| (&effect["command"], &effect["args_summary"]))
+        .collect();
+    assert_eq!(
+        calls,
+        [(
+            &serde_json::json!("repo"),
+            &serde_json::json!("bookmark list --json <unknown>")
+        )],
+        "{plan:#}"
+    );
+    assert_eq!(
+        plan["analysis"]["unsupported_reasons"],
+        serde_json::json!(["the effects of `repo` are unknown"])
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

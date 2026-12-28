@@ -26,7 +26,7 @@ pub use command::{Adapter, Args, Context, Run};
 
 /// The commands a usage spec declares, as the model every target of nusage's is handed.
 /// `name` stands for the spec's file, and names the spec when it names itself in no `name` node; the spec of a CLI built with usage-rs is its `to_kdl()`.
-/// Keeps the public Usage signature (including output-selector flags such as `--json`, `--residual`, `--decode`, and `--module`) because the plugin serves the CLI's own commands rather than a hidden-selector wrapper.
+/// Keeps the public Usage signature (including output-selector flags such as `--json`, `--decode`, and `--module`) because the plugin serves the CLI's own commands rather than a hidden-selector wrapper.
 /// Keeps hidden commands for the same reason: the CLI hides from its help what only other programs call, and a module calls it here.
 pub fn commands(name: &str, kdl: &str) -> Result<CommandTree, Diagnostic> {
     let mut assembled = nusage_spec::assemble_text(name, kdl)?;
@@ -331,11 +331,11 @@ name "demo"
 bin "demo"
 
 cmd "report" {
-    flag "--residual" help="Print residual script"
+    flag "--plain" help="Print text"
     output "json" framing="json" media_type="application/json" default=#true {
         schema #"{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}}"#
     }
-    output "text" framing="text" media_type="text/plain" select="--residual"
+    output "text" framing="text" media_type="text/plain" select="--plain"
 }
 
 cmd "raw-json" {
@@ -349,10 +349,10 @@ cmd "plain" {
         let tree = commands("demo", kdl).unwrap();
 
         let report = Declared::from_spec(&tree, &["report"]).unwrap();
-        // Public selector flag `--residual` is preserved on the plugin command signature.
+        // Public selector flag `--plain` is preserved on the plugin command signature.
         assert!(
-            report.signature.named.iter().any(|f| f.long == "residual"),
-            "selector flag `--residual` must remain on plugin signature: {:?}",
+            report.signature.named.iter().any(|f| f.long == "plain"),
+            "selector flag `--plain` must remain on plugin signature: {:?}",
             report.signature.named
         );
         // Output type is `oneof<record<ok: bool>, string>`.

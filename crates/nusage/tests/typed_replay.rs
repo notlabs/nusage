@@ -1,4 +1,4 @@
-//! A saved Usage record and the original words must yield the same typed Nu result.
+//! A saved Usage record and the original words must plan as the same call, with the types the script sees.
 
 use std::fs;
 use std::path::Path;
@@ -20,7 +20,13 @@ fn success(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-fn round_trip(dir: &Path, script: &str, args: &[&str], check: impl Fn(&Value)) -> Json {
+/// The NUON a command prints.
+fn result(cmd: &mut Command) -> Value {
+    nuon::from_nuon(success(cmd.output().unwrap()).trim(), None).unwrap()
+}
+
+/// Return the binding that `nus explain` reports, after planning the call with it and with the words.
+fn round_trip(dir: &Path, script: &str, args: &[&str]) -> Json {
     let explain = success(
         nus(dir)
             .args(["explain", script, "--"])
@@ -45,13 +51,6 @@ fn round_trip(dir: &Path, script: &str, args: &[&str], check: impl Fn(&Value)) -
         );
         let plan: nusage_nu::plan::PlanReport = serde_json::from_str(&out).unwrap();
         assert_eq!(&plan.call.bound_arguments, usage.as_object().unwrap());
-        let code = format!("do {{ {} }} | to nuon", plan.partial_eval.residual_script);
-        let run = Command::new("nu")
-            .current_dir(dir)
-            .args(["-n", "-c", &code])
-            .output()
-            .unwrap();
-        check(&nuon::from_nuon(success(run).trim(), None).unwrap());
     }
     usage.clone()
 }
@@ -65,10 +64,10 @@ fn migration_dates_retain_the_default_or_explicit_offset_and_precision() {
         (&["--since", WHEN], WHEN),
     ] {
         let args = [&base[..], extra].concat();
-        let usage = round_trip(&dir, "mod.nu", &args, |result| {
-            let flags = result.as_record().unwrap()["flags"].as_record().unwrap();
-            assert_eq!(flags["since"].as_date().unwrap().to_rfc3339(), expected);
-        });
+        let usage = round_trip(&dir, "mod.nu", &args);
+        let parsed = result(nus(&dir).args(["parse", "mod.nu", "--"]).args(&args));
+        let flags = parsed.as_record().unwrap()["flags"].as_record().unwrap();
+        assert_eq!(flags["since"].as_date().unwrap().to_rfc3339(), expected);
         assert_eq!(usage["flags"]["since"], expected);
     }
 }
@@ -94,7 +93,7 @@ export def report [usage] {
         took: $usage.flags.took
         size: $usage.flags.size
         message: $"took ($usage.flags.took)"
-    }
+    } | to nuon
 }
 "#,
     )
@@ -103,16 +102,16 @@ export def report [usage] {
     let args = [
         "report", WHEN, "--at", WHEN, "--at", other, "--took", "12ms", "--size", "2KiB",
     ];
-    let mut usage = round_trip(&dir, "tool.nu", &args, |result| {
-        let row = result.as_record().unwrap();
-        assert_eq!(row["label"].as_str().unwrap(), WHEN);
-        let times = row["times"].as_list().unwrap();
-        assert_eq!(times[0].as_date().unwrap().to_rfc3339(), WHEN);
-        assert_eq!(times[1].as_date().unwrap().to_rfc3339(), other);
-        assert_eq!(row["took"].as_duration().unwrap(), 12_000_000);
-        assert_eq!(row["size"].as_filesize().unwrap().get(), 2048);
-        assert_eq!(row["message"].as_str().unwrap(), "took 12ms");
-    });
+    let mut usage = round_trip(&dir, "tool.nu", &args);
+    let live = result(nus(&dir).arg("tool.nu").args(args));
+    let row = live.as_record().unwrap();
+    assert_eq!(row["label"].as_str().unwrap(), WHEN);
+    let times = row["times"].as_list().unwrap();
+    assert_eq!(times[0].as_date().unwrap().to_rfc3339(), WHEN);
+    assert_eq!(times[1].as_date().unwrap().to_rfc3339(), other);
+    assert_eq!(row["took"].as_duration().unwrap(), 12_000_000);
+    assert_eq!(row["size"].as_filesize().unwrap().get(), 2048);
+    assert_eq!(row["message"].as_str().unwrap(), "took 12ms");
     assert_eq!(
         usage["flags"],
         json!({"at": [WHEN, other], "took": 12_000_000, "size": 2048})

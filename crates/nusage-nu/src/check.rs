@@ -1009,13 +1009,17 @@ export def "repo list" [request] {
     #[test]
     fn static_analysis_catches_parse_type_and_usage_typo_errors() {
         let check = |source: &str, prelude, extra_usage: &UsageCheckFields| {
+            // The prelude takes the place of the first line.
+            let header = match source.split_once('\n') {
+                Some((_, rest)) if prelude => format!("#!/usr/bin/env nus\n{rest}"),
+                _ => source.to_string(),
+            };
             crate::plan::analyze_script_static(&crate::plan::StaticScriptCheck {
                 parse_source: source,
-                header_source: source,
+                header_source: &header,
                 file: None,
                 nu_lib_dirs: &[],
                 catalog: &crate::plan::EffectCatalog::default(),
-                has_synthetic_prelude: prelude,
                 check_closed_usage: prelude,
                 extra_usage,
                 output_handlers: vec![],

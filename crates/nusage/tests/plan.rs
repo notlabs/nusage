@@ -2,7 +2,7 @@
 //!
 //! - workspace `.usage.kdl` `nusage-effect` auto-discovery
 //! - side-effect-free `#USAGE` argument parsing into `$usage`
-//! - Phase A static effect/authority/tool-graph audit + Phase B partial evaluation & residualization
+//! - static effect/authority/tool-graph audit, whose answer covers every call of the script
 //! - Draft 2020-12 JSON Schema conformance against `schemas/plan-report.schema.json`
 
 use std::collections::BTreeMap;
@@ -68,81 +68,49 @@ if $usage.flags.live {
         ..Default::default()
     };
 
-    // 1. Offline mode (--live omitted -> false): prunes `demo export` and refines observe -> workspace (writes merged.kdl)!
-    let report_offline = plan(
-        &script,
-        &PlanOptions {
-            cli_args: vec!["--out".into(), "merged.kdl".into()],
-            context: Some(ctx.clone()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    // One report covers both branches, whatever the arguments are.
+    let plan_with = |args: &[&str]| {
+        plan(
+            &script,
+            &PlanOptions {
+                cli_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                context: Some(ctx.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let report = plan_with(&["--out", "merged.kdl"]);
+    assert_eq!(report.schema_version, nusage::PLAN_REPORT_SCHEMA_VERSION);
+    assert_eq!(report.schema_version, 4);
+    assert_eq!(report.analysis.kind, AnalysisKind::Closed);
+    assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
+    assert!(!report.analysis.pure);
+    assert!(report.static_audit.must_effects.is_empty());
+    let mut effects: Vec<_> = report
+        .static_audit
+        .may_effects
+        .iter()
+        .map(|effect| (effect.command.as_str(), effect.authority.as_str()))
+        .collect();
+    effects.sort_unstable();
     assert_eq!(
-        report_offline.schema_version,
-        nusage::PLAN_REPORT_SCHEMA_VERSION
+        effects,
+        [
+            ("demo export", "store:demo"),
+            ("mergiraf merge", "workspace")
+        ]
     );
-    assert_eq!(report_offline.schema_version, 3);
-    assert_eq!(report_offline.static_audit.verdict, "observe");
-    assert_eq!(report_offline.partial_eval.verdict, "workspace");
-    assert_eq!(report_offline.analysis.kind, AnalysisKind::Closed);
+    let live = plan_with(&["--live", "--out", "snap.edn"]);
     assert_eq!(
-        report_offline.analysis.effect_status,
-        EffectStatus::Effectful
+        serde_json::to_value(&live.static_audit).unwrap(),
+        serde_json::to_value(&report.static_audit).unwrap()
     );
-    assert!(!report_offline.analysis.pure);
-    assert_eq!(report_offline.partial_eval.pruned_branches, 1);
-    assert_eq!(
-        report_offline.partial_eval.concrete_reads,
-        vec!["a.kdl", "b.kdl", "c.kdl"]
-    );
-    assert_eq!(
-        report_offline.partial_eval.concrete_writes,
-        vec!["merged.kdl"]
-    );
-    assert_eq!(
-        report_offline.partial_eval.concrete_tools,
-        std::collections::BTreeMap::from([("mergiraf".into(), "0.16.0".into())])
-    );
-    assert_eq!(
-        report_offline.partial_eval.residual_script,
-        "#MISE tools={mergiraf=\"0.16.0\"}\n#MISE sources=[\"a.kdl\", \"b.kdl\", \"c.kdl\"]\n#MISE outputs=[\"merged.kdl\"]\nmergiraf merge a.kdl b.kdl c.kdl -o merged.kdl"
-    );
-    assert!(report_offline.partial_eval.residual_parses);
 
-    // 2. Live mode (--live): selects `demo export` with store:demo authority and --file binding!
-    let report_live = plan(
-        &script,
-        &PlanOptions {
-            cli_args: vec!["--live".into(), "--out".into(), "snap.edn".into()],
-            context: Some(ctx),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(report_live.partial_eval.verdict, "observe");
-    assert_eq!(report_live.analysis.kind, AnalysisKind::Closed);
-    assert_eq!(report_live.analysis.effect_status, EffectStatus::Effectful);
-    assert!(!report_live.analysis.pure);
-    assert_eq!(report_live.partial_eval.concrete_writes, vec!["snap.edn"]);
-    assert_eq!(
-        report_live.partial_eval.concrete_tools,
-        std::collections::BTreeMap::from([("demo".into(), "1.0.0".into())])
-    );
-    assert_eq!(
-        report_live.partial_eval.residual_script,
-        "#MISE tools={demo=\"1.0.0\"}\n#MISE outputs=[\"snap.edn\"]\ndemo export --file snap.edn"
-    );
-    assert!(report_live.partial_eval.residual_parses);
-
-    // 3. Validate JSON output against Draft 2020-12 `plan-report.schema.json`.
+    // Validate JSON output against Draft 2020-12 `plan-report.schema.json`.
     let schema = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas/plan-report.schema.json");
     let report_path = dir.join("report.json");
-    std::fs::write(
-        &report_path,
-        serde_json::to_string_pretty(&report_live).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&report_path, serde_json::to_string_pretty(&live).unwrap()).unwrap();
     let findings = validate(&schema, &[report_path], false).unwrap();
     assert!(findings.is_empty(), "schema findings: {findings:?}");
 
@@ -216,10 +184,12 @@ cmd "pr" {
             .iter()
             .any(|r| r.capability == "credential:github")
     );
-    assert_eq!(rep_open.analysis.remaining_effects.len(), 1);
+    let [effect] = &rep_open.static_audit.must_effects[..] else {
+        panic!("{:?}", rep_open.static_audit.must_effects);
+    };
     assert_eq!(
-        rep_open.analysis.remaining_effects[0].operation,
-        "observe:network:gh pr list"
+        (effect.command.as_str(), effect.authority.as_str()),
+        ("gh pr list", "network")
     );
     assert_matches_plan_schema(&rep_open, &dir, "open-effectful");
 
@@ -238,7 +208,7 @@ cmd "pr" {
     assert_eq!(rep_closed.analysis.effect_status, EffectStatus::Effectful);
     assert!(!rep_closed.analysis.pure);
     assert!(rep_closed.analysis.still_requires.is_empty());
-    assert_eq!(rep_closed.analysis.remaining_effects.len(), 1);
+    assert_eq!(rep_closed.static_audit.must_effects.len(), 1);
     assert_matches_plan_schema(&rep_closed, &dir, "closed-effectful");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -352,7 +322,7 @@ mergiraf merge a.toml b.toml c.toml -o out.toml
     );
     assert_eq!(report.analysis.kind, AnalysisKind::Unsupported);
     assert_eq!(report.analysis.effect_status, EffectStatus::Unknown);
-    assert_eq!(report.partial_eval.verdict, "unknown");
+    assert_eq!(report.static_audit.verdict, "unknown");
     assert!(!report.analysis.pure);
     assert_matches_plan_schema(&report, &dir, "mise-context-task");
 
@@ -558,7 +528,7 @@ mergiraf merge a.toml b.toml c.toml -o out.toml
     assert_eq!(rep_file.analysis.kind, AnalysisKind::Closed);
     assert_eq!(rep_file.analysis.effect_status, EffectStatus::Effectful);
     assert!(!rep_file.analysis.pure);
-    assert_eq!(rep_file.partial_eval.verdict, "workspace");
+    assert_eq!(rep_file.static_audit.verdict, "workspace");
     assert_matches_plan_schema(&rep_file, &dir, "mise-context-file-task");
 
     // Passing the matching file path with its own file-backed task context succeeds too.
@@ -649,7 +619,7 @@ match $usage.flags.format {
     assert!(!rep_replay.analysis.pure);
     assert_matches_plan_schema(&rep_replay, &dir, "replay");
 
-    // Counterexample 5 pattern: `run lib/ctx.nu` + unresolved return value must NOT become empty pure!
+    // Counterexample 5 pattern: what `run lib/ctx.nu` needs must NOT become empty pure!
     let criterion_script = dir.join("criterion.nu");
     std::fs::write(
         &criterion_script,
@@ -668,7 +638,7 @@ $"($ctx.task):($usage.args.q)"
         },
     )
     .unwrap();
-    assert_eq!(rep_crit.analysis.kind, AnalysisKind::Unsupported);
+    assert_eq!(rep_crit.analysis.kind, AnalysisKind::Open);
     assert!(!rep_crit.analysis.pure);
     assert!(
         rep_crit
@@ -703,19 +673,16 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     assert_eq!(rep_scale.analysis.kind, AnalysisKind::Unsupported);
     assert_eq!(rep_scale.analysis.effect_status, EffectStatus::Unknown);
     assert!(!rep_scale.analysis.pure);
+    // A plan doesn't work out the path, only that something is written.
+    let writes: Vec<_> = rep_scale
+        .static_audit
+        .must_effects
+        .iter()
+        .map(|effect| effect.command.as_str())
+        .collect();
     assert!(
-        rep_scale
-            .partial_eval
-            .concrete_reads
-            .contains(&"data.nuon".to_string())
-    );
-    assert!(
-        rep_scale
-            .partial_eval
-            .concrete_writes
-            .contains(&"residuals/example.nu".to_string()),
-        "expected concrete write residuals/example.nu, got {:?}",
-        rep_scale.partial_eval.concrete_writes
+        writes.contains(&"save") && writes.contains(&"mv"),
+        "{writes:?}"
     );
     assert!(
         rep_scale.diagnostics.iter().any(|d| d.level == "error"),
@@ -727,7 +694,7 @@ open "data.nuon" | helper materialize $"residuals/($usage.args.id).nu" {|x| $x }
     // Verify CLI `nus plan --strict` exits non-zero on every unsupported script AND handles
     // `--input-json null` cleanly!
     let nus_exe = PathBuf::from(env!("CARGO_BIN_EXE_nus"));
-    for s in [&replay_script, &criterion_script, &scale_script] {
+    for s in [&replay_script, &scale_script] {
         let out = Command::new(&nus_exe)
             .args(["plan", "--strict"])
             .arg(s)
@@ -814,6 +781,69 @@ fn a_plan_does_not_know_the_values_of_nu() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Such a script runs with `nus`, but its plan covers the script without the command that the arguments select.
+#[test]
+fn a_command_of_a_script_without_a_shebang_is_not_in_its_plan() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-commands-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let script = dir.join("script.nu");
+    let kind = |declared: &str, args: &[&str], json: Option<serde_json::Value>| {
+        std::fs::write(&script, format!("{declared}\nprint ok\n")).unwrap();
+        let options = PlanOptions {
+            cli_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            args_json: json.and_then(|json| json.as_object().cloned()),
+            ..Default::default()
+        };
+        plan(&script, &options).unwrap().analysis.kind
+    };
+    let commands = "#USAGE cmd \"show\" help=\"Show it\"";
+    let bound = || Some(json!({"cmd": ["show"], "args": {}, "flags": {}}));
+    assert_eq!(kind(commands, &["show"], None), AnalysisKind::Unsupported);
+    assert_eq!(kind(commands, &[], bound()), AnalysisKind::Unsupported);
+    assert_eq!(kind(commands, &[], None), AnalysisKind::Closed);
+    let flag = "#USAGE flag \"--loud\" help=\"Say more\"";
+    assert_eq!(kind(flag, &["--loud"], None), AnalysisKind::Closed);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The input of a script goes on to the script that it calls first.
+#[test]
+fn a_plan_needs_the_input_that_a_called_script_reads() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-input-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("reads.nu"),
+        "#!/usr/bin/env nus\n$in | str length\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("first.nu"),
+        "export-env { $in }\nexport-env { 1 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("later.nu"),
+        "export-env { 1 }\nexport-env { $in }\n",
+    )
+    .unwrap();
+    let script = dir.join("script.nu");
+    for (body, kind) in [
+        ("./reads.nu", AnalysisKind::Open),
+        ("def main [] { ./reads.nu }", AnalysisKind::Open),
+        ("export-env { ./reads.nu }", AnalysisKind::Open),
+        ("use first.nu", AnalysisKind::Open),
+        ("overlay use first.nu", AnalysisKind::Open),
+        ("use later.nu", AnalysisKind::Closed),
+        ("'text' | ./reads.nu", AnalysisKind::Closed),
+        ("let n = 1\n./reads.nu", AnalysisKind::Closed),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{body}\n")).unwrap();
+        let report = plan(&script, &PlanOptions::default()).unwrap();
+        assert_eq!(report.analysis.kind, kind, "{body}: {:?}", report.analysis);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nushell reads on after an error, so the commands it found aren't what the script does.
 #[test]
 fn a_script_that_does_not_parse_is_an_error() {
@@ -858,7 +888,6 @@ fn mise_binding_accepts_a_selected_field_without_a_process_environment() {
         ..Default::default()
     });
     assert_eq!(report.analysis.kind, AnalysisKind::Closed);
-    assert_eq!(report.partial_eval.residual_script.trim(), r#""preview""#);
     for rejected in [
         r#"{"env":{}}"#,
         r#"{"env":{"MISE_TASK_NAME":42}}"#,
@@ -880,31 +909,23 @@ fn mise_binding_preserves_native_tool_keys_and_execution_fields() {
             "MISE_ENV": "work", "MISE_ENV_FILE": "work.env"
         }
     });
-    let report = nusage_nu::plan::plan_script(&nusage_nu::plan::PlanInput {
-        source: "{tools: $mise.tools, root: $mise.config_root, task: $mise.task.name, affected: $mise.affected, profile: $mise.env, profiles: $mise.mise_env}".into(),
-        context: Some(parse_context_json(&ctx.to_string()).unwrap()),
-        ..Default::default()
-    });
-    assert_eq!(
-        report.analysis.kind,
-        AnalysisKind::Closed,
-        "{:?}",
-        report.diagnostics
-    );
-    let record = nuon::from_nuon(report.partial_eval.residual_script.trim(), None).unwrap();
-    let expected = nuon::from_nuon(
-        r#"{
-        tools: {"github:owner/tool": {version: "0.1.1"}, "a b": {version: stable}},
-        root: "/root/child",
-        task: "//child:status",
-        affected: {value: "1", base: base, head: head},
-        profile: {value: work, file: "work.env"},
-        profiles: [work]
-    }"#,
-        None,
-    )
-    .unwrap();
-    assert_eq!(record, expected);
+    let binding = parse_context_json(&ctx.to_string())
+        .unwrap()
+        .binding
+        .unwrap();
+    for (field, expected) in [
+        ("tools", tools),
+        ("config_root", json!("/root/child")),
+        ("task", json!({"name": "//child:status"})),
+        (
+            "affected",
+            json!({"value": "1", "base": "base", "head": "head"}),
+        ),
+        ("env", json!({"value": "work", "file": "work.env"})),
+        ("mise_env", json!(["work"])),
+    ] {
+        assert_eq!(binding[field], expected, "{field}");
+    }
 }
 
 #[test]
@@ -934,7 +955,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     )
     .unwrap();
     let report_json = serde_json::to_value(&report).unwrap();
-    assert_eq!(report.schema_version, 3);
+    assert_eq!(report.schema_version, 4);
     assert_eq!(
         report_json["context"]["active_profiles"],
         json!(["demo"]),
@@ -1023,21 +1044,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
         json!({"version": "0.117.0", "path": "/example/nu"})
     );
     assert!(null_report.analysis.pure);
-    assert!(
-        null_report
-            .partial_eval
-            .residual_script
-            .trim()
-            .ends_with("\"ok\"")
-            && !null_report
-                .partial_eval
-                .residual_script
-                .contains("\"other\""),
-        "expected vars.mode=\"check\" to fold branch to \"ok\": {}",
-        null_report.partial_eval.residual_script
-    );
     assert_matches_plan_schema(&null_report, &dir, "native-tera-null-env");
-    assert!(null_report.partial_eval.bindings.get("env.mode").is_none());
     std::fs::write(&var_script, "#!/usr/bin/env nus\n$env.mode\n").unwrap();
     let unexported = plan(
         &var_script,
@@ -1095,7 +1102,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     )
     .unwrap();
     let task_info_json = serde_json::to_value(&task_info_report).unwrap();
-    assert_eq!(task_info_report.schema_version, 3);
+    assert_eq!(task_info_report.schema_version, 4);
     assert_eq!(task_info_json["context"]["kind"], json!("task_info"));
     assert_eq!(
         task_info_json["call"]["public_task"],
@@ -1116,7 +1123,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     );
     assert_matches_plan_schema(&task_info_report, &dir, "task-info-ctx");
 
-    // 4b. Schema v3 explicitly rejects incompatible v2 payloads (schema_version=2 or bare string selected_tools).
+    // 4b. The schema rejects incompatible v2 payloads (schema_version=2 or bare string selected_tools).
     let schema = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schemas/plan-report.schema.json");
     let mut v2_shape = explicit_json.clone();
     v2_shape["schema_version"] = json!(2);
@@ -1126,7 +1133,7 @@ fn native_mise_tera_context_preserves_profiles_tool_paths_and_diagnoses_invalid_
     let v2_findings = nusage::validate(&schema, &[v2_path], false).unwrap();
     assert!(
         !v2_findings.is_empty(),
-        "v3 plan-report.schema.json must reject incompatible v2 report payloads"
+        "plan-report.schema.json must reject incompatible v2 report payloads"
     );
 
     // 5. Explicit context authority: a template context without a `task` must NOT shell out to ambient `mise` for a task name.
@@ -1266,13 +1273,6 @@ fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_di
         "{rep_caller:?}"
     );
     assert!(rep_caller.analysis.pure, "{rep_caller:?}");
-    assert_eq!(
-        rep_caller
-            .known_output
-            .as_ref()
-            .and_then(|v| v.as_str().ok()),
-        Some("hello ada / hello world")
-    );
     assert_matches_plan_schema(&rep_caller, &dir, "sibling-pure");
 
     // 2. Effectful sibling `./writer.nu` propagates its `Write` effect without `undeclared_tool`.
@@ -1298,14 +1298,10 @@ fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_di
     );
     assert_eq!(rep_eff.analysis.kind, AnalysisKind::Closed, "{rep_eff:?}");
     assert_eq!(rep_eff.analysis.effect_status, EffectStatus::Effectful);
-    assert!(
-        rep_eff
-            .partial_eval
-            .concrete_writes
-            .contains(&"sibling.txt".to_string()),
-        "{:?}",
-        rep_eff.partial_eval.concrete_writes
-    );
+    let [write] = &rep_eff.static_audit.must_effects[..] else {
+        panic!("{:?}", rep_eff.static_audit.must_effects);
+    };
+    assert_eq!(write.writes, ["sibling.txt"]);
 
     // 3. Script-level `#NUSAGE nusage-effect` catches dishonest claims and permits sound over-approximations.
     let dishonest_write = dir.join("dishonest_write.nu");
@@ -1352,6 +1348,30 @@ fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_di
             .any(|d| d.level == "error" && d.code == "declared_effect_violation"),
         "expected declared_effect_violation for external-fs under network authority: {:?}",
         rep_da.diagnostics
+    );
+
+    // The path depends on the call, so the claim can be true but isn't shown to be.
+    let unproven = dir.join("unproven.nu");
+    std::fs::write(
+        &unproven,
+        "#!/usr/bin/env nus\n#USAGE arg \"<file>\"\n#NUSAGE nusage-effect \"write\" authority=\"workspace\"\nrm $usage.args.file\n",
+    )
+    .unwrap();
+    let rep_unproven = plan(
+        &unproven,
+        &PlanOptions {
+            cli_args: vec!["tmp.txt".into()],
+            workspace_root: Some(dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rep_unproven.diagnostics.iter().any(|d| {
+            d.code == "declared_effect_violation" && d.message.contains("cannot prove that `rm`")
+        }),
+        "{:?}",
+        rep_unproven.diagnostics
     );
 
     let sound_overapprox = dir.join("sound_overapprox.nu");
@@ -1412,184 +1432,6 @@ fn plan_injects_sibling_prelude_verifies_declared_effects_and_emits_canonical_di
 }
 
 #[test]
-fn residual_matches_original_execution_under_nu() {
-    let dir = std::env::temp_dir().join(format!("nusage-plan-metamorphic-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let run_pair = |name: &str, script_src: &str, cli_args: &[&str], env_vars: &[(&str, &str)]| {
-        let script = dir.join(format!("{name}.nu"));
-        std::fs::write(&script, script_src).unwrap();
-        let report = plan(
-            &script,
-            &PlanOptions {
-                cli_args: cli_args.iter().map(|s| (*s).to_string()).collect(),
-                workspace_root: Some(dir.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            report.partial_eval.residual_parses,
-            "{name}: residual did not parse:\n{}",
-            report.partial_eval.residual_script
-        );
-
-        let mut orig_cmd = Command::new(env!("CARGO_BIN_EXE_nus"));
-        orig_cmd.current_dir(&dir).arg(&script).args(cli_args);
-        for (k, v) in env_vars {
-            orig_cmd.env(k, v);
-        }
-        let orig_out = orig_cmd.output().unwrap();
-        assert!(
-            orig_out.status.success(),
-            "{name} orig failed: {}",
-            String::from_utf8_lossy(&orig_out.stderr)
-        );
-
-        let residual_code = format!(
-            "do {{\n{}\n}} | to nuon",
-            report.partial_eval.residual_script
-        );
-        let mut res_cmd = Command::new("nu");
-        res_cmd.current_dir(&dir).args(["-n", "-c", &residual_code]);
-        for (k, v) in env_vars {
-            res_cmd.env(k, v);
-        }
-        let res_out = res_cmd.output().unwrap();
-        assert!(
-            res_out.status.success(),
-            "{name} residual failed:\nresidual:\n{}\nstderr:\n{}",
-            report.partial_eval.residual_script,
-            String::from_utf8_lossy(&res_out.stderr)
-        );
-
-        let orig_nuon = nuon::from_nuon(String::from_utf8_lossy(&orig_out.stdout).trim(), None)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{name}: orig output not nuon ({e}): {}",
-                    String::from_utf8_lossy(&orig_out.stdout)
-                )
-            });
-        let res_nuon = nuon::from_nuon(String::from_utf8_lossy(&res_out.stdout).trim(), None)
-            .unwrap_or_else(|e| {
-                panic!(
-                    "{name}: residual output not nuon ({e}): {}",
-                    String::from_utf8_lossy(&res_out.stdout)
-                )
-            });
-        assert_eq!(
-            orig_nuon, res_nuon,
-            "{name}: original vs residual diverged!\nresidual:\n{}",
-            report.partial_eval.residual_script
-        );
-    };
-
-    // 1. Mutable state across runtime branch + arithmetic + list append.
-    run_pair(
-        "mut_branch",
-        r#"#!/usr/bin/env nus
-#USAGE arg "<base>"
-#USAGE output "nuon" default=#true
-mut total = ($usage.args.base | into int)
-mut items = [1]
-if ($env.BUMP == "yes") {
-    $total += 10
-    $items ++= [2, 3]
-}
-{ total: $total, items: $items }
-"#,
-        &["5"],
-        &[("BUMP", "yes")],
-    );
-
-    // 2. Match with record, list+rest, and guarded arms.
-    run_pair(
-        "match_patterns",
-        r#"#!/usr/bin/env nus
-#USAGE arg "<label>"
-#USAGE output "nuon" default=#true
-let r = { _tag: "Ok", value: $usage.args.label }
-let a = (match $r {
-    { _tag: "Ok", value: $v } => $"ok:($v)"
-    _ => "nope"
-})
-let b = (match [10, 20, 30, 40] {
-    [$first, ..$mid, $last] => ($first + $last + ($mid | length))
-    _ => 0
-})
-let c = (match 25 {
-    $x if $x > 20 => ($x * 2)
-    _ => 0
-})
-{ a: $a, b: $b, c: $c }
-"#,
-        &["hi"],
-        &[],
-    );
-
-    // 3. Closures specializing `$usage`, `const`, `do`, `...rest`, and folded builtins.
-    run_pair(
-        "everyday_nu",
-        r#"#!/usr/bin/env nus
-#USAGE arg "<prefix>"
-#USAGE output "nuon" default=#true
-const SEP = ":"
-def join-rest [...xs] { $xs | str join $SEP }
-let mapped = ([1, 2, 3] | each { |n| $"($usage.args.prefix)-($n)" })
-let joined = (do { join-rest $usage.args.prefix "end" })
-let sum = ([3, 1, 2, 2] | uniq | sort | math sum)
-{ mapped: $mapped, joined: $joined, sum: $sum }
-"#,
-        &["p"],
-        &[],
-    );
-
-    // 4. Pipeline redirection `o>` preserves file write in both original and residual.
-    let redir_script = dir.join("redir.nu");
-    std::fs::write(
-        &redir_script,
-        "#!/usr/bin/env nus\n#USAGE arg \"<msg>\"\n#USAGE arg \"<file>\"\n$usage.args.msg o> $usage.args.file\n",
-    )
-    .unwrap();
-    let orig_file = dir.join("orig.txt");
-    let res_file = dir.join("res.txt");
-    let rep_orig = plan(
-        &redir_script,
-        &PlanOptions {
-            cli_args: vec!["hello-redir".into(), "res.txt".into()],
-            workspace_root: Some(dir.clone()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(rep_orig.partial_eval.residual_parses);
-    let orig_run = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&dir)
-        .args([redir_script.to_str().unwrap(), "hello-redir", "orig.txt"])
-        .output()
-        .unwrap();
-    assert!(orig_run.status.success(), "{orig_run:?}");
-    let res_run = Command::new("nu")
-        .current_dir(&dir)
-        .args(["-n", "-c", &rep_orig.partial_eval.residual_script])
-        .output()
-        .unwrap();
-    assert!(
-        res_run.status.success(),
-        "residual failed:\n{}\nstderr: {}",
-        rep_orig.partial_eval.residual_script,
-        String::from_utf8_lossy(&res_run.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&orig_file).unwrap(),
-        std::fs::read_to_string(&res_file).unwrap()
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn plan_resolves_nested_script_preludes_beyond_depth_one() {
     let dir = std::env::temp_dir().join(format!(
         "nusage-plan-nested-preludes-{}",
@@ -1616,20 +1458,11 @@ fn plan_resolves_nested_script_preludes_beyond_depth_one() {
     assert_eq!(report.analysis.effect_status, EffectStatus::Effectful);
     assert!(
         report
-            .partial_eval
-            .concrete_calls
-            .iter()
-            .any(|call| call.command == "rm" && call.args == vec!["victim.txt"]),
-        "expected nested callee ./c.nu `rm victim.txt` to be analyzed: {:?}",
-        report.partial_eval.concrete_calls
-    );
-    assert!(
-        report
             .static_audit
             .must_effects
             .iter()
             .any(|eff| eff.command == "rm"),
-        "expected Phase A static audit to see nested ./c.nu `rm`: {:?}",
+        "expected the audit to see nested ./c.nu `rm`: {:?}",
         report.static_audit.must_effects
     );
 
@@ -1646,7 +1479,7 @@ fn plan_resolves_nested_script_preludes_beyond_depth_one() {
         },
     )
     .unwrap();
-    assert_eq!(cyc_report.schema_version, 3);
+    assert_eq!(cyc_report.analysis.kind, AnalysisKind::Unsupported);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

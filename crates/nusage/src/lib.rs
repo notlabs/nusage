@@ -361,7 +361,6 @@ fn check_script_file(
                 file: Some(abs),
                 nu_lib_dirs,
                 catalog: &catalog,
-                has_synthetic_prelude: false,
                 check_closed_usage: false,
                 extra_usage: &no_extra,
                 output_handlers: Vec::new(),
