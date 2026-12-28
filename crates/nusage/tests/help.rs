@@ -48,10 +48,7 @@ fn help_lists_each_command_under_what_it_is_for() {
         [
             ("Run a script", vec!["nu", "observe"]),
             ("About a script", vec!["model", "check", "inspect"]),
-            (
-                "About one call of a script",
-                vec!["explain", "plan", "search"]
-            ),
+            ("About one call of a script", vec!["explain", "search"]),
             (
                 "Call another service",
                 vec!["mcp", "grpc", "proto", "rpc", "ws"]
@@ -114,7 +111,6 @@ fn every_name_nus_has_had_still_runs() {
         "observe",
         "overlay",
         "parse",
-        "plan",
         "plugin",
         "prelude",
         "proto",

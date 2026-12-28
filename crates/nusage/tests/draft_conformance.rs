@@ -1,9 +1,8 @@
 //! A consumer can edit explicit occurrences without inferring which defaults were supplied.
 //! Feed the public report back verbatim. Compare bindings even when the argument spelling changes.
 
-use nusage::{PlanOptions, parse_context_json, plan};
 use serde_json::{Value, json};
-use std::{path::Path, process::Command};
+use std::process::Command;
 
 fn round_trip(source: &str, words: &[&str], context: &Value, options: &[&str]) -> (Value, Value) {
     let inspect = |draft: Option<Value>| {
@@ -37,16 +36,6 @@ fn round_trip(source: &str, words: &[&str], context: &Value, options: &[&str]) -
         assert!(edited["usage"].is_null());
     } else {
         assert!(original["usage"].is_object());
-        let plan = plan(
-            Path::new(source),
-            &PlanOptions {
-                cli_args: words.iter().map(|word| word.to_string()).collect(),
-                context: Some(parse_context_json(&context.to_string()).unwrap()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(json!(plan.call.bound_arguments), edited["usage"]);
     }
     (original, edited)
 }

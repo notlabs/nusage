@@ -1,4 +1,4 @@
-//! The HTTP mapping beside a spec: `<name>.http.kdl`, as `openapi-usage` writes it, saying what the call of each command sends.
+//! The HTTP mapping beside a spec: `<name>.http.kdl`, as `nus extract openapi` writes it, saying what the call of each command sends.
 //! The spec is a usage spec like any binary's, and usage reads it alone; the mapping is nusage's, read here, and holds what usage's grammar has no place for: the method, the path with its `{params}`, where each parameter goes on the wire, the request body, and the service's base URL and authentication.
 //!
 //! ```kdl

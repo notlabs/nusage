@@ -118,8 +118,6 @@ mount run={} synopsis="[NAME]" overrides_default=#true
     assert_eq!(explain["valid"], true, "{explain}");
     assert_eq!(explain["usage"]["cmd"], json!(["leaf"]));
     assert_eq!(explain["usage"]["args"]["id"], "abc");
-    let plan = document(invoke(&snapshot, "plan", name, &args), false);
-    assert_eq!(plan["call"]["bound_arguments"], explain["usage"]);
     // Reopening the supplied mount needs no discovery. With Mise absent,
     // the first attempt to run anything is the requested live dispatch.
     let live = Command::new(env!("CARGO_BIN_EXE_nus"))
@@ -217,8 +215,6 @@ fn nested_file_tasks_reopen_with_their_implicit_command_prefix() {
     for key in ["argv", "prefix_len", "usage", "draft", "task"] {
         assert_eq!(resumed[key], raw[key], "{key}");
     }
-    let plan = reopen(&snapshot, "plan", draft);
-    assert_eq!(plan["call"]["bound_arguments"], raw["usage"]);
     let implicit = json!({"fields": draft["fields"]});
     assert_eq!(
         reopen(&snapshot, "explain", &implicit)["usage"],
@@ -282,7 +278,7 @@ run = "echo executed > marker"
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::write(shared.join("mod.nu"), "#!/usr/bin/env nus\n").unwrap();
     std::fs::copy(dir.join("task.json"), dir.join("shared/task.json")).unwrap();
-    for op in ["model", "explain", "plan"] {
+    for op in ["model", "explain"] {
         let mut command = isolated(env!("CARGO_BIN_EXE_nus"));
         command
             .current_dir(dir.join("shared"))
@@ -290,9 +286,7 @@ run = "echo executed > marker"
             .args((op == "model").then_some("--json"))
             .arg("items");
         let report = document(command.output().unwrap(), false);
-        if op != "plan" {
-            assert_eq!(report["task"]["name"], "report", "{op}");
-        }
+        assert_eq!(report["task"]["name"], "report", "{op}");
     }
     for op in ["model", "explain"] {
         let call = |saved: bool| {
@@ -313,35 +307,6 @@ run = "echo executed > marker"
         if op == "explain" {
             assert_eq!(live["usage"]["flags"]["force"], true);
             assert!(live["draft"].is_null()); // Presence-only --force=false is not editable.
-            let draft = json!({"fields":[{"path":["flags","force"],"value":"true"}]});
-            for saved in [false, true] {
-                let plan = |resume: bool| {
-                    let mut command = isolated(env!("CARGO_BIN_EXE_nus"));
-                    command.arg("plan").env("MISE_ENV", "prod");
-                    if saved {
-                        command.env("PATH", "").args(["--context", "task.json"]);
-                    }
-                    if resume {
-                        command
-                            .arg("--draft-json")
-                            .arg(draft.to_string())
-                            .arg("items");
-                    } else {
-                        command.args(["items", "--", "--force"]);
-                    }
-                    document(command.output().unwrap(), false)
-                };
-                let raw = plan(false);
-                let resumed = plan(true);
-                assert_eq!(resumed["context"], raw["context"]);
-                assert_eq!(resumed["call"]["bound_arguments"], live["usage"]);
-                let profiles = &resumed["context"]["active_profiles"];
-                if saved {
-                    assert!(profiles.is_null());
-                } else {
-                    assert_eq!(profiles, &json!(["prod"]));
-                }
-            }
         }
     }
     assert!(!dir.join("marker").exists());

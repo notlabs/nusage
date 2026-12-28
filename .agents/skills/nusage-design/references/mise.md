@@ -45,7 +45,7 @@ It says nothing about what the task prints.
 
 [[Dispatch]] moves the code and keeps the command. Here two public tasks share one Nu helper.
 Comparing their output can't catch a mix-up if their defaults happen to agree.
-The [planner test][] therefore gives the planner one task's name with the other task's saved context, and expects a `context task mismatch` error.
+The [context test][] therefore asks `nus model` and `nus explain` about one task with another task's saved context, and expects a `context task mismatch` error.
 Without that check, a default added to one task would later take effect in the other.
 
 ## Report the failure that came first
@@ -63,4 +63,4 @@ The test compares the status with `^mise run`, because Mise may not pass on the 
 [Dispatch]: dispatch.md "What stays the same when a handler moves?"
 
 [catalog test]: ../../../../crates/nusage/tests/mise_results.rs "mise_owns_execution_and_only_declared_results_are_decoded"
-[planner test]: ../../../../crates/nusage/tests/plan.rs "external_mise_context_preserves_public_task_and_template_binding_separately_from_helper"
+[context test]: ../../../../crates/nusage/tests/mise_surface.rs "task_signature_and_binding_do_not_require_a_body"

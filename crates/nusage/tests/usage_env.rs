@@ -68,8 +68,6 @@ $usage
                 json!(expected.to_string())
             };
             assert_eq!(report["usage"]["flags"]["weight"], weight, "{report}");
-            let plan = inspect("plan", target, &ctx, &[]);
-            assert_eq!(plan["call"]["bound_arguments"], report["usage"], "{plan}");
             if target == source {
                 assert_eq!(inspect("parse", source, &ctx, &[]), report["usage"]);
             }

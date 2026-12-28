@@ -1,6 +1,6 @@
 ---
 name: nusage-design
-description: Use when changing or reviewing how nusage binds arguments, finds handlers, generates commands, checks choices, plans, reports errors, or runs and observes scripts across Usage, Nushell and Mise.
+description: Use when changing or reviewing how nusage binds arguments, finds handlers, generates commands, checks choices, reports errors, or runs and observes scripts across Usage, Nushell and Mise.
 ---
 
 # nusage design
@@ -10,7 +10,7 @@ The saved command is rejected, although the user changed nothing.
 Usage knew that `tar` was only a default. The record the editor saved didn't say so.
 
 Most nusage design bugs look like this one.
-Usage parses a command, Nu runs it, Mise schedules it, and nusage explains, plans, replays and edits it.
+Usage parses a command, Nu runs it, Mise schedules it, and nusage explains, replays and edits it.
 Each of them knows something the others can't recover later, and the bug comes from asking the wrong one.
 
 Each note below covers one such mistake.
@@ -23,17 +23,15 @@ Read the note for the part you are changing.
 | How a subcommand finds its code | [[Dispatch]] | A command parses, exits 0 and does nothing |
 | What the CLI, generated commands and editors share | [[Representations]] | An editor rejects a flag the program accepts |
 | Choices, completions and lookups | [[Providers]] | A valid value is refused, or an invalid one is accepted |
-| What `nus plan` reports | [[Plans]] | Someone approves a script without seeing all it does |
 | Errors, requirements and exit codes | [[expected failures]] | A broken program looks like bad user input |
 | Mise tasks and their results | [[Mise]] | A failed task is reported as malformed YAML |
 | `nus observe` and cancellation | [[Execution]] | A stuck reader keeps a cancelled job running |
-| Tests for any of these | [[metamorphic testing]] | A test passes while the plan names the wrong file |
+| Tests for any of these | [[metamorphic testing]] | A test passes while the report names the wrong file |
 
 [Binding]: references/binding.md "How can two calls agree on every value and disagree on validity?"
 [Dispatch]: references/dispatch.md "What stays the same when a handler moves?"
 [Representations]: references/representations.md "What belongs in the shared representation?"
 [Providers]: references/providers.md "When does an answer require running code?"
-[Plans]: references/plans.md "What does a closed plan promise?"
 [expected failures]: <references/expected failures.md> "Did the checker fail or did the check fail?"
 [Mise]: references/mise.md "Who owns the run?"
 [Execution]: references/execution.md "What changes just because someone is watching?"

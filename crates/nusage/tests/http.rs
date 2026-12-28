@@ -1340,16 +1340,6 @@ fn openapi_194_missing_overlay_is_optional_but_invalid_or_unreadable_is_an_error
                 "--",
                 "read",
             ],
-            &[
-                "plan",
-                "--context-json",
-                r#"{"usage_specs":[]}"#,
-                "--tool",
-                "library",
-                "--spec",
-                "library.usage.kdl",
-                "call.nu",
-            ],
         ] {
             let out = Command::new(env!("CARGO_BIN_EXE_nus"))
                 .current_dir(dir.path())
@@ -1374,7 +1364,7 @@ fn openapi_194_missing_overlay_is_optional_but_invalid_or_unreadable_is_an_error
 }
 
 #[test]
-fn openapi_194_plan_and_explain_follow_the_request() {
+fn openapi_194_explain_follows_the_request() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     library(dir.path(), json!([{"key": []}]));
@@ -1410,41 +1400,22 @@ fn openapi_194_plan_and_explain_follow_the_request() {
             op,
         ]);
         assert_eq!(explain["wire"]["auths"], auths, "{op}");
-        std::fs::write(
-            dir.path().join("call.nu"),
-            format!("#!/usr/bin/env nus\nlibrary {op}\n"),
-        )
-        .unwrap();
-        let plan = report(&[
-            "plan",
-            "--context-json",
-            r#"{"usage_specs":[]}"#,
-            "--tool",
-            "library",
-            "--spec",
-            "library.usage.kdl",
-            "call.nu",
-        ]);
-        for requirements in [
-            &explain["requirements"],
-            &plan["analysis"]["still_requires"],
-        ] {
-            let vars: Vec<_> = requirements
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry["env"].as_str())
-                .collect();
-            assert_eq!(
-                vars,
-                if required {
-                    vec!["LIBRARY_TOKEN"]
-                } else {
-                    vec![]
-                },
-                "{op}: {requirements}"
-            );
-        }
+        let requirements = &explain["requirements"];
+        let vars: Vec<_> = requirements
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["env"].as_str())
+            .collect();
+        assert_eq!(
+            vars,
+            if required {
+                vec!["LIBRARY_TOKEN"]
+            } else {
+                vec![]
+            },
+            "{op}: {requirements}"
+        );
     }
 }
 

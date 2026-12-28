@@ -88,24 +88,6 @@ fn duplicates_and_scoped_defaults_have_one_binding() {
     let parsed = nuon::from_nuon(&String::from_utf8(raw.stdout).unwrap(), None).unwrap();
     assert_eq!(nusage_plugin::value::to_json(&parsed).unwrap(), expected);
     assert_eq!(
-        json(run(&["plan", "pack.nu", "--"]))["call"]["bound_arguments"],
-        expected
-    );
-    let replay = |binding: &Value| {
-        nus(
-            dir,
-            &["plan", "--args-json", &binding.to_string(), "pack.nu"],
-        )
-    };
-    assert_eq!(json(replay(&expected))["call"]["bound_arguments"], expected);
-    let mut invalid = expected.clone();
-    invalid["clauses"]["loras"][1]["args"]["lora"] = json!("bad");
-    assert!(!replay(&invalid).status.success());
-    invalid = expected.clone();
-    invalid["clauses"]["loras"][1]["flags"]["strength"] = json!("wrong");
-    assert!(!replay(&invalid).status.success());
-    assert!(!replay(&json!({"args":{"lora":["a","b"]}})).status.success());
-    assert_eq!(
         json(nus(dir, &["explain", "pack.nu"]))["usage"]["clauses"]["loras"],
         json!([])
     );
@@ -172,7 +154,7 @@ fn generated_and_nested_calls_validate_the_whole_list_before_effects() {
 }
 
 #[test]
-fn fileless_mise_snapshot_uses_the_same_rows_for_explain_plan_and_replay() {
+fn fileless_mise_snapshot_uses_the_same_rows() {
     // A native task snapshot has no Nu type annotations. Usage supplies strings.
     let spec: usage::Spec = SPEC.replace("(float)", "").parse().unwrap();
     let context = json!({"name":"mix:items", "usage_spec":spec, "file":null}).to_string();
@@ -196,19 +178,6 @@ fn fileless_mise_snapshot_uses_the_same_rows_for_explain_plan_and_replay() {
         row["flags"]["strength"] = json!(strength);
     }
     assert_eq!(explain["usage"], expected, "{explain}");
-    assert_eq!(
-        json(call("plan", &args))["call"]["bound_arguments"],
-        expected
-    );
-    let replay = |v: &Value| call("plan", &["--args-json", &v.to_string(), "mix:items"]);
-    assert_eq!(json(replay(&expected))["call"]["bound_arguments"], expected);
-    expected["clauses"]["loras"][2]["args"]["lora"] = json!("invalid");
-    let refused = replay(&expected);
-    assert!(!refused.status.success(), "{refused:?}");
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("clauses.loras.2.args.lora"),
-        "{refused:?}"
-    );
 }
 
 #[test]
@@ -256,8 +225,6 @@ export def lookup [id: string]: nothing -> record<id: string> {
         explanation["valid"].is_null() && explanation["usage"].is_null(),
         "{explanation}"
     );
-    let strict = call("plan", &[&["--strict"][..], &argv].concat());
-    assert_eq!(strict.status.code(), Some(1), "{strict:?}");
     for i in 0..3 {
         let path = format!("clauses.loras.{i}.args.lora");
         let key = json!(["clauses", "loras", i, "args", "lora"]);
@@ -279,10 +246,6 @@ export def lookup [id: string]: nothing -> record<id: string> {
         assert!(
             explanation["pending"].to_string().contains(&path),
             "{explanation}"
-        );
-        assert!(
-            String::from_utf8_lossy(&strict.stdout).contains(&path),
-            "{strict:?}"
         );
     }
     let partial = json(call(

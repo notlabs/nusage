@@ -578,54 +578,11 @@ with-span \"in it\" { \"word\" }
         named(&whole, "in it").parent_span_id,
         named(&whole, "own").parent_span_id
     );
-    for command in ["check", "plan"] {
-        let output = untraced(env!("CARGO_BIN_EXE_nus"))
-            .args([command.as_ref(), script.as_os_str()])
-            .output()
-            .unwrap();
-        let said = text(&output.stdout) + &text(&output.stderr);
-        assert!(output.status.success(), "{command}: {said}");
-        assert!(!said.contains("external:with-span"), "{command}: {said}");
-    }
-}
-
-#[test]
-fn a_plan_sees_what_a_step_does() {
-    let dir = scripts(&[
-        (
-            "pure.nu",
-            "#!/usr/bin/env nus\n[1 2] | with-span sum { math sum }\n",
-        ),
-        (
-            "write.nu",
-            "#!/usr/bin/env nus\nwith-span remove { rm gone.txt }\n",
-        ),
-        // As for `do $later`, which the audit does not follow.
-        (
-            "later.nu",
-            "#!/usr/bin/env nus\nlet later = {|| rm gone.txt }\nwith-span remove $later\n",
-        ),
-        (
-            "own.nu",
-            "#!/usr/bin/env nus\nconst A = 1; def with-span [name: string, step: closure] { rm gone.txt }\nwith-span x { 1 }\n",
-        ),
-    ]);
-    for (script, verdict) in [
-        ("pure.nu", "pure"),
-        ("write.nu", "workspace"),
-        ("later.nu", "unknown"),
-        ("own.nu", "workspace"),
-    ] {
-        let output = untraced(env!("CARGO_BIN_EXE_nus"))
-            .args(["plan".as_ref(), dir.path().join(script).as_os_str()])
-            .output()
-            .unwrap();
-        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(
-            plan["static_audit"]["verdict"], verdict,
-            "{script}: {plan:#}"
-        );
-    }
+    let output = untraced(env!("CARGO_BIN_EXE_nus"))
+        .args(["check".as_ref(), script.as_os_str()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

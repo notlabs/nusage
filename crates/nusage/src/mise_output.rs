@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
 use crate::SpecContext;
+use crate::context::{MiseTaskContext, MiseTaskDep};
 use crate::task::{self, Failed, Lookup, TaskUsage};
 use nusage_model::{Command, CommandPath, CommandTree, Decoder, Structured, identifier};
-use nusage_nu::plan::{MiseTaskContext, MiseTaskDep};
 use nusage_spec::Diagnostic;
 use serde::Serialize;
 use serde_json::{Value, json};

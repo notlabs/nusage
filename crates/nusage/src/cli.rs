@@ -14,10 +14,6 @@ fn inspection_schema() -> String {
     include_str!("../schemas/inspection.schema.json").to_owned()
 }
 
-fn plan_report_schema() -> String {
-    include_str!("../schemas/plan-report.schema.json").to_owned()
-}
-
 fn observe_event_schema() -> String {
     include_str!("../schemas/observe-event.schema.json").to_owned()
 }
@@ -56,7 +52,7 @@ pub struct Nusage {
 ///
 /// A `help_heading` names a command's section, and the one `display_order` in a section places the section and puts its command first.
 ///
-/// These names are an interface: modules already generated, extracted specs, saved shell and tool configuration, Pitchfork daemons and the planner's effect catalog all use them.
+/// These names are an interface: modules already generated, extracted specs, saved shell and tool configuration, and Pitchfork daemons all use them.
 /// So a command that is not for people is hidden, and never renamed or removed.
 #[derive(Subcommands)]
 #[usage(run)]
@@ -75,8 +71,6 @@ pub enum Commands {
 
     #[usage(help_heading = "About one call of a script", display_order = 3)]
     Explain(Explain),
-    #[usage(help_heading = "About one call of a script")]
-    Plan(Plan),
     #[usage(help_heading = "About one call of a script")]
     Search(Search),
 
@@ -157,7 +151,7 @@ pub struct Generate {
     /// For outputs, selectors, media types, schemas, type annotations and `nusage-decode` pipelines a spec one does not own lacks; an `output`'s `nusage-args` child holds the words that ask for it where a `select` cannot, such as `--no-graph --template 'json(self)'`, and the wrapper owns the flags they name
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
     overlay: Vec<PathBuf>,
-    /// The HTTP mapping beside a spec that describes a service, `<name>.http.kdl` as `openapi-usage` writes it: then each command's wrapper sends the request the mapping says, with the body as its input, and decodes the response as a binary's output.
+    /// The HTTP mapping beside a spec that describes a service, `<name>.http.kdl` as `nus extract openapi` writes it: then each command's wrapper sends the request the mapping says, with the body as its input, and decodes the response as a binary's output.
     /// The service's base URL and credentials can come from `$env.<NAME>_*` variables, as the module's helpers say
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
     http: Option<PathBuf>,
@@ -252,7 +246,7 @@ pub struct Model {
     /// Emit JSON instead of NUON
     #[usage(long)]
     json: bool,
-    /// JSON file with authoritative task info or host facts, as for plan
+    /// JSON file with authoritative task info or host facts
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
     /// Inline equivalent of --context
@@ -927,7 +921,7 @@ impl Run for Observe {
     schema_fn = inspection_schema
 ))]
 pub struct Inspect {
-    /// JSON file with authoritative host facts, as for plan
+    /// JSON file with authoritative host facts
     #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("json"))]
     context: Option<PathBuf>,
     /// Inline equivalent of --context
@@ -956,119 +950,6 @@ impl Run for Inspect {
             "{}",
             serde_json::to_string_pretty(&inspection).map_err(|e| e.to_string())?
         );
-        Ok(())
-    }
-}
-
-/// Show what a script does and what it needs, without running it
-///
-/// The report covers every call of the script: the effects it can have, the capabilities, variables and input that it or a part of it needs, and the tools it calls.
-/// The effects of a program come from `nusage-effect` and `nusage-require` in its `.usage.kdl`.
-/// Arguments are checked and select the command, but don't narrow the report down to one call.
-///
-/// Put the script's concrete CLI arguments after `--`, supply structured bindings with `--args-json`, supply an explicit pipeline value (including `null`) with `--input-json`, or supply an authoritative host `MiseContext` via `--context` / `--context-json`.
-#[derive(Args)]
-#[usage(output(
-    "json",
-    framing = "json",
-    media_type = "application/json",
-    default,
-    schema_fn = plan_report_schema
-))]
-pub struct Plan {
-    #[usage(flatten)]
-    input: InvocationInput,
-    /// Take the script as a public Mise task name, whatever file shares it
-    #[usage(long)]
-    mise: bool,
-    /// The script file path, or an active colon-scoped mise task name (e.g. `nusage:mise:capture`)
-    #[usage(value_hint = usage_rs::ValueHint::FilePath)]
-    script: PathBuf,
-    /// Additional `.usage.kdl` effect/requirement/error catalog files to load
-    #[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("kdl"))]
-    spec: Vec<PathBuf>,
-    /// Additional declared tool names on top of host/workspace mise `[tools]`
-    #[usage(long)]
-    tool: Vec<String>,
-    /// Count the variable of `KEY=VALUE` as supplied
-    #[usage(long)]
-    var: Vec<String>,
-    /// Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`)
-    #[usage(long)]
-    capability: Vec<String>,
-    /// Validate saved script bindings (`cmd`, `args`, `flags`) or bind ordinary Nu parameters.
-    /// Omitted script fields use declared defaults without consulting the environment.
-    #[usage(long)]
-    args_json: Option<String>,
-    /// Explicit JSON value supplied on pipeline input (`$in`); omitted means absent input, whereas `null` is a present finite `null` value
-    #[usage(long)]
-    input_json: Option<String>,
-    /// Explicit workspace root directory (auto-discovered when absent)
-    #[usage(long, value_hint = usage_rs::ValueHint::DirPath)]
-    workspace: Option<PathBuf>,
-    /// Exit non-zero if analysis is unsupported, effects are unknown, or any error diagnostic or undeclared tool is found
-    #[usage(long)]
-    strict: bool,
-    /// Concrete arguments to bind against the script's `#USAGE` header (or Mise task spec)
-    args: Vec<String>,
-}
-
-impl Run for Plan {
-    type Output = Result<(), String>;
-
-    fn run(self) -> Self::Output {
-        let mut vars = std::collections::BTreeMap::new();
-        for raw in &self.var {
-            let (k, v) = crate::plan::parse_kv(raw)?;
-            vars.insert(k, v);
-        }
-        let args_json = match &self.args_json {
-            Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
-                Ok(serde_json::Value::Object(map)) => Some(map),
-                Ok(_) => return Err("--args-json must be a JSON object".into()),
-                Err(err) => return Err(format!("invalid --args-json: {err}")),
-            },
-            None => None,
-        };
-        let pipeline_input = match &self.input_json {
-            Some(raw) => {
-                let value = serde_json::from_str::<serde_json::Value>(raw)
-                    .map_err(|err| format!("invalid --input-json: {err}"))?;
-                crate::PipelineInput::Present { value }
-            }
-            None => crate::PipelineInput::Absent,
-        };
-        let (draft, context) = self.input.read(&self.args)?;
-        if draft.is_some() && args_json.is_some() {
-            return Err("supply either a draft, --args-json or arguments".into());
-        }
-        let options = crate::PlanOptions {
-            specs: self.spec,
-            tools: self.tool,
-            vars,
-            capabilities: self.capability,
-            args_json,
-            pipeline_input,
-            cli_args: self.args,
-            workspace_root: self.workspace,
-            context,
-            mise: self.mise,
-        };
-        let report = crate::plan::plan_with_draft(&self.script, &options, draft.as_ref())
-            .map_err(|e| e.to_string())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-        if self.strict {
-            let has_err = report.diagnostics.iter().any(|d| d.level == "error");
-            let has_undeclared = !report.static_audit.tools.undeclared.is_empty();
-            let is_unsupported = report.analysis.kind == crate::AnalysisKind::Unsupported;
-            let is_unknown = report.analysis.effect_status == crate::EffectStatus::Unknown;
-            if has_err || has_undeclared || is_unsupported || is_unknown {
-                std::process::exit(1);
-            }
-        }
         Ok(())
     }
 }

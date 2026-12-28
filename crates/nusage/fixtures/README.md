@@ -20,7 +20,7 @@ The path is the calling script's: `./x.nu`, `nus x.nu` and `nu x.nu` all name th
 The interpreter and the module define the shadows before the script, and `nus prelude` writes them as the line that stands in for the script's first where Nushell checks it.
 `script-calls` calls `callee.nu` the three ways.
 
-A spec may describe a service rather than a binary, with the HTTP mapping `openapi-usage` writes beside it, `<bin>.http.kdl`: then each command's wrapper sends the request the mapping says, the path parameters from its positionals, the query and headers from its flags, and the body from its input, typed by the properties the body's schema requires; the response is decoded as a binary's output is.
+A spec may describe a service rather than a binary, with the HTTP mapping `nus extract openapi` writes beside it, `<bin>.http.kdl`: then each command's wrapper sends the request the mapping says, the path parameters from its positionals, the query and headers from its flags, and the body from its input, typed by the properties the body's schema requires; the response is decoded as a binary's output is.
 A JSON body with a schema is held to it by `nus checked-body` before the request, and the wrapper's help lists its fields.
 The service's base URL and credentials are the environment's, `$env.<BIN>_URL` and `$env.<BIN>_TOKEN`, as the module's helpers say, and the root says where the service is.
 `http-petstore` is the petstore through the converter; its cases name the commands for their signatures, and `tests/http.rs` sends their requests to a server of its own, since no fake stands in for a service.

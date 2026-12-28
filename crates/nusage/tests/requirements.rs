@@ -1,9 +1,7 @@
-//! `nusage-require` across a script's own run, the scripts and modules that call it, and their plans.
+//! `nusage-require` across a script's own run, the scripts and modules that call it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-use serde_json::Value;
 
 const NUS: &str = env!("CARGO_BIN_EXE_nus");
 
@@ -57,22 +55,6 @@ impl Scripts {
         let mut command = self.command(NUS, args);
         command.env(TOKEN, "secret").output().unwrap()
     }
-
-    /// What the plan of `args` says is still required, as capability and source.
-    fn still_requires(&self, args: &[&str]) -> Vec<(String, String)> {
-        let out = self.nus(&[&["plan"], args].concat());
-        let report: Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|why| panic!("{why}: {}", stderr(&out)));
-        report["analysis"]["still_requires"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|req| {
-                let text = |key: &str| req[key].as_str().unwrap_or_default().to_string();
-                (text("capability"), text("source"))
-            })
-            .collect()
-    }
 }
 
 impl Drop for Scripts {
@@ -97,10 +79,6 @@ fn stdout(out: &Output) -> String {
 
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).trim().to_string()
-}
-
-fn need(source: &str) -> (String, String) {
-    ("credential:test".into(), source.into())
 }
 
 #[test]
@@ -177,10 +155,10 @@ fn a_subcommand_requires_what_its_group_does() {
     let out = scripts.nus_with_token(&["tool/mod.nu", "show"]);
     assert_eq!(stdout(&out), "shown", "{}", stderr(&out));
 
-    assert_eq!(
-        scripts.still_requires(&["call.nu"]),
-        [need("script:./tool/mod.nu show")]
-    );
+    let out = scripts.nus(&["call.nu"]);
+    assert_ne!(out.status.code(), Some(0));
+    let out = scripts.nus_with_token(&["call.nu"]);
+    assert_eq!(stdout(&out), "shown", "{}", stderr(&out));
 }
 
 #[test]
@@ -263,52 +241,4 @@ fn a_generated_module_checks_requirements() {
     assert_eq!(stdout(&out), MISSING, "{}", stderr(&out));
     let out = run(true);
     assert_eq!(stdout(&out), "hello module", "{}", stderr(&out));
-}
-
-#[test]
-fn a_plan_lists_what_called_scripts_require() {
-    let scripts = Scripts::new(
-        "plan",
-        &[
-            ("need.nu", NEED),
-            ("call.nu", "#!/usr/bin/env nus\n./need.nu\n"),
-            ("outer.nu", "#!/usr/bin/env nus\n./call.nu\n"),
-            (
-                "maybe.nu",
-                "#!/usr/bin/env nus\n#USAGE flag \"--deploy\"\nif $usage.flags.deploy { ./need.nu }\n",
-            ),
-        ],
-    );
-    assert_eq!(
-        scripts.still_requires(&["need.nu"]),
-        [need("nusage-require")]
-    );
-    assert_eq!(
-        scripts.still_requires(&["call.nu"]),
-        [need("script:./need.nu")]
-    );
-    assert_eq!(
-        scripts.still_requires(&["outer.nu"]),
-        [need("script:./need.nu")]
-    );
-
-    // Either the variable or the capability satisfies it, through every level of calls.
-    for script in ["need.nu", "call.nu", "outer.nu"] {
-        for supplied in [
-            ["--var", "NUSAGE_TEST_TOKEN=secret"],
-            ["--capability", "credential:test"],
-        ] {
-            let args = [&supplied[..], &[script]].concat();
-            assert_eq!(scripts.still_requires(&args), [], "{args:?}");
-        }
-    }
-
-    // The report covers every call of a script, so the arguments don't matter.
-    for flags in [&[][..], &["--deploy"]] {
-        assert_eq!(
-            scripts.still_requires(&[&["maybe.nu", "--"], flags].concat()),
-            [need("script:./need.nu")],
-            "{flags:?}"
-        );
-    }
 }

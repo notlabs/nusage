@@ -23,7 +23,7 @@ Deciding once for the whole tree would let a completer on one command switch off
 ## What can be said offline
 
 `nus explain` runs neither command.
-For `--target outside` it leaves `valid` and `usage` null and lists the check as pending, and `nus plan --strict` fails.
+For `--target outside` it leaves `valid` and `usage` null and lists the check as pending.
 If the flag is left out and has no default, there is nothing to check.
 
 The final value isn't always enough. Suppose `local` is also a fixed choice.

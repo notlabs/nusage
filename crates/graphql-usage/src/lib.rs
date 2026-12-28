@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use usage_rs::{Args, Run};
 
-/// CLI arguments shared by `graphql-usage` and `nus extract graphql`.
+/// The arguments of `nus extract graphql`.
 ///
 /// Convert a GraphQL schema (introspection JSON, SDL, or live `--introspect` / `--url` endpoint) into a canonical Usage spec (`<name>.usage.kdl`), `.graphql.kdl` wire mapping, overlay, and schemas.
 #[derive(Debug, Clone, Default, Args)]

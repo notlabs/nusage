@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use nu_protocol::Type;
 use nu_protocol::ast::PathMember;
 use nusage_model::{Command, Completer, HandlerView, Param, ParamKind};
-use nusage_nu::plan::{Fix, Matched};
+use nusage_nu::static_check::{Fix, Matched};
 
 use super::*;
 
@@ -1031,11 +1031,11 @@ fn describe_header_node(
             Some("**`nusage-input`** — Declares the typed pipeline (`$in`) contract accepted by this command.".into())
         }
         "nusage-effect" => Some(
-            "**`nusage-effect`** — Declares the static effect kind (`pure`, `read`, `write`, `observe`, `mutate`, `delegate`) and authority for `nus plan`."
+            "**`nusage-effect`** — Declares the static effect kind (`pure`, `read`, `write`, `observe`, `mutate`, `delegate`) and authority of this command, which `nus model` and `nus explain` show."
                 .into(),
         ),
         "nusage-require" => Some(
-            "**`nusage-require`** — Declares a host capability or environment variable required by this command. `nus plan` lists it for the command and its callers, and a script does not start without the variable in `env=`. With `secret=#true`, no parameter may take that variable."
+            "**`nusage-require`** — Declares a host capability or environment variable required by this command. A script does not start without the variable in `env=`. With `secret=#true`, no parameter may take that variable."
                 .into(),
         ),
         "nusage-args" => Some(

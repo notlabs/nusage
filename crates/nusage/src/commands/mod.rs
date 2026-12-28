@@ -11,7 +11,7 @@ mod validate;
 
 pub use clients::ClientCommands;
 pub use hotpaths::{HotPathCommands, MiseContext, MiseOutput, SchemaValue};
-pub use inspect::{Explain, Inspect, InspectionCommands, Model, Parse, Plan, Search};
+pub use inspect::{Explain, Inspect, InspectionCommands, Model, Parse, Search};
 pub use validate::Validate;
 
 fn err_at(msg: impl Into<String>, span: Span) -> LabeledError {

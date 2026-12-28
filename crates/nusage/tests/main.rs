@@ -28,7 +28,6 @@ mod missing_nushell;
 mod model;
 mod observe;
 mod offline;
-mod plan;
 mod plugin_use;
 mod prelude;
 mod protocols;

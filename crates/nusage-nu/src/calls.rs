@@ -7,7 +7,7 @@ use nu_protocol::Span;
 use nu_protocol::ast::{Block, Expr, Expression, ExternalArgument, Traverse};
 use nu_protocol::engine::StateWorkingSet;
 
-use crate::plan::build_engine;
+use crate::static_check::build_engine;
 
 /// A word of the script as written, at its byte range in the source.
 #[derive(Debug, Clone, PartialEq, Eq)]

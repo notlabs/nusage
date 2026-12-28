@@ -17,7 +17,7 @@ fn read(words: &[&str]) -> Value {
 }
 
 #[test]
-fn branch_resume_plan_and_submit_only_after_rechecking() {
+fn branch_resume_and_submit_only_after_rechecking() {
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     let script = dir.join("report.nu");
@@ -55,15 +55,11 @@ $usage.args.name | save --raw --append '{}'
     std::fs::write(file, branch["draft"].to_string()).unwrap();
     let opened = read(&["explain", "--draft", file, source]);
     assert_eq!(opened["draft"], branch["draft"]);
-    let planned = read(&["plan", "--draft", file, source]);
-    assert_eq!(planned["call"]["bound_arguments"], opened["usage"]);
     assert!(!dir.join("effect").exists());
     let mut bad = branch["draft"].clone();
     bad["fields"][0]["value"] = json!("oops");
     std::fs::write(file, bad.to_string()).unwrap();
-    for op in ["plan", "observe"] {
-        assert!(!run(&[op, "--draft", file, source]).status.success());
-    }
+    assert!(!run(&["observe", "--draft", file, source]).status.success());
     assert!(!dir.join("effect").exists());
     std::fs::write(file, branch["draft"].to_string()).unwrap();
     let live = run(&["observe", "--draft", file, source]);
@@ -96,16 +92,15 @@ fn snapshots_and_direct_files_resume_at_the_same_command() {
         };
         let raw = read(&[&["explain"][..], &options, &[target, "--"], &words].concat());
         let serialized = raw["draft"].to_string();
-        for op in ["explain", "plan"] {
-            let report =
-                read(&[&[op][..], &options, &["--draft-json", &serialized, target]].concat());
-            if op == "explain" {
-                assert_eq!(report["usage"], raw["usage"]);
-                assert_eq!(report["draft"], raw["draft"]);
-            } else {
-                assert_eq!(report["call"]["bound_arguments"], raw["usage"]);
-            }
-        }
+        let words = [
+            &["explain"][..],
+            &options,
+            &["--draft-json", &serialized, target],
+        ]
+        .concat();
+        let report = read(&words);
+        assert_eq!(report["usage"], raw["usage"]);
+        assert_eq!(report["draft"], raw["draft"]);
     }
 }
 
@@ -188,7 +183,7 @@ fn hidden_flags_round_trip_and_shadowed_flags_keep_their_declaring_scope() {
 }
 
 #[test]
-fn single_task_previews_plans_and_observation_reject_mise_task_lists() {
+fn single_task_previews_and_observation_reject_mise_task_lists() {
     let spec: usage::Spec = r#"arg "<words>...""#.parse().unwrap();
     let ctx = json!({"task":{"name":"catalog","usage_spec":spec},"usage_env":{}}).to_string();
     let args = ["catalog", "--", "a", ":::", "b"];
@@ -205,18 +200,6 @@ fn single_task_previews_plans_and_observation_reject_mise_task_lists() {
         "catalog",
     ]);
     assert_eq!(edited["valid"], false);
-    let plan_output = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .env("PATH", "")
-        .args(["plan", "--context-json", &ctx])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(!plan_output.status.success());
-    assert!(plan_output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&plan_output.stderr).contains("starts another task"),
-        "{plan_output:?}"
-    );
     let obs_output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .env("PATH", "")
         .args(["observe", "--mise"])
@@ -241,7 +224,7 @@ fn offline_subcommands_cannot_be_shadowed_by_local_scripts() {
     let workspace = tempfile::tempdir().unwrap();
     let dir = workspace.path();
     std::fs::write(dir.join("test.nu"), "#!/usr/bin/env nus\n$usage\n").unwrap();
-    for name in ["model", "explain", "plan", "parse"] {
+    for name in ["model", "explain", "parse"] {
         std::fs::write(
             dir.join(name),
             "#!/usr/bin/env nus\n#USAGE arg \"<s>\"\n'x' | save mark\n",

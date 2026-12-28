@@ -240,13 +240,6 @@ fn direct_commands_do_not_require_sibling_templates() {
     }
     let check = run(&["check", "tools/local.nu"]);
     assert!(check.status.success(), "{check:?}");
-    let plan = run(&["plan", "--strict", "tools/local.nu", "--", "41"]);
-    assert!(plan.status.success(), "{plan:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
-    assert_eq!(
-        report.call.bound_arguments["args"],
-        serde_json::json!({"id": 41})
-    );
     for (args, template) in [
         (&["tools/hosted.nu"][..], "project"),
         (&["tools/nested/child.nu"], "parent"),
@@ -723,79 +716,6 @@ fn task_context(name: &str) -> [(&'static str, String); 3] {
     ]
 }
 
-#[test]
-fn planning_follows_the_command_selected_by_usage() {
-    let dir = scripts(&[
-        (
-            "suite/mod.nu",
-            "#!/usr/bin/env nus\n#USAGE subcommand_required #true\n",
-        ),
-        (
-            "suite/write.nu",
-            r#"#!/usr/bin/env nus
-#USAGE arg "<subject>"
-#NUSAGE nusage-input ("record<x: int>")"event" framing="json" required=#true
-{subject: $usage.args.subject, x: $in.x} | to json --raw | save mark.txt
-"#,
-        ),
-    ]);
-    let input = r#"{"x":42}"#;
-    let live = nus(&dir, "suite/mod.nu", &["write", "abc"], Some(input));
-    assert!(live.status.success(), "{live:?}");
-    let path = dir.join("mark.txt");
-    let bound = r#"{"cmd":["write"],"args":{"subject":"abc"},"flags":{}}"#;
-    for target in [
-        &["suite/write.nu", "--", "abc"][..],
-        &["suite/mod.nu", "--", "write", "abc"],
-        &["--args-json", bound, "suite/mod.nu"],
-        &["--args-json", bound, "suite/write.nu"],
-    ] {
-        let _ = std::fs::remove_file(&path);
-        let plan = |payload: &str| {
-            Command::new(env!("CARGO_BIN_EXE_nus"))
-                .current_dir(&dir)
-                .args(["plan", "--strict", "--input-json", payload])
-                .args(target)
-                .output()
-                .unwrap()
-        };
-        let output = plan(input);
-        assert!(output.status.success(), "{target:?}: {output:?}");
-        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(Path::new(&report.script).ends_with("suite/write.nu"));
-        let [write] = &report.static_audit.must_effects[..] else {
-            panic!("{:?}", report.static_audit.must_effects);
-        };
-        assert_eq!(write.writes, ["mark.txt"]);
-        let bad = plan(r#"{"x":"42"}"#);
-        assert!(!bad.status.success());
-        assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid pipeline input"));
-        assert!(!path.exists());
-    }
-    for (script, message) in [
-        ("suite/mod.nu", "unknown bound command"),
-        ("suite/write.nu", "outside the requested command"),
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
-            .args([
-                "plan",
-                "--strict",
-                "--args-json",
-                r#"{"cmd":["other"],"args":{},"flags":{}}"#,
-                script,
-            ])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{output:?}"
-        );
-    }
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
 fn generate_example(dir: &Path, script: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_nus"))
         .current_dir(dir)
@@ -856,57 +776,6 @@ export def list [usage] { $usage.cmd.0 }
         let generated = generated_module(&dir, &[], "use example.nu; example show 41");
         assert_eq!(stdout(&generated), "42", "{generated:?}");
     }
-    let bound = r#"{"cmd":["show"],"args":{"id":41},"flags":{}}"#;
-    let task = serde_json::json!({
-        "name": "tools:items", "file": dir.join("inline.nu"), "dir": dir,
-        "usage_spec": {
-            "name": "tools:items", "bin": "tools:items",
-            "cmd": {"name": "tools:items", "subcommand_required": true, "subcommands": {
-                "show": {"name": "show", "args": [{"name": "id", "usage": "<id>", "required": true}]}
-            }}
-        }
-    }).to_string();
-    for (target, entrypoint) in [
-        (&["inline.nu", "--", "s", "41"][..], "show"),
-        (&["--args-json", bound, "inline.nu"], "show"),
-        (&["items/mod.nu", "--", "show", "41"], "main"),
-        (&["items/show.nu", "--", "41"], "main"),
-        (&["--args-json", bound, "items/mod.nu"], "main"),
-        (
-            &[
-                "--context-json",
-                task.as_str(),
-                "tools:items",
-                "--",
-                "show",
-                "41",
-            ],
-            "show",
-        ),
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
-            .args(["plan", "--strict"])
-            .args(target)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{target:?}: {output:?}");
-        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report.entrypoint, entrypoint);
-    }
-    let missing = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&dir)
-        .args([
-            "plan",
-            "--strict",
-            "--args-json",
-            r#"{"args":{},"flags":{}}"#,
-            "inline.nu",
-        ])
-        .output()
-        .unwrap();
-    assert!(!missing.status.success(), "{missing:?}");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("subcommand is required"));
     let child = dir.join("items/show.nu");
     std::fs::write(&child, "export def main [u] { $u.args.missing }\n").unwrap();
     let err = nusage::check_script(&child, &[]).unwrap_err();
@@ -931,14 +800,8 @@ const BINDING: &str = r#"#!/usr/bin/env nus
 #USAGE }
 "#;
 
-fn strict_plan(dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nus"));
-    command.current_dir(dir).args(["plan", "--strict"]);
-    command
-}
-
 #[test]
-fn usage_keys_and_values_agree_across_public_calls_and_strict_plans() {
+fn usage_keys_and_values_agree_across_public_calls() {
     let items = format!("{BINDING}export def show [usage] {{ $usage | to nuon }}\n");
     let call = "show 41 --id other --env_ dev --Foo-Bar custom";
     let caller = format!("#!/usr/bin/env nus\n./items.nu {call}\n");
@@ -958,7 +821,6 @@ fn usage_keys_and_values_agree_across_public_calls_and_strict_plans() {
         "cmd": ["show"], "args": {"id": 41},
         "flags": {"id": "other", "env": "dev", "foo_bar": "custom"}
     });
-    let sparse = expected.to_string();
     expected["flags"]["format"] = "plain".into();
     let parse = Command::new(env!("CARGO_BIN_EXE_nus"))
         .current_dir(&dir)
@@ -983,22 +845,6 @@ fn usage_keys_and_values_agree_across_public_calls_and_strict_plans() {
         );
     }
 
-    for output in [
-        strict_plan(&dir)
-            .args(["items.nu", "--"])
-            .args(argv)
-            .output()
-            .unwrap(),
-        strict_plan(&dir)
-            .args(["--args-json", &sparse, "items.nu"])
-            .env("NUSAGE_TEST_SHOW_FORMAT", "ambient")
-            .output()
-            .unwrap(),
-    ] {
-        assert!(output.status.success(), "{output:?}");
-        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(&report.call.bound_arguments, expected.as_object().unwrap());
-    }
     let from_env = generated_module(
         &dir,
         &[("NUSAGE_TEST_SHOW_FORMAT", "ambient".into())],
@@ -1034,30 +880,10 @@ fn invalid_usage_is_rejected_before_handlers_run() {
             nus(&dir, "items.nu", argv, None),
             generated_module(&dir, &[], &format!("use example.nu; example {call}")),
             nus(&dir, "caller.nu", &[], None),
-            strict_plan(&dir)
-                .args(["items.nu", "--"])
-                .args(argv)
-                .output()
-                .unwrap(),
         ] {
             assert!(!output.status.success(), "{call}: {output:?}");
             assert!(!mark.exists(), "{call}: {output:?}");
         }
-    }
-    for bound in [
-        r#"{"cmd":["show"],"args":{"id":41},"flags":{}}"#,
-        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"invalid"}}"#,
-        r#"{"cmd":["show"],"args":{"id":"41"},"flags":{"env":"dev"}}"#,
-        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"dev","id":42}}"#,
-        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":"dev","env_":"prod"}}"#,
-        r#"{"cmd":["show"],"args":[41],"flags":{"env":"dev"}}"#,
-        r#"{"cmd":["show"],"args":{"id":41},"flags":{"env":null}}"#,
-    ] {
-        let output = strict_plan(&dir)
-            .args(["--args-json", bound, "items.nu"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{bound}: {output:?}");
     }
     // Calling the exported Nu definition directly supplies its record as-is.
     let native = generated_module(&dir, &[], "use items.nu; items show {}");
@@ -1125,31 +951,11 @@ fn check_pack_call(
             );
         }
     }
-    let plan = strict_plan(dir)
-        .args(["pack.nu", "--"])
-        .args(argv)
-        .envs(vars.iter().cloned())
-        .output()
-        .unwrap();
-    assert_eq!(
-        plan.status.success(),
-        parsed.is_ok(),
-        "plan: {input:?} {vars:?} {plan:?}"
-    );
-    if let Some(record) = expected {
-        let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
-        assert_eq!(&report.call.bound_arguments, record.as_object().unwrap());
+    if expected.is_some() {
         std::fs::remove_file(dir.join("mark.txt")).unwrap();
     } else {
         assert!(!dir.join("mark.txt").exists(), "{input:?} {vars:?}");
     }
-}
-
-fn replay_pack(dir: &Path, record: &serde_json::Value) -> Output {
-    strict_plan(dir)
-        .args(["--args-json", &record.to_string(), "pack.nu"])
-        .output()
-        .unwrap()
 }
 
 #[test]
@@ -1180,14 +986,11 @@ $usage | to nuon
         &[("NUSAGE_GROUP_FORMAT", "tar".into())],
         None,
     );
-    // The effective record for --zip cannot say who supplied "tar".
-    let replay = replay_pack(&dir, &record);
-    assert!(replay.status.success(), "{replay:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn variadic_choices_match_usage_for_argv_and_bound_records() {
+fn variadic_choices_match_usage() {
     let fixture = include_str!("../fixtures/variadic-choices/script.nu");
     let script = format!(
         "{}'ran' | save --force mark.txt\n$usage | to nuon\n",
@@ -1207,8 +1010,6 @@ fn variadic_choices_match_usage_for_argv_and_bound_records() {
             &[],
             valid.then_some(&record),
         );
-        let replay = replay_pack(&dir, &record);
-        assert_eq!(replay.status.success(), valid, "{replay:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1235,8 +1036,6 @@ $usage | to nuon
         expected["flags"],
         serde_json::json!({"id": 1, "tag": ["YES"]})
     );
-    let replay = replay_pack(&dir, &expected);
-    assert!(replay.status.success(), "{replay:?}");
     let run = |args: &str, vars: &[(&str, String)]| {
         generated_module(&dir, vars, &format!("use example.nu; example {args}"))
     };
@@ -1249,15 +1048,6 @@ $usage | to nuon
     assert!(run("--tag [YES] --id 1", &invalid).status.success());
     for args in ["", "--tag []", "--tag [YES no]", "--tag [YES YES YES]"] {
         assert!(!run(args, &[]).status.success(), "{args}");
-    }
-    for tag in [
-        serde_json::json!([]),
-        serde_json::json!(["YES", "no"]),
-        serde_json::json!(["YES", "YES", "YES"]),
-    ] {
-        let mut bad = expected.clone();
-        bad["flags"]["tag"] = tag;
-        assert!(!replay_pack(&dir, &bad).status.success(), "{bad}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1292,36 +1082,15 @@ $usage
         serde_json::json!({"cmd": [], "args": {}, "flags": {"json": false, "style": null}});
     check_pack_call(&dir, &[], &[], Some(&expected_plain));
 
-    // `--args-json` replay still requires the bound value of `default_if` when omitted.
-    let mut record = serde_json::json!({"flags": {"json": true}});
-    let missing = replay_pack(&dir, &record);
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("conditional default"));
-    record["flags"]["style"] = "pretty".into();
-    let complete = replay_pack(&dir, &record);
-    assert!(complete.status.success(), "{complete:?}");
-
     // Rules that genuinely need the original evaluator (`validate`) still require the Usage CLI in generated Nu.
     let err = nusage::generate_with(&dir.join("validated.nu"), None, &[], None).unwrap_err();
     assert!(err.to_string().contains("Usage CLI"), "{err}");
-
-    // `--args-json` replay enforces `arg.validate` natively.
-    let ok_val = strict_plan(&dir)
-        .args(["--args-json", r#"{"args":{"port":8080}}"#, "validated.nu"])
-        .output()
-        .unwrap();
-    assert!(ok_val.status.success(), "{ok_val:?}");
-    let bad_val = strict_plan(&dir)
-        .args(["--args-json", r#"{"args":{"port":70000}}"#, "validated.nu"])
-        .output()
-        .unwrap();
-    assert!(!bad_val.status.success(), "{bad_val:?}");
 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn generated_nu_and_replay_enforce_conditional_rules_bool_value_and_clause_env() {
+fn generated_nu_enforces_conditional_rules_bool_value_and_clause_env() {
     // 1. conflicts, requires, requires_if, required_if, required_if_eq, required_if_eq_all,
     //    required_unless, required_unless_all, default_if, overrides, exclusive
     let dir = scripts(&[
@@ -1364,34 +1133,23 @@ $usage | to nuon
     let mut rec = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
     rec["flags"]["version"] = true.into();
     check_pack_call(&dir, &["--version"], &[], Some(&rec));
-    assert!(replay_pack(&dir, &rec).status.success());
 
     // Exclusive flag rejects any companion.
     check_pack_call(&dir, &["--version", "--stdin"], &[], None);
-    let mut bad_excl = rec.clone();
-    bad_excl["flags"]["stdin"] = true.into();
-    assert!(!replay_pack(&dir, &bad_excl).status.success());
 
     // Missing required_unless rejected.
     check_pack_call(&dir, &[], &[], None);
-    let empty_rec = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
-    assert!(!replay_pack(&dir, &empty_rec).status.success());
 
     // Satisfying `--stdin` works, and explicit `--trace=false` differs from omission (`default=#true`).
     let mut trace_off = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
     trace_off["flags"]["stdin"] = true.into();
     trace_off["flags"]["trace"] = false.into();
     check_pack_call(&dir, &["--stdin", "--trace=false"], &[], Some(&trace_off));
-    assert!(replay_pack(&dir, &trace_off).status.success());
 
-    // Conflicts rejected in both generated Nu and replay.
+    // Conflicts are enforced.
     check_pack_call(&dir, &["--stdin", "--a", "--b"], &[], None);
-    let mut bad_conflict = trace_off.clone();
-    bad_conflict["flags"]["a"] = true.into();
-    bad_conflict["flags"]["b"] = true.into();
-    assert!(!replay_pack(&dir, &bad_conflict).status.success());
 
-    // `requires` and `requires_if` enforced in both generated Nu and replay.
+    // `requires` and `requires_if` are enforced.
     check_pack_call(&dir, &["--stdin", "--tls"], &[], None);
     check_pack_call(&dir, &["--stdin", "--mode", "fast"], &[], None);
     let mut ok_req = trace_off.clone();
@@ -1415,12 +1173,8 @@ $usage | to nuon
         &[],
         Some(&ok_req),
     );
-    assert!(replay_pack(&dir, &ok_req).status.success());
-    let mut bad_req_if = ok_req.clone();
-    bad_req_if["flags"]["threads"] = serde_json::Value::Null;
-    assert!(!replay_pack(&dir, &bad_req_if).status.success());
 
-    // `required_if_eq` & `required_if_eq_all` enforced in both generated Nu and replay.
+    // `required_if_eq` & `required_if_eq_all` are enforced.
     check_pack_call(&dir, &["--stdin", "--fmt", "json"], &[], None);
     check_pack_call(
         &dir,
@@ -1442,7 +1196,6 @@ $usage | to nuon
         &[],
         Some(&ok_eq),
     );
-    assert!(replay_pack(&dir, &ok_eq).status.success());
 
     // `overrides` suppresses overridden peer's env value!
     let mut ok_override = serde_json::json!({"cmd": [], "args": {}, "flags": base_flags()});
@@ -1454,14 +1207,10 @@ $usage | to nuon
         &[("NUSAGE_COND_LOUD", "true".into())],
         Some(&ok_override),
     );
-    let mut bad_both_override = ok_override.clone();
-    bad_both_override["flags"]["loud"] = true.into();
-    assert!(!replay_pack(&dir, &bad_both_override).status.success());
 
     std::fs::remove_dir_all(dir).unwrap();
 
-    // 2. Clause flag `env=` fallback works in generated Nu, flat keys do not match clause keys,
-    //    and non-object `clauses` reports a clear error.
+    // 2. Clause flag `env=` fallback works in generated Nu.
     let dir2 = scripts(&[
         (
             "pack.nu",
@@ -1492,74 +1241,7 @@ $usage | to nuon
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "fast");
 
-    // Flat key `"mode"` must NOT match clause-scoped key `"mode"`.
-    let flat_clause = replay_pack(&dir2, &serde_json::json!({"mode": "fast"}));
-    assert!(!flat_clause.status.success());
-    assert!(
-        String::from_utf8_lossy(&flat_clause.stderr).contains("unknown binding `mode`"),
-        "{}",
-        String::from_utf8_lossy(&flat_clause.stderr)
-    );
-
-    // Non-object `clauses` reports `expected a record in $usage.clauses`.
-    let bad_clauses = replay_pack(&dir2, &serde_json::json!({"clauses": 123}));
-    assert!(!bad_clauses.status.success());
-    assert!(
-        String::from_utf8_lossy(&bad_clauses.stderr)
-            .contains("expected a record in $usage.clauses"),
-        "{}",
-        String::from_utf8_lossy(&bad_clauses.stderr)
-    );
-
     std::fs::remove_dir_all(dir2).unwrap();
-
-    // 3. `--args-json` validates `groups`, `hidden_flags`, and ancestor params.
-    let dir3 = scripts(&[(
-        "pack.nu",
-        r#"#!/usr/bin/env nus
-#USAGE subcommand_required #true
-#USAGE flag "--parent-tag <tag>" { choices "alpha" "beta" }
-#USAGE cmd "sub" {
-#USAGE     flag "--secret" hide=#true
-#USAGE     flag "--x"
-#USAGE     flag "--y"
-#USAGE     group "xy" "--x" "--y" required=#true
-#USAGE }
-export def sub [usage] { $usage | to nuon }
-"#,
-    )]);
-    let plan_sub = |json: serde_json::Value| {
-        strict_plan(&dir3)
-            .args(["--args-json", &json.to_string(), "pack.nu"])
-            .output()
-            .unwrap()
-    };
-    // Missing required group fails in replay.
-    let missing_grp = plan_sub(
-        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": false, "y": false}}),
-    );
-    assert!(!missing_grp.status.success(), "{missing_grp:?}");
-    // Both group members fail in replay.
-    let both_grp =
-        plan_sub(serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": true}}));
-    assert!(!both_grp.status.success(), "{both_grp:?}");
-    // Wrong type on hidden switch flag fails in replay.
-    let bad_hidden = plan_sub(
-        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "secret": "nope"}}),
-    );
-    assert!(!bad_hidden.status.success(), "{bad_hidden:?}");
-    // Invalid choice on ancestor flag fails in replay.
-    let bad_anc = plan_sub(
-        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "parent_tag": "gamma"}}),
-    );
-    assert!(!bad_anc.status.success(), "{bad_anc:?}");
-    // Valid hidden + ancestor + group succeeds.
-    let ok_all = plan_sub(
-        serde_json::json!({"cmd": ["sub"], "args": {}, "flags": {"x": true, "y": false, "secret": true, "parent_tag": "alpha"}}),
-    );
-    assert!(ok_all.status.success(), "{ok_all:?}");
-
-    std::fs::remove_dir_all(dir3).unwrap();
 }
 
 #[test]
@@ -1584,8 +1266,6 @@ $usage | to nuon
         &[("NUSAGE_PACK_VERBOSE", "false".into())],
         Some(&record),
     );
-    let replay = replay_pack(&dir, &record);
-    assert!(replay.status.success(), "{replay:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1744,7 +1424,7 @@ export def "repo list2" [usage] { $usage.cmd | str join " " }
 }
 
 #[test]
-fn selected_handler_keeps_the_parents_input_contract_and_its_own_effects() {
+fn selected_handler_keeps_the_parents_input_contract() {
     let dir = scripts(&[
         (
             "suite/.mod.nu.usage.kdl",
@@ -1774,33 +1454,8 @@ export def other [usage] { "other" | save other.txt }
     let file = dir.join("sum.txt");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "42");
     std::fs::remove_file(&file).unwrap();
-    let plan = |payload: &str| {
-        Command::new(env!("CARGO_BIN_EXE_nus"))
-            .current_dir(&dir)
-            .args([
-                "plan",
-                "--strict",
-                "--input-json",
-                payload,
-                "suite/mod.nu",
-                "--",
-                "write",
-                "2",
-            ])
-            .output()
-            .unwrap()
-    };
-    let wrong = plan(r#"{"x":"40"}"#);
-    assert!(!wrong.status.success());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("invalid pipeline input"));
-    let output = plan(input);
-    assert!(output.status.success(), "{output:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&output.stdout).unwrap();
-    // Only the selected handler's effects, not its sibling's.
-    let [write] = &report.static_audit.must_effects[..] else {
-        panic!("{:?}", report.static_audit.must_effects);
-    };
-    assert_eq!(write.writes, ["sum.txt"]);
+    let wrong = nus(&dir, "suite/mod.nu", &["write", "2"], Some(r#"{"x":"40"}"#));
+    assert!(!wrong.status.success(), "{wrong:?}");
     assert!(!file.exists());
     assert!(!dir.join("other.txt").exists());
     std::fs::remove_dir_all(dir).unwrap();
@@ -1931,7 +1586,7 @@ fn generated_module(dir: &Path, vars: &[(&str, String)], code: &str) -> Output {
 }
 
 #[test]
-fn mise_binding_runtime_and_isolated_plan_agree() {
+fn mise_binding_reaches_the_script_its_callees_and_generated_modules() {
     let dir = scripts(&[
         ("mise-context", "error make {msg: 'unexpected script'}"),
         (
@@ -2019,41 +1674,6 @@ nested"#,
     nusage::check_script(&script, &[]).unwrap();
     let (line, _) = nusage::prelude(&script).unwrap();
     assert!(line.contains("let mise: record"));
-    let context = serde_json::json!({
-        "mise_env": ["work"], "vars": {"channel": "preview", "private": "do-not-embed"},
-        "env": {"MISE_TASK_NAME": "status", "MISE_PROJECT_ROOT": "/project"}
-    });
-    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&dir)
-        .args([
-            "plan",
-            "--strict",
-            "--input-json",
-            input,
-            "--context-json",
-            &context.to_string(),
-            "report.nu",
-            "--",
-            "007",
-        ])
-        .env("NUS_MISE", "must not be read")
-        .env("NUS_MISE_VARS", "must not be read")
-        .env("MISE_TASK_NAME", "unrelated")
-        .env("PATH", &dir)
-        .output()
-        .unwrap();
-    assert!(planned.status.success(), "{planned:?}");
-    assert!(!stdout(&planned).contains("do-not-embed"));
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&planned.stdout).unwrap();
-    assert_eq!(report.analysis.kind, nusage::AnalysisKind::Closed);
-    assert!(
-        report
-            .static_audit
-            .requirements
-            .iter()
-            .any(|r| r.capability == "task-context")
-    );
-    assert!(report.analysis.still_requires.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2138,50 +1758,8 @@ fn mise_binding_follows_the_dispatched_project_and_native_cache() {
         first
     );
 
-    // Plan the same file task with the known child inputs and no running Mise host.
     let script = dir.join("status.nu");
     nusage::check_script(&script, &[]).unwrap();
-    let open = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&child)
-        .env_clear()
-        .env("PATH", &dir)
-        .args(["plan", "--strict"])
-        .arg(&script)
-        .args(["--", "007"])
-        .output()
-        .unwrap();
-    assert!(open.status.success(), "{open:?}");
-    let open: nusage_nu::plan::PlanReport = serde_json::from_slice(&open.stdout).unwrap();
-    assert_eq!(open.analysis.kind, nusage::AnalysisKind::Open);
-    assert!(
-        open.analysis
-            .still_requires
-            .iter()
-            .any(|r| r.capability == "task-context")
-    );
-    let context = serde_json::json!({
-        "mise_env": ["work"],
-        "tools": {"nu": {"version": "system"}},
-        "vars": {"channel": "experimental"},
-        "env": {
-            "MISE_TASK_NAME": "//agent/agy:status",
-            "MISE_CONFIG_ROOT": child,
-            "MISE_PROJECT_ROOT": child,
-            "MISE_MONOREPO_ROOT": dir
-        }
-    });
-    let planned = Command::new(env!("CARGO_BIN_EXE_nus"))
-        .current_dir(&child)
-        .env_clear()
-        .env("PATH", &dir)
-        .args(["plan", "--strict", "--context-json", &context.to_string()])
-        .arg(&script)
-        .args(["--", "007"])
-        .output()
-        .unwrap();
-    assert!(planned.status.success(), "{planned:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&planned.stdout).unwrap();
-    assert_eq!(report.analysis.kind, nusage::AnalysisKind::Closed);
     // The shared file is also an input when the child runs it.
     let revised = include_str!("mise/status.nu").replace("$mise.vars.channel", "'revised'");
     std::fs::write(script, revised).unwrap();
@@ -2258,26 +1836,6 @@ def main [usage] {
         let out = invoke(cmd, &["select.nu"]);
         assert!(out.status.success(), "{cmd}: {out:?}");
     }
-    let plan = invoke("plan", &["--strict", "select.nu", "--", "a"]);
-    assert_eq!(plan.status.code(), Some(1), "{plan:?}");
-    assert!(
-        stdout(&plan).contains("requires a live provider"),
-        "{plan:?}"
-    );
-    let replay = invoke(
-        "plan",
-        &[
-            "--strict",
-            "--args-json",
-            r#"{"args":{"item":[{"id":"a","title":"saved","attrs":{"rank":1}}]}}"#,
-            "select.nu",
-        ],
-    );
-    assert_eq!(replay.status.code(), Some(1), "{replay:?}");
-    assert!(
-        stdout(&replay).contains("requires a live provider"),
-        "{replay:?}"
-    );
     for file in ["lookup-marker", "search-marker", "handler-marker"] {
         assert!(!dir.join(file).exists(), "{file}");
     }
@@ -3444,7 +3002,7 @@ fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_check
 
     let nus_exe = env!("CARGO_BIN_EXE_nus");
 
-    // 1. Static checks (`nus check`, `nus plan --strict`, LSP prelude analysis) reject provable mismatches.
+    // 1. Static checks (`nus check`, LSP prelude analysis) reject provable mismatches.
     for (file, expected_code) in [
         ("mismatch.nu", "output_type_mismatch"),
         ("bad_int.nu", "output_type_mismatch"),
@@ -3463,25 +3021,6 @@ fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_check
         let chk_err = String::from_utf8_lossy(&chk.stderr);
         assert!(chk_err.contains(expected_code), "{file}: {chk_err}");
 
-        let pln = Command::new(nus_exe)
-            .args(["plan", "--strict"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            !pln.status.success(),
-            "nus plan --strict must reject {file}: {pln:?}"
-        );
-        let rep: serde_json::Value = serde_json::from_slice(&pln.stdout).unwrap();
-        assert!(
-            rep["diagnostics"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d["level"] == "error" && d["code"] == expected_code),
-            "{file}: {rep}"
-        );
-
         let src = std::fs::read_to_string(&path).unwrap();
         let analysis = nusage::check_script(&path, &[])
             .expect_err(&format!("check_script must reject {file}"));
@@ -3489,7 +3028,7 @@ fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_check
         let _ = src;
     }
 
-    // Valid control passes `nus check` and `nus plan --strict`.
+    // Valid control passes `nus check`.
     assert!(
         Command::new(nus_exe)
             .args(["check"])
@@ -3499,16 +3038,6 @@ fn typed_script_outputs_enforced_across_direct_nested_generated_and_static_check
             .status
             .success()
     );
-    assert!(
-        Command::new(nus_exe)
-            .args(["plan", "--strict"])
-            .arg(dir.join("good_int.nu"))
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-
     // 2. Runtime enforcement across direct `^nus`, nested `./script.nu`, and generated modules.
     let direct_mismatch = nus(&dir, "mismatch.nu", &[], None);
     assert!(!direct_mismatch.status.success(), "{direct_mismatch:?}");
@@ -3787,7 +3316,6 @@ let v = if $usage.flags.json {
         ),
     ]);
 
-    let nus_exe = env!("CARGO_BIN_EXE_nus");
     let audit_mod = dir.join("gen_audit.nu");
     std::fs::write(
         &audit_mod,
@@ -3801,24 +3329,7 @@ let v = if $usage.flags.json {
     )
     .unwrap();
 
-    // 1. `--as-record --score 1.5` rejected statically by `nus plan --strict` and at runtime across direct, nested, and generated.
-    let plan_bad = Command::new(nus_exe)
-        .args(["plan", "--strict"])
-        .arg(dir.join("audit.nu"))
-        .args(["--", "--as-record", "--score", "1.5"])
-        .output()
-        .unwrap();
-    assert!(!plan_bad.status.success(), "{plan_bad:?}");
-    let rep: serde_json::Value = serde_json::from_slice(&plan_bad.stdout).unwrap();
-    assert!(
-        rep["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["level"] == "error" && d["code"] == "output_schema_mismatch"),
-        "{rep}"
-    );
-
+    // 1. `--as-record --score 1.5` rejected at runtime across direct, nested, and generated.
     let direct_bad = nus(&dir, "audit.nu", &["--as-record", "--score", "1.5"], None);
     assert!(!direct_bad.status.success(), "{direct_bad:?}");
     assert!(
@@ -3952,17 +3463,7 @@ let v = if $usage.flags.json {
         );
     }
 
-    // 6. Selectable `--json` output in `dual.nu`: `--json --bad` fails across `plan --strict`, direct, nested, generated.
-    assert!(
-        !Command::new(nus_exe)
-            .args(["plan", "--strict"])
-            .arg(dir.join("dual.nu"))
-            .args(["--", "--json", "--bad"])
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    // 6. Selectable `--json` output in `dual.nu`: `--json --bad` fails across direct, nested, generated.
     assert!(
         !nus(&dir, "call_dual.nu", &["--json", "--bad"], None)
             .status
@@ -4235,7 +3736,7 @@ let r = (./pre_dt.nu)
     assert!(null_json.status.success(), "{null_json:?}");
     assert_eq!(stdout(&null_json), "null");
 
-    // 3. `nusage-args` selector is enforced across direct, nested, generated, and `nus plan --strict`.
+    // 3. `nusage-args` selector is enforced across direct, nested and generated.
     let nusage_exe = env!("CARGO_BIN_EXE_nus");
     let na_ok = nus(&dir, "call_nusage_args.nu", &["--machine"], None);
     assert!(na_ok.status.success(), "{na_ok:?}");
@@ -4264,27 +3765,6 @@ let r = (./pre_dt.nu)
         .output()
         .unwrap();
     assert!(!na_gen_bad.status.success(), "{na_gen_bad:?}");
-
-    let na_plan_bad = Command::new(nusage_exe)
-        .args([
-            "plan",
-            "--strict",
-            "--args-json",
-            r#"{"flags":{"machine":true,"bad":true}}"#,
-        ])
-        .arg(dir.join("nusage_args_out.nu"))
-        .output()
-        .unwrap();
-    assert!(!na_plan_bad.status.success(), "{na_plan_bad:?}");
-    let na_rep: serde_json::Value = serde_json::from_slice(&na_plan_bad.stdout).unwrap();
-    assert!(
-        na_rep["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d["code"] == "output_type_mismatch"),
-        "{na_rep}"
-    );
 
     // 4. Pre-encoded typed JSON restores native conversions at runtime (process + in-process) and statically (JSON + JSONL).
     let pre_proc = nus(&dir, "pre_dt.nu", &[], None);
@@ -4762,7 +4242,7 @@ fn unix_socketpair_stdin_is_accepted_as_stream() {
 }
 
 #[test]
-fn bool_value_bare_switch_default_if_provenance_and_external_materialization() {
+fn bool_value_bare_switch_and_external_materialization() {
     // 1. Bare-switch compatibility for generated `bool_value` flag (`--trace`, `--trace=false`, omitted).
     let dir1 = scripts(&[
         (
@@ -4780,37 +4260,7 @@ fn bool_value_bare_switch_default_if_provenance_and_external_materialization() {
     check_pack_call(&dir1, &["--trace=false"], &[], Some(&expected_bool(false)));
     std::fs::remove_dir_all(dir1).unwrap();
 
-    // 2. Replay preserves `default_if` provenance: `--json` alone triggers `default_if` `"pretty"`
-    //    without triggering `requires_if "pretty" "--indent"`, while explicit `"pretty"` still requires `--indent`.
-    let dir2 = scripts(&[(
-        "pack.nu",
-        r#"#!/usr/bin/env nus
-#USAGE flag "--json"
-#USAGE flag "--style <style>" {
-#USAGE     default_if "--json" "pretty"
-#USAGE     requires_if "pretty" "--indent"
-#USAGE }
-#USAGE flag "--indent <n>"
-$usage | to nuon
-"#,
-    )]);
-    let parsed = nusage::parse(&dir2.join("pack.nu"), &["--json".into()]).unwrap();
-    let nusage::Parsed::Record(rec) = parsed else {
-        panic!("expected Parsed::Record for --json alone");
-    };
-    let rec_json = nusage_plugin::value::to_json(&rec).unwrap();
-    assert_eq!(rec_json["flags"]["style"], "pretty");
-    assert!(replay_pack(&dir2, &rec_json).status.success());
-
-    let explicit_pretty = serde_json::json!({
-        "cmd": [],
-        "args": {},
-        "flags": {"json": false, "style": "pretty", "indent": null}
-    });
-    assert!(!replay_pack(&dir2, &explicit_pretty).status.success());
-    std::fs::remove_dir_all(dir2).unwrap();
-
-    // 3. `external: []` is materialized consistently across interpretation, generation, and saved calls.
+    // 2. `external: []` is materialized consistently across interpretation and generation.
     let dir3 = scripts(&[
         (
             "pack.nu",
@@ -4831,16 +4281,6 @@ $usage | to nuon
         "external": []
     });
     check_pack_call(&dir3, &[], &[], Some(&expected_ext));
-    let replay_empty = replay_pack(
-        &dir3,
-        &serde_json::json!({"args": {}, "flags": {"verbose": false}}),
-    );
-    assert!(replay_empty.status.success(), "{replay_empty:?}");
-    let report: nusage_nu::plan::PlanReport = serde_json::from_slice(&replay_empty.stdout).unwrap();
-    assert_eq!(
-        report.call.bound_arguments["external"],
-        serde_json::json!([])
-    );
     std::fs::remove_dir_all(dir3).unwrap();
 }
 

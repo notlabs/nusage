@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
 use nu_protocol::ast::{
@@ -12,8 +13,9 @@ use nu_protocol::ast::{
 use nu_protocol::engine::StateWorkingSet;
 use nu_protocol::{Record, Span, Type, Unit, Value, VarId};
 
-use super::analyze::static_literal_string;
-use super::{ParsedProgram, build_engine, parse_program_with_header};
+use super::{ParsedProgram, static_literal_string};
+#[cfg(test)]
+use super::{build_engine, parse_program_with_header};
 
 /// One statically reachable exit expression from a script's entrypoint.
 #[derive(Debug, Clone)]
@@ -50,7 +52,8 @@ pub enum ResultLiteral {
 /// Parse `parse_source` (typically with line 0 replaced by the `$usage` prelude) and collect statically reachable exit returns of the script's entrypoint.
 ///
 /// Returns an empty list if the script has Nushell parse errors so editors and checkers do not emit spurious output-type diagnostics on syntactically incomplete code.
-pub fn collect_exit_returns(
+#[cfg(test)]
+fn collect_exit_returns(
     parse_source: &str,
     header_source: &str,
     file: Option<&Path>,

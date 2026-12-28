@@ -950,14 +950,12 @@ pub fn script_body(command: &Command, paths: Paths, texts: &Texts) -> Result<Vec
     Writer::new(paths, texts, None, None, &mut host, None, None).body(command)
 }
 
-/// Whether definitions are written to run, check, or for a plan to read.
+/// Whether definitions are written to run or to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purpose {
     Run,
     /// A check resolves Mise templates and task types when no explicit context is supplied, but never executes `mount` commands and surfaces findings from nested scripts.
     Check,
-    /// A plan lists what a called script requires. It has no use for the check that the script has it.
-    Plan,
 }
 
 /// What the definitions are written with: the scripts the definition being written sits inside, outermost first, and the names each of them defines around it.
@@ -1025,10 +1023,7 @@ impl<'a> Writer<'a> {
             self.needs_mise_output = true;
         }
         let mut body = Vec::new();
-        let steps = match self.purpose {
-            Purpose::Run | Purpose::Check => crate::trace::step_definitions(&source),
-            Purpose::Plan => crate::trace::step_outline(&source),
-        };
+        let steps = crate::trace::step_definitions(&source);
         body.extend(steps.map(|steps| Stmt::Pipeline(vec![Expr::Raw(steps)])));
         let wants_modules = self
             .modules

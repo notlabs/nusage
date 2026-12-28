@@ -31,13 +31,11 @@ An [Effect Schema decoder that supplies a missing key][] loses the same informat
 
 ## What to save
 
-`nus plan --args-json` takes a saved record.
-It can check anything that depends on the value alone.
-In [another version of pack][] the format must be `tar` or `zip`, so a record with `bad` is rejected.
-For the group above it accepts `{format: tar, zip: true}`, because the record can't show whether anyone chose `tar`.
+The record that the handler gets is not enough to repeat the call.
+For the group above it is `{format: tar, zip: true}`, which can't show whether anyone chose `tar`.
 Guessing from today's environment, or passing every field as a flag, would invent an answer.
 
-An editor needs more than that, so `nus explain` returns a draft.
+So `nus explain` returns a draft.
 [`draft.fields`][] lists only what the caller supplied.
 For `pack --zip` that is `--zip`, even though the editor displays `tar`.
 Someone who left the default alone gets tomorrow's default, and someone who typed `--format tar` keeps `tar`.
@@ -47,5 +45,4 @@ The draft and the record are two [[representations]] of one call, each with its 
 
 [pack test]: ../../../../crates/nusage/tests/interpret.rs "groups_distinguish_supplied_values_from_defaults_before_binding"
 [Effect Schema decoder that supplies a missing key]: https://github.com/Effect-TS/effect/blob/main/packages/effect/SCHEMA.md#decoding-defaults
-[another version of pack]: ../../../../crates/nusage/tests/interpret.rs "variadic_choices_match_usage_for_argv_and_bound_records"
 [`draft.fields`]: ../../../../crates/nusage/tests/draft_conformance.rs "saved_task_aliases_keep_scope_without_freezing_defaults_as_inputs"

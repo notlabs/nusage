@@ -9,8 +9,8 @@ mod calls;
 mod check;
 mod entry;
 mod literal;
-pub mod plan;
 mod printer;
+pub mod static_check;
 mod syntax;
 
 pub use calls::{ScriptCall, Word, script_calls, script_calls_with_lib_dirs};

@@ -9,7 +9,6 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-nu-json.workspace = true
 nuon.workspace = true
 nu-protocol.workspace = true
 genco.workspace = true
@@ -25,8 +24,6 @@ nu-cmd-plugin.workspace = true
 nu-plugin-engine.workspace = true
 nusage-spec.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-toml.workspace = true
 
 [lints]
 workspace = true

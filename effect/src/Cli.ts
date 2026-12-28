@@ -6,7 +6,7 @@ import * as Reports from "./reports/index.ts"
 export interface ModelArgs {
   /** A script, directory of scripts, `.kdl` spec file or active Mise task name */
   readonly source: string
-  /** JSON file with authoritative task info or host facts, as for plan */
+  /** JSON file with authoritative task info or host facts */
   readonly context?: string | undefined
   /** Inline equivalent of --context */
   readonly context_json?: string | undefined
@@ -82,70 +82,11 @@ export const explain: Command<ExplainArgs, Reports.ExplainReport.ExplainReport> 
   schemaVersion: Reports.ExplainReport.schemaVersion
 }
 
-/** What `nus plan` takes. */
-export interface PlanArgs {
-  /** The script file path, or an active colon-scoped mise task name (e.g. `nusage:mise:capture`) */
-  readonly script: string
-  /** Concrete arguments to bind against the script's `#USAGE` header (or Mise task spec) */
-  readonly args?: ReadonlyArray<string> | undefined
-  /** Saved JSON draft, as emitted by explain */
-  readonly draft?: string | undefined
-  /** Inline draft with ordered explicit fields */
-  readonly draft_json?: string | undefined
-  /** JSON file with authoritative host facts, task info or Mise template fields */
-  readonly context?: string | undefined
-  /** Inline equivalent of --context. Only task execution fields are accepted inside env. */
-  readonly context_json?: string | undefined
-  /** Take the script as a public Mise task name, whatever file shares it */
-  readonly mise?: boolean | undefined
-  /** Additional `.usage.kdl` effect/requirement/error catalog files to load */
-  readonly spec?: ReadonlyArray<string> | undefined
-  /** Additional declared tool names on top of host/workspace mise `[tools]` */
-  readonly tool?: ReadonlyArray<string> | undefined
-  /** Count the variable of `KEY=VALUE` as supplied */
-  readonly var?: ReadonlyArray<string> | undefined
-  /** Host-provided capability name (discharges matching `nusage-require` without erasing `nusage-effect`) */
-  readonly capability?: ReadonlyArray<string> | undefined
-  /** Validate saved script bindings (`cmd`, `args`, `flags`) or bind ordinary Nu parameters. Omitted script fields use declared defaults without consulting the environment. */
-  readonly args_json?: string | undefined
-  /** Explicit JSON value supplied on pipeline input (`$in`); omitted means absent input, whereas `null` is a present finite `null` value */
-  readonly input_json?: string | undefined
-  /** Explicit workspace root directory (auto-discovered when absent) */
-  readonly workspace?: string | undefined
-  /** Exit non-zero if analysis is unsupported, effects are unknown, or any error diagnostic or undeclared tool is found */
-  readonly strict?: boolean | undefined
-}
-
-/** Show what a script does and what it needs, without running it */
-export const plan: Command<PlanArgs, Reports.PlanReport.PlanReport> = {
-  name: "plan",
-  selects: [],
-  flags: {
-    draft: "--draft",
-    draft_json: "--draft-json",
-    context: "--context",
-    context_json: "--context-json",
-    mise: "--mise",
-    spec: "--spec",
-    tool: "--tool",
-    var: "--var",
-    capability: "--capability",
-    args_json: "--args-json",
-    input_json: "--input-json",
-    workspace: "--workspace",
-    strict: "--strict"
-  },
-  positionals: ["script"],
-  rest: "args",
-  report: Reports.PlanReport.PlanReport,
-  schemaVersion: Reports.PlanReport.schemaVersion
-}
-
 /** What `nus inspect` takes. */
 export interface InspectArgs {
   /** The script whose shebang names `nus` */
   readonly script: string
-  /** JSON file with authoritative host facts, as for plan */
+  /** JSON file with authoritative host facts */
   readonly context?: string | undefined
   /** Inline equivalent of --context */
   readonly context_json?: string | undefined

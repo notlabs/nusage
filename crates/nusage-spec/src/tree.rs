@@ -292,7 +292,7 @@ pub fn assemble_with_context(
     assemble_from(source, &[], &Texts::new(), context)
 }
 
-/// [`assemble_with`], for a spec file that describes a service rather than a binary: the HTTP mapping at `http`, `<name>.http.kdl` as `openapi-usage` writes it beside the spec, says what each command's call sends.
+/// [`assemble_with`], for a spec file that describes a service rather than a binary: the HTTP mapping at `http`, `<name>.http.kdl` as `nus extract openapi` writes it beside the spec, says what each command's call sends.
 /// See [`crate::http`].
 pub fn assemble_http(
     source: &Path,

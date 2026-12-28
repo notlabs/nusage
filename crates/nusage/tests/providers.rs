@@ -38,16 +38,10 @@ fn declaration(dir: &Path, path: &[&str]) -> nusage_model::Command {
         .unwrap()
 }
 
-fn preview_argv(dir: &Path, script: &str, args: &[&str], pending: bool) -> Value {
+/// The binding that `nus explain` reports, which is null while a provider still has to be asked.
+fn preview(dir: &Path, script: &str, args: &[&str], pending: bool) -> Value {
     let explain = nus(dir, &[&["explain", script, "--"][..], args].concat());
     let report: Value = serde_json::from_str(&success(explain)).unwrap();
-    let plan = nus(
-        dir,
-        &[&["plan", "--strict", script, "--"][..], args].concat(),
-    );
-    assert_eq!(plan.status.success(), !pending, "{plan:?}");
-    let plan: nusage_nu::plan::PlanReport = serde_json::from_slice(&plan.stdout).unwrap();
-    let bound = Value::Object(plan.call.bound_arguments);
     if pending {
         assert_eq!(report["valid"], Value::Null, "{report}");
         assert_eq!(report["diagnostics"][0]["code"], "dynamic_choices");
@@ -59,46 +53,11 @@ fn preview_argv(dir: &Path, script: &str, args: &[&str], pending: bool) -> Value
                 .unwrap()
                 .contains("flags.target")
         );
-        assert!(
-            plan.analysis
-                .unsupported_reasons
-                .iter()
-                .any(|r| r.contains("dynamic choices") && r.contains("flags.target"))
-        );
     } else {
         assert_eq!(report["valid"], true, "{report}");
         assert_eq!(report["pending"], json!([]));
-        assert_eq!(report["usage"]["cmd"], bound["cmd"]);
-        assert_eq!(report["usage"]["args"], bound["args"]);
-        assert_eq!(report["usage"]["flags"]["target"], bound["flags"]["target"]);
     }
-    bound
-}
-
-fn replay(dir: &Path, script: &str, bound: &Value, pending: bool) {
-    let replay = nus(
-        dir,
-        &[
-            "plan",
-            "--strict",
-            "--args-json",
-            &bound.to_string(),
-            script,
-        ],
-    );
-    assert_eq!(replay.status.success(), !pending, "{replay:?}");
-    if pending {
-        assert!(
-            String::from_utf8_lossy(&replay.stdout).contains("dynamic choices"),
-            "{replay:?}"
-        );
-    }
-}
-
-fn preview(dir: &Path, script: &str, args: &[&str], pending: bool) -> Value {
-    let bound = preview_argv(dir, script, args, pending);
-    replay(dir, script, &bound, pending);
-    bound
+    report["usage"].clone()
 }
 
 const FLAG: &str = r#"#USAGE flag "--target <target>" { choices run="echo dev | tee checked" }"#;
@@ -111,8 +70,7 @@ fn check_flag(dir: &Path, script: &str, before: &[&str], after: &[&str]) {
     let omitted = preview(dir, script, &path, false);
     assert_eq!(omitted["cmd"], json!(path));
     assert!(omitted["flags"]["target"].is_null());
-    let expected = json!({"cmd":path,"args":{},"flags":{"target":"outside"}});
-    assert_eq!(preview(dir, script, &invalid, true), expected);
+    preview(dir, script, &invalid, true);
     let checked = dir.join("checked");
     let handled = dir.join("handled");
     assert!(!checked.exists() && !handled.exists());
@@ -182,11 +140,9 @@ fn earlier_values_can_require_a_validator_even_if_the_final_value_is_static() {
         format!("#!/usr/bin/env nus\n{flag}\n{BODY}"),
     )
     .unwrap();
-    let local = preview(&dir, "tool.nu", &["--target", "local"], false);
+    preview(&dir, "tool.nu", &["--target", "local"], false);
     let args = ["--target", "outside", "--target=local"];
-    let bound = preview_argv(&dir, "tool.nu", &args, true);
-    assert_eq!(bound, local);
-    replay(&dir, "tool.nu", &bound, false);
+    preview(&dir, "tool.nu", &args, true);
     assert!(!dir.join("checked").exists());
     let out = nus(&dir, &[&["tool.nu"][..], &args].concat());
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -297,8 +253,7 @@ fn a_positional_and_flag_can_share_a_name_without_sharing_a_provider() {
     ));
     assert_eq!(both.flags[0].completer, Some(Completer::Spec));
     let args = ["both", "outside", "--target", "outside"];
-    let bound = preview(&dir, "mod.nu", &args, true);
-    assert_eq!(bound["args"]["target"], "outside");
+    preview(&dir, "mod.nu", &args, true);
     assert!(!dir.join("checked").exists());
     let out = nus(&dir, &[&["mod.nu"][..], &args].concat());
     assert_eq!(out.status.code(), Some(2), "{out:?}");

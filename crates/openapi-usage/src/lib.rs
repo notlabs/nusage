@@ -2,7 +2,7 @@
 //!
 //! Each operation is a command: path parameters become positionals, query and header parameters become flags, and JSON or binary responses become typed outputs. [`transform`] and [`transform_with_base`] write the canonical spec, the [HTTP mapping](Transformed::http), optional [capability/effect overlay](Transformed::overlay), and optional [error overlay](Transformed::errors_overlay).
 //!
-//! OpenAPI 3.0 and 3.1 are read from a JSON value (or YAML via the `openapi-usage` CLI), supporting RFC 6901 JSON Pointer escapes, sub-pointers, `#/$defs`, chained `$ref`s, OpenAPI 3.1 `PathItem` `$ref`s, relative external file `$ref`s, and `discriminator.mapping`.
+//! OpenAPI 3.0 and 3.1 are read from a JSON value or YAML, supporting RFC 6901 JSON Pointer escapes, sub-pointers, `#/$defs`, chained `$ref`s, OpenAPI 3.1 `PathItem` `$ref`s, relative external file `$ref`s, and `discriminator.mapping`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use usage_rs::{Args, Run};
 
-/// CLI arguments shared by `openapi-usage` and `nus extract openapi`.
+/// The arguments of `nus extract openapi`.
 ///
 /// Write an OpenAPI document as a usage spec, with the HTTP mapping beside it.
 /// Each operation is a command: path parameters become positionals, query/header parameters become flags, and JSON/binary responses become typed outputs.

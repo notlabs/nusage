@@ -225,7 +225,7 @@ impl Draft {
         Self::checked_words(report)
     }
 
-    /// Only the checked words cross into planning or live execution.
+    /// Only the checked words cross into live execution.
     fn checked_words(report: ExplainReport) -> Result<Vec<String>, String> {
         if report.valid == Some(false) || !report.fallbacks_applied || report.builtin.is_some() {
             let diagnostics = serde_json::to_string(&report.diagnostics).unwrap_or_default();

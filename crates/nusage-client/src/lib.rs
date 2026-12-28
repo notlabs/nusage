@@ -1,4 +1,4 @@
-//! Protocol-client runtime shared by `nus` CLI commands, `nu_plugin_nus`, `nus bridge`, and live schema extractors (`mcp-usage`, `proto-usage`).
+//! Protocol-client runtime shared by `nus` CLI commands, `nu_plugin_nus`, `nus bridge`, and live schema extractors.
 //!
 //! Stateful stdio/WebSocket targets (MCP stdio, WebMCP over CDP, JSON-RPC/ACP/CDP stdio/WS, WebSocket) are routed through self-expiring [`bridge`] daemons.
 //! A bridge that is already running gets requests directly, and Pitchfork ([`pitchfork`]) starts the others whenever its supervisor is running — so shells, subshells, `usage complete-word` / `mount`, `mise` tasks, and agents all share one supervised session with `pitchfork list`/`logs`/`stop` and clean idle expiration.

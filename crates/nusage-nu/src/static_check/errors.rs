@@ -21,9 +21,8 @@ use nusage_spec::errors::{
     CommandErrors, effective_errors, parse_attr_tag, parse_catalog_kdl, parse_script_header_errors,
 };
 
-use super::analyze::static_literal_string;
-use super::catalog::EffectCatalog;
-use super::{Fix, Matched, ParsedProgram, PlanDiagnostic};
+use super::catalog::ErrorCatalog;
+use super::{CheckDiagnostic, Fix, Matched, ParsedProgram, static_literal_string};
 #[cfg(test)]
 use super::{build_engine, parse_program_with_header};
 
@@ -90,7 +89,7 @@ enum TagCheck {
 
 struct ErrorChecker<'a> {
     prog: &'a ParsedProgram<'a>,
-    catalog: &'a EffectCatalog,
+    catalog: &'a ErrorCatalog,
     /// Bytes in the script as written, without the prelude that stands in for its first line.
     script_len: usize,
     /// Active declared error tags for the handler currently being checked.
@@ -100,15 +99,15 @@ struct ErrorChecker<'a> {
     do_return_stack: Vec<Option<ResultInfo>>,
     /// Active helper `def`s being checked with a piped `Result` (cycle guard).
     checking_helpers: HashSet<DeclId>,
-    diagnostics: Vec<PlanDiagnostic>,
+    diagnostics: Vec<CheckDiagnostic>,
 }
 
 pub(crate) fn check_program_errors_with_header(
     prog: &ParsedProgram<'_>,
     header_source: &str,
-    catalog: &EffectCatalog,
+    catalog: &ErrorCatalog,
     script_file: Option<&Path>,
-) -> Vec<PlanDiagnostic> {
+) -> Vec<CheckDiagnostic> {
     let path = script_file.unwrap_or_else(|| Path::new("<script>"));
     let (root_errors, handler_errors) = load_header_command_errors(header_source, path);
 
@@ -248,8 +247,8 @@ fn check_script_errors(
     source: &str,
     file: Option<&Path>,
     nu_lib_dirs: &[PathBuf],
-    catalog: &EffectCatalog,
-) -> Vec<PlanDiagnostic> {
+    catalog: &ErrorCatalog,
+) -> Vec<CheckDiagnostic> {
     check_script_errors_with_header(source, source, file, nu_lib_dirs, catalog)
 }
 
@@ -260,8 +259,8 @@ fn check_script_errors_with_header(
     header_source: &str,
     file: Option<&Path>,
     nu_lib_dirs: &[PathBuf],
-    catalog: &EffectCatalog,
-) -> Vec<PlanDiagnostic> {
+    catalog: &ErrorCatalog,
+) -> Vec<CheckDiagnostic> {
     let engine = build_engine(file, nu_lib_dirs);
     let program = parse_program_with_header(&engine, parse_source, header_source, file);
     check_program_errors_with_header(&program, header_source, catalog, file)
@@ -1207,7 +1206,7 @@ impl ErrorChecker<'_> {
             if let Some(rv) = piped {
                 let tags = format_tags(&rv.tags);
                 scope.mark_source_vars_consumed(&rv);
-                self.diagnostics.push(PlanDiagnostic {
+                self.diagnostics.push(CheckDiagnostic {
                     level: "error".into(),
                     code: "unhandled_expected_error".into(),
                     message: format!(
@@ -1262,7 +1261,7 @@ impl ErrorChecker<'_> {
             return;
         }
         let tags = format_tags(&rv.tags);
-        self.diagnostics.push(PlanDiagnostic {
+        self.diagnostics.push(CheckDiagnostic {
             level: "error".into(),
             code: "unhandled_expected_error".into(),
             message: format!(
@@ -1279,7 +1278,7 @@ impl ErrorChecker<'_> {
             return;
         }
         let tags = format_tags(&rv.tags);
-        self.diagnostics.push(PlanDiagnostic {
+        self.diagnostics.push(CheckDiagnostic {
             level: "error".into(),
             code: "unhandled_expected_error".into(),
             message: format!(
@@ -1300,7 +1299,7 @@ impl ErrorChecker<'_> {
         if let Some(rv) = piped {
             let tags = format_tags(&rv.tags);
             scope.mark_source_vars_consumed(&rv);
-            self.diagnostics.push(PlanDiagnostic {
+            self.diagnostics.push(CheckDiagnostic {
                 level: "error".into(),
                 code: "unhandled_expected_error".into(),
                 message: format!(
@@ -1368,7 +1367,7 @@ impl ErrorChecker<'_> {
                 if let Some(rv) = tail {
                     let tags = format_tags(&rv.tags);
                     inner.mark_source_vars_consumed(&rv);
-                    self.diagnostics.push(PlanDiagnostic {
+                    self.diagnostics.push(CheckDiagnostic {
                         level: "error".into(),
                         code: "unhandled_expected_error".into(),
                         message: format!(
@@ -1669,7 +1668,7 @@ impl ErrorChecker<'_> {
                         }
                         ReturnPolicy::DetachedClosure => {
                             let tags = format_tags(&rv.tags);
-                            self.diagnostics.push(PlanDiagnostic {
+                            self.diagnostics.push(CheckDiagnostic {
                                 level: "error".into(),
                                 code: "unhandled_expected_error".into(),
                                 message: format!(
@@ -1786,7 +1785,7 @@ impl ErrorChecker<'_> {
                         } else {
                             "missing `else` branch"
                         };
-                        self.diagnostics.push(PlanDiagnostic {
+                        self.diagnostics.push(CheckDiagnostic {
                             level: "error".into(),
                             code: "non_exhaustive_result_match".into(),
                             message: format!(
@@ -2043,7 +2042,7 @@ impl ErrorChecker<'_> {
             } else {
                 let tags = format_tags(&rv.tags);
                 scope.mark_source_vars_consumed(&rv);
-                self.diagnostics.push(PlanDiagnostic {
+                self.diagnostics.push(CheckDiagnostic {
                     level: "error".into(),
                     code: "unhandled_expected_error".into(),
                     message: format!(
@@ -2485,7 +2484,7 @@ impl ErrorChecker<'_> {
                 Scrutinee::ResultTag { .. } => "Ok, Err".to_string(),
                 _ => format_tags(declared_tags),
             };
-            self.diagnostics.push(PlanDiagnostic {
+            self.diagnostics.push(CheckDiagnostic {
                 level: "warn".into(),
                 code: "unknown_error_variant".into(),
                 message: format!(
@@ -2515,7 +2514,7 @@ impl ErrorChecker<'_> {
                 Scrutinee::ErrRecord(_) => ("error", Matched::Error),
                 Scrutinee::ErrTag(_) => ("error", Matched::ErrorTag),
             };
-            self.diagnostics.push(PlanDiagnostic {
+            self.diagnostics.push(CheckDiagnostic {
                 level: "error".into(),
                 code: "non_exhaustive_result_match".into(),
                 message: format!(
@@ -2573,7 +2572,7 @@ impl ErrorChecker<'_> {
             return None;
         }
 
-        // 3. Fallback to `EffectCatalog` `.usage.kdl` / shadow error declarations for wrapper calls.
+        // 3. Fallback to `ErrorCatalog` `.usage.kdl` / shadow error declarations for wrapper calls.
         let words: Vec<&str> = name.split_whitespace().collect();
         if let Some((&bin, subwords)) = words.split_first() {
             let mut arg_strings: Vec<String> = subwords.iter().map(|s| (*s).to_string()).collect();
@@ -3037,7 +3036,7 @@ impl ErrorChecker<'_> {
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
-            self.diagnostics.push(PlanDiagnostic {
+            self.diagnostics.push(CheckDiagnostic {
                 level: "error".into(),
                 code: "undeclared_propagated_error".into(),
                 message: format!(
@@ -3061,7 +3060,7 @@ impl ErrorChecker<'_> {
 
     fn push_unconsumed(&mut self, rv: &ResultVar) {
         let tags = format_tags(&rv.info.tags);
-        self.diagnostics.push(PlanDiagnostic {
+        self.diagnostics.push(CheckDiagnostic {
             level: "error".into(),
             code: "unhandled_expected_error".into(),
             message: format!(
@@ -3346,8 +3345,8 @@ fn format_tags(tags: &BTreeSet<String>) -> String {
 mod tests {
     use super::*;
 
-    fn catalog_with_tool() -> EffectCatalog {
-        let mut cat = EffectCatalog::with_defaults();
+    fn catalog_with_tool() -> ErrorCatalog {
+        let mut cat = ErrorCatalog::default();
         cat.insert_errors(&["tool", "check"], &["ValidationFailed", "NotFound"]);
         cat
     }
@@ -3495,7 +3494,7 @@ match (tool check) {
         )
         .unwrap();
         let caller = dir.join("caller.nu");
-        let cat = EffectCatalog::with_defaults();
+        let cat = ErrorCatalog::default();
 
         for bad_src in [
             "match (./callee.nu) {\n  {_tag: \"Ok\", value: $v} => $v\n}\n",

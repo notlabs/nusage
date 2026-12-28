@@ -93,13 +93,8 @@ Use the CLI for rules that need the original invocation.
 Generation reports unsupported conditional relationships, per-occurrence bounds on nested lists, `validate` expressions and strict shell-backed `choices run=`.
 Sibling Nu completion providers remain completions.
 
-`nus plan --args-json` accepts a saved record and checks its command, fields, types, required values and static choices.
-Omitted fields use unconditional defaults without consulting the environment.
-Supply the effective value for a field with a conditional default.
-The record carries effective values only.
-It cannot establish which flags were supplied or how many times they occurred.
-Use `nus plan script.nu -- ...` to have Usage check the original arguments.
-Planning does not execute `choices run=`.
+Use `nus explain script.nu -- ...` to have Usage check the original arguments.
+It does not execute `choices run=`.
 
 ### Errors and requirements
 
@@ -159,11 +154,8 @@ A script can't show the secrets that a task gets in `mise.toml`.
 `nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
-`nus plan` lists the effects and requirements of a script and the scripts it calls, without running anything.
-It covers every call, so what only one branch does or needs is listed too, whatever the arguments are.
-Pass `--capability env:CATALOG_TOKEN` to mark one as supplied.
-The plan of a Mise task, as in `nus plan --mise deploy`, counts the secrets Mise grants it as supplied.
-The plan of the same script as a file doesn't.
+`nus model` and `nus explain` show the effects and requirements that a script declares, without running it.
+They don't include those of the scripts it calls.
 
 ### Inspect an invocation
 
@@ -203,7 +195,7 @@ A command's `json_output` describes what it prints as JSON, with the flags that 
 A duration is an integer of nanoseconds and a file size one of bytes, each marked with `x-nu`. A date is an RFC 3339 string.
 The [Effect client](effect/README.md) is generated from these.
 
-The `model`, `explain`, `plan`, `inspect` and `observe` reports carry a `schema_version`, which changes when a reader of the last version could misread the next.
+The `model`, `explain`, `inspect` and `observe` reports carry a `schema_version`, which changes when a reader of the last version could misread the next.
 
 A command's `usage.groups` includes inherited groups.
 Hidden flags remain in `usage.hidden_flags`.
@@ -214,7 +206,6 @@ Generated commands that need `$mise` call `nus mise-context` on PATH once per ex
 Nested scripts share that binding.
 The [Mise fixture](crates/nusage/tests/mise/mise.toml) shows the required exports.
 Task values stay out of generated files.
-Without a task context, `nus plan` lists `task-context` in `still_requires` for a script that reads `$mise`.
 
 A script's spec is its `#USAGE` header, or the hidden `.<filename>.usage.kdl` beside it when present.
 `include` paths resolve against that file, and `mount` adds the spec its command prints.
@@ -227,7 +218,7 @@ It takes a `--context` file, or `--context-json`, as `nus model` does.
 ### Edit and resume a draft
 
 Start with raw arguments or pass an ordered list of explicit fields to `nus explain`.
-This example corrects a bad integer, saves the new branch and inspects its plan.
+This example corrects a bad integer and saves the new branch.
 
 ```nu
 let script = "crates/nusage/fixtures/minimal/script.nu"
@@ -237,7 +228,7 @@ $preview.diagnostics | select code path tokens value expected
 let edit = ($preview.draft | update fields.1.value "2" | to json -r)
 let branch = (nus explain --context-json $context --draft-json $edit $script | from json)
 $branch.draft | to json -r | save draft.json
-nus plan --context-json $context --draft draft.json $script | from json | get call.bound_arguments
+nus explain --context-json $context --draft draft.json $script | from json | get usage
 ```
 
 For a new draft, supply `{"command":[],"fields":[{"path":["args","name"],"value":"Ada"}]}`.
@@ -362,11 +353,10 @@ There is no `with-span` in those either. A first line `#!/usr/bin/env nus` gives
 
 ### Provider resolution
 
-For scripts, `check`, `inspect`, `model`, `prelude`, `parse`, `explain`, `plan` and editor requests use local declarations and explicitly supplied facts.
+For scripts, `check`, `inspect`, `model`, `prelude`, `parse`, `explain` and editor requests use local declarations and explicitly supplied facts.
 `model` lists missing facts in `unresolved` with the owning command and source.
 A check of the whole tree reports incomplete branches.
-Parsing or planning a local command works even when a sibling needs a Mise template.
-`plan --strict` reports unsupported work when a supplied value needs live task conversion or dynamic choice validation.
+Parsing a local command works even when a sibling needs a Mise template.
 
 Pass `--context-json` with `templates`, `task_types` or `mount_outputs` to supply those facts.
 For example, `nus explain --context-json '{"mount_outputs":{"list-tasks":"cmd build"}}' tool.nu -- build` supplies the output of `mount run="list-tasks"`.
@@ -383,7 +373,7 @@ Searching can return a partial page. Only lookup establishes membership.
 
 ### Mise tasks
 
-`nus model`, `nus explain` and `nus plan` accept public task names and aliases.
+`nus model` and `nus explain` accept public task names and aliases.
 They query Mise for live task metadata. Pass `--context task.json` with saved `mise tasks info -J` output for offline inspection.
 Supply `task_types` and `mount_outputs` in an explicit context alongside `task` when needed.
 A file or directory of the same name comes first, unless the command has `--mise`.
@@ -394,7 +384,7 @@ For a catalog declaring a selectable YAML output, use `mise run catalog | where 
 The wrapper respects explicit formats, asks Usage to check any added selector and lets Mise run the graph once.
 Untyped tasks, text outputs, paths of scripts and multi-task invocations pass through. Use `^mise run` for raw output.
 Like Mise itself, `mise run` trusts the project it runs a task of, except in paranoid mode.
-Commands that run no task, such as `nus check` and `nus plan`, don't, unless `MISE_YES=1` tells Mise to.
+Commands that run no task, such as `nus check` and `nus explain`, don't, unless `MISE_YES=1` tells Mise to.
 
 When Mise can't say what a task declares, for example because there is no such task, `mise run` prints a line about it to stderr and returns text.
 The task runs as it does in plain Mise, whose errors and questions come through.
@@ -574,7 +564,6 @@ Every day `.github/workflows/packages.yml` packs each for the newest release of 
 - `nus extract proto <descriptor.binpb|--url ...> -o <dir>` writes `.usage.kdl`, `.grpc.kdl`, `descriptors.binpb`, overlay and schemas from a `FileDescriptorSet` or live gRPC Server Reflection.
 
 Pass the extracted `.usage.kdl` and sidecar to `nus generate <name>.usage.kdl --protocol <name>.<ext>.kdl --out <name>.nu` to build the typed Nushell wrapper module.
-Standalone `openapi-usage`, `graphql-usage`, `openrpc-usage`, `mcp-usage` and `proto-usage` binaries remain available as thin wrappers over the same library entrypoints.
 
 ### Generated HTTP clients
 
@@ -605,7 +594,6 @@ When several schemes use the same header, the first available credential in the 
 With the HTTP mapping, `nus generate` and `nus explain` read requirements from the sibling overlay unless you supply overlays of your own.
 The mapping says how to send a login and the overlay says whether it is required.
 For example, `nus explain --http pets.http.kdl pets.usage.kdl -- list` shows the login and any required variables.
-For a script that calls the client, `nus plan --spec pets.usage.kdl script.nu` reads the mapping and requirements beside the spec.
 
 The time limit runs from connecting to the last byte of the answer.
 It is a Nushell duration such as `2min`, or a number of seconds.
@@ -730,7 +718,7 @@ A task that runs the built `nus` has `//:build` in its `depends`.
 
 `//crates:check` runs the tests, Clippy and documentation checks of the whole Cargo workspace, each as one Cargo run, and holds `nus` to the fixtures.
 For one crate, filter the tests of that run: `mise run //crates:test -E "package(nusage-spec)"`.
-The integration tests of `nusage` are one program with a module for each file, declared in `tests/main.rs`: `mise run //crates:test -E "binary(integration) & test(plan::)"` runs those of `tests/plan.rs`.
+The integration tests of `nusage` are one program with a module for each file, declared in `tests/main.rs`: `mise run //crates:test -E "binary(integration) & test(route::)"` runs those of `tests/route.rs`.
 Test runs of all checkouts wait for each other, and one asks for every core unless it says otherwise: add `-j 4` to a run of a few tests.
 `mise run //...:check` checks every project; `//:build` installs the distributed binaries.
 

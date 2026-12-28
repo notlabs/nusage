@@ -696,7 +696,7 @@ fn binding(
     let value = nusage_plugin::value::to_json(&record).map_err(|e| e.to_string())?;
     if let Some(fields) = value.as_object() {
         // The trace adds argv checks even when the binding is incomplete.
-        *pending = crate::route::pending(command, fields, Some(&[]));
+        *pending = crate::route::pending(command, fields);
     }
     Ok(value)
 }
@@ -726,7 +726,7 @@ fn binding_task(
         obj.insert("cmd".to_string(), Value::Array(full_cmd));
     }
     if let Some(fields) = value.as_object() {
-        *pending = crate::route::pending(command, fields, Some(&[]));
+        *pending = crate::route::pending(command, fields);
     }
     Ok(value)
 }
