@@ -395,7 +395,7 @@ pub fn parse_context_json(raw: &str) -> Result<MiseContext, String> {
     Ok(ctx)
 }
 
-/// Analyze and partially evaluate a Nushell script path (or an active colon-scoped Mise task name).
+/// Analyze a Nushell script path (or an active colon-scoped Mise task name).
 pub fn plan(target: &Path, options: &PlanOptions) -> Result<PlanReport, Diagnostic> {
     plan_with_draft(target, options, None)
 }
@@ -806,18 +806,26 @@ pub(crate) fn plan_with_draft_in(
             }
         }
     } else {
-        if let Some(script) = &script_opt
-            && !cli_args.is_empty()
-            && crate::calls::is_standalone(script, &source, &Texts::new())
-            && nusage_spec::declares_usage(script, &source, &Texts::new())
-        {
-            external_unsupported.push(
-                "the arguments can select a command, but a plan only reads them for a script with a `nus` shebang"
-                    .into(),
-            );
-        }
         empty_usage_bindings()
     };
+    if let Some(script) = &script_opt
+        && !is_script
+        && (!cli_args.is_empty() || options.args_json.is_some())
+        && crate::calls::is_standalone(script, &source, &Texts::new())
+        && nusage_spec::declares_usage(script, &source, &Texts::new())
+        // A declaration that can't be read could have commands.
+        && !nusage_spec::declare_script(
+            script,
+            &Texts::new(),
+            route_spec_ctx.as_ref().unwrap_or(&nusage_spec::SpecContext::default()),
+        )
+        .is_ok_and(|read| read.unresolved.is_empty() && read.spec.cmd.subcommands.is_empty())
+    {
+        external_unsupported.push(
+            "the arguments can select a command, but a plan only reads them for a script with a `nus` shebang"
+                .into(),
+        );
+    }
 
     // A reified invocation already has a canonical command path. Look up that
     // exact body in the script tree, without reconstructing argv or treating

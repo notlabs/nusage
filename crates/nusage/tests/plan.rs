@@ -781,6 +781,55 @@ fn a_plan_does_not_know_the_values_of_nu() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Such a script runs with `nus`, but its plan covers the script without the command that the arguments select.
+#[test]
+fn a_command_of_a_script_without_a_shebang_is_not_in_its_plan() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-commands-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let script = dir.join("script.nu");
+    let kind = |declared: &str, args: &[&str], json: Option<serde_json::Value>| {
+        std::fs::write(&script, format!("{declared}\nprint ok\n")).unwrap();
+        let options = PlanOptions {
+            cli_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            args_json: json.and_then(|json| json.as_object().cloned()),
+            ..Default::default()
+        };
+        plan(&script, &options).unwrap().analysis.kind
+    };
+    let commands = "#USAGE cmd \"show\" help=\"Show it\"";
+    let bound = || Some(json!({"cmd": ["show"], "args": {}, "flags": {}}));
+    assert_eq!(kind(commands, &["show"], None), AnalysisKind::Unsupported);
+    assert_eq!(kind(commands, &[], bound()), AnalysisKind::Unsupported);
+    assert_eq!(kind(commands, &[], None), AnalysisKind::Closed);
+    let flag = "#USAGE flag \"--loud\" help=\"Say more\"";
+    assert_eq!(kind(flag, &["--loud"], None), AnalysisKind::Closed);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The input of a script goes on to the script that it calls first.
+#[test]
+fn a_plan_needs_the_input_that_a_called_script_reads() {
+    let dir = std::env::temp_dir().join(format!("nusage-plan-input-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("reads.nu"),
+        "#!/usr/bin/env nus\n$in | str length\n",
+    )
+    .unwrap();
+    let script = dir.join("script.nu");
+    for (body, kind) in [
+        ("./reads.nu", AnalysisKind::Open),
+        ("def main [] { ./reads.nu }", AnalysisKind::Open),
+        ("'text' | ./reads.nu", AnalysisKind::Closed),
+        ("let n = 1\n./reads.nu", AnalysisKind::Closed),
+    ] {
+        std::fs::write(&script, format!("#!/usr/bin/env nus\n{body}\n")).unwrap();
+        let report = plan(&script, &PlanOptions::default()).unwrap();
+        assert_eq!(report.analysis.kind, kind, "{body}: {:?}", report.analysis);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nushell reads on after an error, so the commands it found aren't what the script does.
 #[test]
 fn a_script_that_does_not_parse_is_an_error() {
