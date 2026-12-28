@@ -286,7 +286,7 @@ fn openapi_194_anonymous_access_is_independent_of_order() {
         doc["security"] = security;
         let out = transform(&doc, &Options::default()).unwrap();
         assert!(out.http.contains(r#"auth "bearer""#));
-        assert!(!out.overlay.unwrap().contains("nusage-require"));
+        assert_eq!(out.overlay, None);
     }
 }
 
@@ -688,20 +688,12 @@ components:
         err_overlay.contains(r#"nusage-error "Error" status="default""#),
         "{err_overlay}"
     );
-    // Overlay emits `nusage-require` and `nusage-effect` (observe vs mutate).
+    // Overlay emits `nusage-require`.
     let overlay = out.overlay.as_deref().unwrap();
     assert!(
         overlay.contains(
             r#"nusage-require "credential:widget-api" env="WIDGET_API_TOKEN" secret=#true"#
         ),
-        "{overlay}"
-    );
-    assert!(
-        overlay.contains(r#"nusage-effect "observe" authority="network""#),
-        "{overlay}"
-    );
-    assert!(
-        overlay.contains(r#"nusage-effect "mutate" authority="network""#),
         "{overlay}"
     );
 
@@ -816,9 +808,8 @@ fn commands(paths: &[&str], tags: &[&str]) -> Result<Vec<String>, openapi_usage:
             .collect()
     };
     let commands = named(&transformed.spec);
-    // The mapping and the overlay have the same commands as the spec.
+    // The mapping has the same commands as the spec.
     assert_eq!(commands, named(&transformed.http));
-    assert_eq!(commands, named(transformed.overlay.as_deref().unwrap()));
     Ok(commands)
 }
 

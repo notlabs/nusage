@@ -7,8 +7,8 @@ use std::path::Path;
 
 use crate::{Diagnostic, SpecContext};
 use nusage_model::{
-    Command, CommandPath, CommandTree, EffectKind, Encoder, Execution, Framing, InputReplacement,
-    NuType, RequirementSpec, identifier,
+    Command, CommandPath, CommandTree, Encoder, Execution, Framing, InputReplacement, NuType,
+    RequirementSpec, identifier,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ pub use results::{ExplainAlternative, ExplainAutomatic, ExplainResult};
 pub use wrapper::{WireBody, WirePreview};
 
 /// Current wire schema version emitted by [`ExplainReport`] (`explain-report.schema.json`).
-pub const EXPLAIN_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const EXPLAIN_REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// Public Mise task identity attached to an [`ExplainReport`] when explaining a Mise task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,45 +80,6 @@ impl ExplainInput {
             encoder: input.encoder.clone(),
             via: input.via.clone(),
             replaces: input.replaces.clone(),
-        })
-    }
-}
-
-/// Effective command effect summary combining `nusage-effect` and Usage 7.6 `effect=`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ExplainEffect {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<EffectKind>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub authority: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub reads: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub writes: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage_effect: Option<String>,
-}
-
-impl ExplainEffect {
-    pub(crate) fn from_command(cmd: &Command, usage_effect: Option<String>) -> Option<Self> {
-        if cmd.effect.is_none() && usage_effect.is_none() {
-            return None;
-        }
-        let (kind, authority, reads, writes) = match &cmd.effect {
-            Some(spec) => (
-                Some(spec.kind),
-                Some(spec.authority.clone()),
-                spec.reads.clone(),
-                spec.writes.clone(),
-            ),
-            None => (None, None, Vec::new(), Vec::new()),
-        };
-        Some(Self {
-            kind,
-            authority,
-            reads,
-            writes,
-            usage_effect,
         })
     }
 }
@@ -256,7 +217,7 @@ pub struct ExplainReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wire: Option<WirePreview>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effect: Option<ExplainEffect>,
+    pub effect: Option<usage::SpecCommandEffect>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<RequirementSpec>,
 }
@@ -608,8 +569,7 @@ impl Trace {
         } else {
             pending_messages.is_empty().then_some(true)
         };
-        let usage_effect = parsed.and_then(|out| effective_usage_effect(tokens, out));
-        let effect = selected.and_then(|cmd| ExplainEffect::from_command(cmd, usage_effect));
+        let effect = parsed.and_then(|out| effective_usage_effect(tokens, out));
         let requirements = selected
             .map(|cmd| cmd.requirements.clone())
             .unwrap_or_default();
@@ -655,7 +615,10 @@ impl Trace {
     }
 }
 
-fn effective_usage_effect(tokens: &[TokenBinding], parsed: &ParseOutput) -> Option<String> {
+fn effective_usage_effect(
+    tokens: &[TokenBinding],
+    parsed: &ParseOutput,
+) -> Option<usage::SpecCommandEffect> {
     let mut flags = Vec::new();
     let mut args = Vec::new();
     for token in tokens {
@@ -671,10 +634,7 @@ fn effective_usage_effect(tokens: &[TokenBinding], parsed: &ParseOutput) -> Opti
             }
         }
     }
-    parsed
-        .cmd
-        .effect_of(flags, args)
-        .map(|eff| eff.as_str().to_string())
+    parsed.cmd.effect_of(flags, args)
 }
 
 fn binding(

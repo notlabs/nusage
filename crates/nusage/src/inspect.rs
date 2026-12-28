@@ -5,7 +5,7 @@ use nusage_spec::{Diagnostic, Texts};
 use serde_json::{Value, json};
 
 /// The version of the document `nus inspect` prints, `schema_version` in `inspection.schema.json`: raised whenever a reader of the last one could misread the next.
-pub const INSPECTION_SCHEMA_VERSION: u32 = 2;
+pub const INSPECTION_SCHEMA_VERSION: u32 = 3;
 
 /// Inspect the calls, handlers, and static diagnostics known to the same analysis the interpreter and language server use.
 ///

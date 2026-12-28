@@ -154,7 +154,7 @@ A script can't show the secrets that a task gets in `mise.toml`.
 `nus check` asks Mise for them if a parameter reads a variable, and without Mise it skips this.
 A parameter can take a variable that is only required, as with `nusage-require "env:REGION"`.
 
-`nus model` and `nus explain` show the effects and requirements that a script declares, without running it.
+`nus model` and `nus explain` show the requirements that a script declares, without running it, and what it does if it says so with Usage's `effect=`.
 They don't include those of the scripts it calls.
 
 ### Inspect an invocation

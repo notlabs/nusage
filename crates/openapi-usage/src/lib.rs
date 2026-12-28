@@ -1,6 +1,6 @@
 //! An OpenAPI document as a usage spec, with the HTTP mapping beside it.
 //!
-//! Each operation is a command: path parameters become positionals, query and header parameters become flags, and JSON or binary responses become typed outputs. [`transform`] and [`transform_with_base`] write the canonical spec, the [HTTP mapping](Transformed::http), optional [capability/effect overlay](Transformed::overlay), and optional [error overlay](Transformed::errors_overlay).
+//! Each operation is a command: path parameters become positionals, query and header parameters become flags, and JSON or binary responses become typed outputs. [`transform`] and [`transform_with_base`] write the canonical spec, the [HTTP mapping](Transformed::http), optional [overlay with the requirements](Transformed::overlay), and optional [error overlay](Transformed::errors_overlay).
 //!
 //! OpenAPI 3.0 and 3.1 are read from a JSON value or YAML, supporting RFC 6901 JSON Pointer escapes, sub-pointers, `#/$defs`, chained `$ref`s, OpenAPI 3.1 `PathItem` `$ref`s, relative external file `$ref`s, and `discriminator.mapping`.
 
@@ -23,7 +23,7 @@ use usage_rs::{Args, Run};
 ///
 /// Write an OpenAPI document as a usage spec, with the HTTP mapping beside it.
 /// Each operation is a command: path parameters become positionals, query/header parameters become flags, and JSON/binary responses become typed outputs.
-/// The HTTP mapping goes into `<name>.http.kdl`, capability/effect metadata into `<name>.overlay.kdl`, and schemas into `schemas/` inside `--out`.
+/// The HTTP mapping goes into `<name>.http.kdl`, requirements into `<name>.overlay.kdl`, and schemas into `schemas/` inside `--out`.
 /// Accepts local JSON/YAML files or a live `--url`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct CliArgs {
@@ -180,7 +180,7 @@ pub struct Transformed {
     pub spec: String,
     /// The HTTP mapping, as KDL: `base`, `auth`, and per-command wire bindings.
     pub http: String,
-    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    /// Optional overlay with the requirements (`nusage-require`).
     pub overlay: Option<String>,
     /// Optional `nusage-error` overlay KDL generated when `options.typed_errors` is enabled.
     pub errors_overlay: Option<String>,
@@ -421,7 +421,11 @@ fn transform_document(
                     }
                 })
                 .transpose()?;
-            calls.push((command.http_node(), command.effect_overlay_node(), login));
+            calls.push((
+                command.http_node(),
+                Node::new("cmd").arg(&command.name),
+                login,
+            ));
             if let Some(err_cmd) = command.errors_overlay_node() {
                 error_nodes.push(err_cmd);
             }
@@ -444,16 +448,18 @@ fn transform_document(
     if !scoped {
         default_login.emit(&bin, &mut http, &mut overlay_nodes);
     }
-    for (mut request, mut effect, login) in calls {
+    for (mut request, mut overlay, login) in calls {
         if scoped {
             login.as_ref().unwrap_or(&default_login).emit(
                 &bin,
                 &mut request.children,
-                &mut effect.children,
+                &mut overlay.children,
             );
         }
         http.push(request);
-        overlay_nodes.push(effect);
+        if !overlay.children.is_empty() {
+            overlay_nodes.push(overlay);
+        }
     }
 
     Ok(Transformed {
@@ -1058,7 +1064,12 @@ impl Command {
     }
 
     fn spec_node(&self) -> Node {
-        let mut cmd = Node::new("cmd").arg(&self.name);
+        let effect = match self.method.as_str() {
+            "get" | "head" | "options" | "trace" => "read",
+            "delete" => "destructive",
+            _ => "write",
+        };
+        let mut cmd = Node::new("cmd").arg(&self.name).prop("effect", effect);
         if let Some(help) = &self.help {
             cmd = cmd.prop("help", help);
         }
@@ -1104,18 +1115,6 @@ impl Command {
             None => {}
         }
         cmd
-    }
-
-    fn effect_overlay_node(&self) -> Node {
-        let effect = match self.method.as_str() {
-            "get" | "head" | "options" | "trace" => "observe",
-            _ => "mutate",
-        };
-        Node::new("cmd").arg(&self.name).child(
-            Node::new("nusage-effect")
-                .arg(effect)
-                .prop("authority", "network"),
-        )
     }
 
     fn errors_overlay_node(&self) -> Option<Node> {

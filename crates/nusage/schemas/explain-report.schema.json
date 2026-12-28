@@ -31,7 +31,7 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "argv": {
       "type": ["array", "null"],
       "items": { "type": "string" }
@@ -97,7 +97,7 @@
     "original_argv": { "type": "array", "items": { "type": "string" } },
     "injected": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
     "wire": { "$ref": "#/$defs/wire_preview" },
-    "effect": { "$ref": "#/$defs/explain_effect" },
+    "effect": { "$ref": "#/$defs/effect" },
     "requirements": {
       "type": "array",
       "items": { "$ref": "#/$defs/requirement_spec" }
@@ -830,19 +830,10 @@
         }
       ]
     },
-    "explain_effect": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": ["pure", "read", "write", "delegate", "observe", "mutate", "unknown"]
-        },
-        "authority": { "type": "string" },
-        "reads": { "type": "array", "items": { "type": "string" } },
-        "writes": { "type": "array", "items": { "type": "string" } },
-        "usage_effect": { "type": "string" }
-      }
+    "effect": {
+      "description": "The worst that this call can do, as Usage's `effect=` says it.",
+      "type": "string",
+      "enum": ["read", "write", "destructive"]
     },
     "requirement_spec": {
       "type": "object",

@@ -1,4 +1,4 @@
-//! An OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) document as a canonical Usage spec, with the `.rpc.kdl` wire mapping, capability/effect overlay, error overlay, and bundled Draft 2020-12 JSON Schemas beside it.
+//! An OpenRPC 1.x or Chrome DevTools Protocol (`/json/protocol`) document as a canonical Usage spec, with the `.rpc.kdl` wire mapping, overlay with the requirements, error overlay, and bundled Draft 2020-12 JSON Schemas beside it.
 //!
 //! Works uniformly for HTTP JSON-RPC 2.0 services, persistent stdio JSON-RPC 2.0 protocols (including ACP and Effect RPC stdio), and JSON-RPC 2.0 over WebSocket (including CDP).
 
@@ -160,7 +160,7 @@ pub struct Transformed {
     pub spec: String,
     /// Companion `.rpc.kdl` wire mapping.
     pub rpc: String,
-    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    /// Optional overlay with the requirements (`nusage-require`).
     pub overlay: Option<String>,
     /// Optional `nusage-error` overlay KDL generated when any method declares `errors`.
     pub errors_overlay: Option<String>,
@@ -289,24 +289,18 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
 
     let mut schemas = BTreeMap::new();
     let mut tree = CmdGroup::default();
-    let mut overlay_tree = CmdGroup::default();
     let mut err_tree = CmdGroup::default();
     let mut has_errors = false;
-    let mut has_overlay_cmds = false;
 
     for raw_method in &doc.methods {
         let method = resolve_method(effective_doc, raw_method)?;
         let path_parts = method_path(&method.name, options.flat);
         let slug = path_parts.join("-");
 
-        let (s_cmd, r_cmd, o_cmd, e_cmd) =
+        let (s_cmd, r_cmd, e_cmd) =
             build_method_nodes(effective_doc, &method, &path_parts, &slug, &mut schemas)?;
         tree.insert(&path_parts, s_cmd);
         rpc_nodes.push(r_cmd);
-        if let Some(o_cmd) = o_cmd {
-            has_overlay_cmds = true;
-            overlay_tree.insert(&path_parts, o_cmd);
-        }
         if let Some(e_cmd) = e_cmd {
             has_errors = true;
             err_tree.insert(&path_parts, e_cmd);
@@ -370,25 +364,13 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
         );
         r_ev.push(Node::new("param").arg("after").prop("flag", "after"));
 
-        let mut o_ev = Node::new("cmd").arg(&leaf);
-        o_ev.push(
-            Node::new("nusage-effect")
-                .arg("observe")
-                .prop("authority", "network"),
-        );
-
         tree.insert(&ev_path, s_ev);
         rpc_nodes.push(r_ev);
-        overlay_tree.insert(&ev_path, o_ev);
-        has_overlay_cmds = true;
     }
 
     spec_nodes.extend(tree.into_nodes());
 
-    let mut overlay_nodes = auth_requirements(&bin, "RPC", &options.auths);
-    if has_overlay_cmds {
-        overlay_nodes.extend(overlay_tree.into_nodes());
-    }
+    let overlay_nodes = auth_requirements(&bin, "RPC", &options.auths);
     let overlay = (!overlay_nodes.is_empty()).then(|| render_nodes(&overlay_nodes));
     let errors_overlay = has_errors.then(|| render_nodes(&err_tree.into_nodes()));
 
@@ -402,29 +384,13 @@ pub fn transform(document: &Value, options: &Options) -> Result<Transformed, Err
     })
 }
 
-/// Normalize `x-nusage-effect` into canonical Usage `effect=` and `(nusage-effect, authority)`.
-fn classify_method_effect(
-    raw: Option<&str>,
-) -> (Option<&'static str>, (&'static str, &'static str)) {
-    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, ("mutate", "network"));
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "pure" => (Some("read"), ("pure", "workspace")),
-        "read" | "observe" => (Some("read"), ("observe", "network")),
-        "write" | "mutate" => (Some("write"), ("mutate", "network")),
-        "destructive" => (Some("destructive"), ("mutate", "network")),
-        _ => (Some("write"), ("mutate", "network")),
-    }
-}
-
 fn build_method_nodes(
     root: &Value,
     method: &MethodObj,
     path_parts: &[String],
     slug: &str,
     schemas: &mut BTreeMap<String, Value>,
-) -> Result<(Node, Node, Option<Node>, Option<Node>), Error> {
+) -> Result<(Node, Node, Option<Node>), Error> {
     let leaf_name = path_parts
         .last()
         .cloned()
@@ -438,11 +404,6 @@ fn build_method_nodes(
         .filter(|s| !s.is_empty());
     if let Some(h) = help {
         s_cmd = s_cmd.prop("help", h);
-    }
-    let (usage_effect, (nusage_eff, authority)) =
-        classify_method_effect(method.nusage_effect.as_deref());
-    if let Some(effect) = usage_effect {
-        s_cmd = s_cmd.prop("effect", effect);
     }
     if method.deprecated {
         s_cmd = s_cmd.prop_bool("deprecated", true);
@@ -520,13 +481,6 @@ fn build_method_nodes(
         s_cmd.push(json_output());
     }
 
-    let mut o_cmd = Node::new("cmd").arg(&leaf_name);
-    o_cmd.push(
-        Node::new("nusage-effect")
-            .arg(nusage_eff)
-            .prop("authority", authority),
-    );
-
     let mut e_cmd = None;
     if !method.errors.is_empty() {
         let mut cmd_node = Node::new("cmd").arg(&leaf_name);
@@ -565,7 +519,7 @@ fn build_method_nodes(
         }
     }
 
-    Ok((s_cmd, r_cmd, Some(o_cmd), e_cmd))
+    Ok((s_cmd, r_cmd, e_cmd))
 }
 
 fn complex_param_flag(cd: &ContentDescriptor, schema: &Value, flag_name: &str) -> Node {
@@ -714,8 +668,6 @@ struct MethodObj {
     param_structure: Option<String>,
     #[serde(default)]
     deprecated: bool,
-    #[serde(default, rename = "x-nusage-effect")]
-    nusage_effect: Option<String>,
     #[serde(default, rename = "x-notification")]
     notification: bool,
     #[serde(default, rename = "x-streaming")]
@@ -1235,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn handles_by_position_index_either_multi_complex_allof_ref_siblings_and_safe_effects() {
+    fn handles_by_position_index_either_multi_complex_allof_ref_siblings() {
         let doc = json!({
             "openrpc": "1.3.2",
             "info": { "title": "Orders RPC", "version": "1.0.0" },
@@ -1261,7 +1213,6 @@ mod tests {
                 {
                     "name": "orders/update",
                     "paramStructure": "by-position",
-                    "x-nusage-effect": "observe",
                     "params": [
                         { "name": "orderId", "required": true, "schema": { "type": "string" } },
                         { "name": "patch", "required": true, "schema": { "$ref": "#/components/schemas/ItemPatch" } },
@@ -1272,7 +1223,6 @@ mod tests {
                     "name": "orders/watch",
                     "paramStructure": "either",
                     "x-streaming": true,
-                    "x-nusage-effect": "mutate",
                     "params": [
                         { "name": "orderId", "required": true, "schema": { "type": "string" } }
                     ]
@@ -1288,11 +1238,6 @@ mod tests {
             },
         )
         .unwrap();
-
-        // `x-nusage-effect: "observe"` mapped to canonical Usage `effect="read"` (NOT invalid `effect="observe"`).
-        assert!(out.spec.contains(r#"effect="read""#), "{}", out.spec);
-        assert!(!out.spec.contains(r#"effect="observe""#), "{}", out.spec);
-        assert!(!out.spec.contains(r#"effect="mutate""#), "{}", out.spec);
 
         // `by-position` emits true `index=1` on `body_param`, and 2nd complex param (`opts`) gets `--opts <json>` + `json=#true`.
         assert!(
@@ -1322,20 +1267,12 @@ mod tests {
             json!("Base item fields")
         );
 
-        // Overlay has `nusage-require` and `nusage-effect`.
+        // Overlay has `nusage-require`.
         let overlay = out.overlay.as_deref().unwrap();
         assert!(
             overlay.contains(
                 r#"nusage-require "credential:orders-rpc" env="ORDERS_RPC_TOKEN" secret=#true"#
             ),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains(r#"nusage-effect "observe" authority="network""#),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains(r#"nusage-effect "mutate" authority="network""#),
             "{overlay}"
         );
 

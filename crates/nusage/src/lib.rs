@@ -46,9 +46,9 @@ use std::path::{Path, PathBuf};
 pub use context::{MiseContext, MiseTaskContext, parse_context_json};
 pub use explain::{
     DiagnosticProvider, Draft, EXPLAIN_REPORT_SCHEMA_VERSION, ExplainAlternative, ExplainAutomatic,
-    ExplainClauseOrigins, ExplainDependency, ExplainDiagnostic, ExplainEffect, ExplainInput,
-    ExplainOccurrence, ExplainOrigin, ExplainOrigins, ExplainReport, ExplainResult, ExplainToken,
-    ExplainTokenRole, FieldResolution, Occurrence, SavedDraft, TaskIdentity, WireBody, WirePreview,
+    ExplainClauseOrigins, ExplainDependency, ExplainDiagnostic, ExplainInput, ExplainOccurrence,
+    ExplainOrigin, ExplainOrigins, ExplainReport, ExplainResult, ExplainToken, ExplainTokenRole,
+    FieldResolution, Occurrence, SavedDraft, TaskIdentity, WireBody, WirePreview,
 };
 pub use inspect::{INSPECTION_SCHEMA_VERSION, inspect};
 pub use interpret::{Parsed, interpret, interpret_inline, parse, parse_with_context, route};

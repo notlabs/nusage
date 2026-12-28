@@ -1,6 +1,6 @@
-//! Convert an MCP server catalog (introspected via `rmcp` over stdio, Streamable HTTP, or WebMCP, or loaded from a snapshot JSON) into a canonical `.usage.kdl` spec, `.mcp.kdl` wire mapping, optional capability/effect overlay, and bundled Draft 2020-12 JSON Schemas.
+//! Convert an MCP server catalog (introspected via `rmcp` over stdio, Streamable HTTP, or WebMCP, or loaded from a snapshot JSON) into a canonical `.usage.kdl` spec, `.mcp.kdl` wire mapping, optional overlay with the requirements, and bundled Draft 2020-12 JSON Schemas.
 //!
-//! Models tools (with `effect=` and `nusage-effect` derived from `ToolAnnotations`, `$ref`/`$defs`/`anyOf`/`oneOf`/`allOf` input schema resolution, and `outputSchema` wired to `output json`), resources (`resources list` / `resources templates` / `resources read`), prompts (`prompts list` / `prompts <name>`), and MCP `completion/complete` as Usage `complete run=` providers.
+//! Models tools (with `effect=` derived from `ToolAnnotations`, `$ref`/`$defs`/`anyOf`/`oneOf`/`allOf` input schema resolution, and `outputSchema` wired to `output json`), resources (`resources list` / `resources templates` / `resources read`), prompts (`prompts list` / `prompts <name>`), and MCP `completion/complete` as Usage `complete run=` providers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,7 +25,7 @@ use usage_rs::{Args, Run};
 
 /// The arguments of `nus extract mcp`.
 ///
-/// Introspect a live MCP server (stdio, Streamable HTTP, or WebMCP over CDP) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, capability/effect overlay, and schemas.
+/// Introspect a live MCP server (stdio, Streamable HTTP, or WebMCP over CDP) or read a snapshot JSON and write a canonical Usage spec (`<name>.usage.kdl`), `.mcp.kdl` wire mapping, overlay with the requirements, and schemas.
 #[derive(Debug, Clone, Default, Args)]
 pub struct CliArgs {
     /// Offline MCP catalog snapshot JSON path (alternative to `--from-json`)
@@ -211,7 +211,7 @@ pub struct Transformed {
     pub spec: String,
     /// Companion `.mcp.kdl` mapping.
     pub mcp: String,
-    /// Optional capability/effect overlay (`nusage-require` and `nusage-effect`).
+    /// Optional overlay with the requirements (`nusage-require`).
     pub overlay: Option<String>,
     /// Bundled Draft 2020-12 JSON Schemas (`schemas/...`).
     pub schemas: BTreeMap<String, Value>,
@@ -294,14 +294,13 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
     }
     mcp_nodes.extend(auth_nodes(&options.auths));
 
-    let mut overlay_nodes = auth_requirements(&bin, "MCP", &options.auths);
+    let overlay_nodes = auth_requirements(&bin, "MCP", &options.auths);
     let mut schemas = BTreeMap::new();
 
     for (cmd_name, tool) in tool_command_names(&catalog.tools) {
-        let (s_cmd, m_cmd, o_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
+        let (s_cmd, m_cmd) = build_tool_nodes(tool, &cmd_name, &mut schemas, options.mount);
         spec_nodes.push(s_cmd);
         mcp_nodes.push(m_cmd);
-        overlay_nodes.push(o_cmd);
     }
 
     // Resources subgroup (when server declares any resources or resource templates)
@@ -365,14 +364,6 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
                 .prop("kind", "resource_read")
                 .prop("uri_arg", "uri"),
         );
-
-        let mut res_overlay = Node::new("cmd").arg("resources");
-        res_overlay.push(
-            Node::new("nusage-effect")
-                .arg("observe")
-                .prop("authority", "network"),
-        );
-        overlay_nodes.push(res_overlay);
     }
 
     // Prompts subgroup (when server declares any prompts)
@@ -448,14 +439,6 @@ pub fn transform(catalog: &Catalog, options: &Options) -> Result<Transformed, Er
         }
         spec_nodes.push(prompts_group);
         spec_nodes.extend(completers);
-
-        let mut prompts_overlay = Node::new("cmd").arg("prompts");
-        prompts_overlay.push(
-            Node::new("nusage-effect")
-                .arg("observe")
-                .prop("authority", "network"),
-        );
-        overlay_nodes.push(prompts_overlay);
     }
 
     Ok(Transformed {
@@ -553,7 +536,7 @@ fn build_tool_nodes(
     cmd_name: &str,
     schemas: &mut BTreeMap<String, Value>,
     mount: bool,
-) -> (Node, Node, Node) {
+) -> (Node, Node) {
     let mut s_cmd = Node::new("cmd").arg(cmd_name);
     if let Some(desc) = tool
         .description
@@ -565,14 +548,6 @@ fn build_tool_nodes(
     }
     let effect = classify_effect(tool.annotations.as_ref());
     s_cmd = s_cmd.prop("effect", effect);
-
-    let (overlay_kind, overlay_authority) = overlay_effect(tool.annotations.as_ref());
-    let mut o_cmd = Node::new("cmd").arg(cmd_name);
-    o_cmd.push(
-        Node::new("nusage-effect")
-            .arg(overlay_kind)
-            .prop("authority", overlay_authority),
-    );
 
     let mut m_cmd = Node::new("cmd")
         .arg(cmd_name)
@@ -650,7 +625,7 @@ fn build_tool_nodes(
     }
     s_cmd.push(out);
 
-    (s_cmd, m_cmd, o_cmd)
+    (s_cmd, m_cmd)
 }
 
 fn classify_effect(ann: Option<&ToolAnnotations>) -> &'static str {
@@ -664,32 +639,6 @@ fn classify_effect(ann: Option<&ToolAnnotations>) -> &'static str {
     } else {
         "write"
     }
-}
-
-fn overlay_effect(ann: Option<&ToolAnnotations>) -> (&'static str, &'static str) {
-    let authority = if ann.is_some_and(|a| a.open_world_hint == Some(false)) {
-        "workspace"
-    } else {
-        "network"
-    };
-    let kind = if ann.is_some_and(|a| a.read_only_hint == Some(true)) {
-        if authority == "workspace" {
-            "read"
-        } else {
-            "observe"
-        }
-    } else if ann.is_some_and(|a| a.destructive_hint == Some(true)) {
-        if authority == "workspace" {
-            "write"
-        } else {
-            "mutate"
-        }
-    } else if ann.is_some_and(|a| a.idempotent_hint == Some(true)) || authority == "workspace" {
-        "write"
-    } else {
-        "mutate"
-    };
-    (kind, authority)
 }
 
 /// Resolve `$ref` and `allOf` branches on an MCP tool input schema and return its deterministically ordered properties and required property names.
@@ -1150,14 +1099,6 @@ mod tests {
             overlay.contains(
                 r#"nusage-require "credential:browser" env="BROWSER_TOKEN" secret=#true help="browser MCP authentication token""#
             ),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains("nusage-effect \"write\" authority=\"workspace\""),
-            "{overlay}"
-        );
-        assert!(
-            overlay.contains("nusage-effect \"read\" authority=\"workspace\""),
             "{overlay}"
         );
 

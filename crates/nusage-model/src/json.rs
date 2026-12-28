@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// The version of the document `nus model` prints, `schema_version` in `model.schema.json`: raised whenever a reader of the last one could misread the next.
-pub const MODEL_REPORT_SCHEMA_VERSION: u32 = 1;
+pub const MODEL_REPORT_SCHEMA_VERSION: u32 = 2;
 
 /// The JSON Schema of a value of the type, as `to json` writes the value.
 pub fn json_schema(ty: &NuType) -> Result<Json, String> {

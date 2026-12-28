@@ -1,18 +1,11 @@
 //! `nusage-require`: capability requirements lifted from canonical `.usage.kdl` specs, overlays, and `#USAGE` script headers before `usage` parses them.
 //!
-//! Requirements are strictly separate from [`crate::effect::EffectSpec`]:
-//!
-//! - `nusage-require` describes what the host context must supply (`credential:github`, `env:MISE_TASK_NAME`, `task-context`, `network`, etc.).
-//! - `nusage-effect` describes what execution may perform (`observe network`, `write workspace`, etc.).
-//!
-//! Supplying a capability satisfies a requirement (moving an `OpenAnalysis` toward `ClosedAnalysis`) without erasing external effects.
+//! They describe what the host context must supply (`credential:github`, `env:MISE_TASK_NAME`, `task-context`, `network`, etc.).
 //!
 //! ```kdl
 //! cmd "pr" {
 //!     nusage-require "env:GH_TOKEN" secret=#true help="GitHub API token"
-//!     cmd "list" {
-//!         nusage-effect "observe" authority="network"
-//!     }
+//!     cmd "list"
 //! }
 //! ```
 
@@ -418,9 +411,7 @@ bin "gh"
 nusage-require "credential:github" env="GH_TOKEN" help="GitHub auth"
 cmd "pr" {
     nusage-require "network"
-    cmd "list" {
-        nusage-effect "observe" authority="network"
-    }
+    cmd "list"
     cmd "help-local" {
         nusage-require "network" hide=#true
         nusage-require "credential:github" hide=#true

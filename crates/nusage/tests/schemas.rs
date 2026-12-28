@@ -168,7 +168,7 @@ fn live_explain_reports_and_drafts_conform_to_schemas() {
     assert_eq!(wrapper["mode"], "wrapper");
     assert_eq!(wrapper["valid"], true);
 
-    // 3. HTTP protocol wrapper with wire preview + effect + requirements
+    // 3. HTTP protocol wrapper with wire preview + requirements
     let http_dir = fixture("http-petstore");
     let http_report = run_explain(&[
         "--http",
@@ -180,7 +180,6 @@ fn live_explain_reports_and_drafts_conform_to_schemas() {
     ]);
     assert_eq!(http_report["wire"]["protocol"], "http");
     assert_eq!(http_report["wire"]["resolved_path"], "/pets/42");
-    assert_eq!(http_report["effect"]["kind"], "observe");
 
     // 4. Task snapshot with backing script
     let snapshot = json!({
@@ -518,7 +517,7 @@ run = 'echo plain'
     assert_eq!(err_plan["format"], "json");
     assert_eq!(err_plan["error_tags"], json!(["NotFound"]));
 
-    // The plan names the task that prints, which for a facade is not the one asked for.
+    // The answer names the task that prints, which for a facade is not the one asked for.
     assert_eq!(json_plan["task"], "json_task");
     assert_eq!(json_plan["cached"], false);
     assert!(json_plan["report"].is_null());
@@ -548,9 +547,8 @@ fn inspect_conforms_to_tightened_inspection_schema() {
         dir.join("callee.nu"),
         r#"#!/usr/bin/env nus
 #USAGE arg "<name>"
-#USAGE flag (int)"--count <n>" default="1"
+#USAGE flag (int)"--count <n>" default="1" effect="write"
 #USAGE output "json" framing="json" default=#true
-#NUSAGE nusage-effect "observe" authority="workspace"
 #NUSAGE nusage-require "workspace"
 #NUSAGE nusage-input "json" framing="json"
 #NUSAGE nusage-error ("record<code: int>")"Failed"
@@ -571,7 +569,7 @@ fn inspect_conforms_to_tightened_inspection_schema() {
     assert!(out.status.success(), "{out:?}");
     let value: Value = serde_json::from_slice(&out.stdout).unwrap();
     validate_against(inspect_schema, "inspection.schema.json", &value);
-    assert_eq!(value["calls"][0]["command"]["effect"]["kind"], "observe");
+    assert_eq!(value["calls"][0]["command"]["effect"], "write");
     assert_eq!(value["calls"][0]["command"]["input"]["name"], "json");
     assert_eq!(value["calls"][0]["command"]["errors"][0]["tag"], "Failed");
 }

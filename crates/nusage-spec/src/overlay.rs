@@ -124,7 +124,6 @@ fn same_node(candidate: &KdlNode, incoming: &KdlNode) -> bool {
         | "deprecated"
         | "sigil"
         | "effect"
-        | crate::effect::NODE
         | crate::input::NODE
         | crate::args::NODE
         | crate::header::DECODE
@@ -366,7 +365,6 @@ cmd "ls" {
         let mut base: KdlDocument = r#"
 name "tool"
 about "Old"
-nusage-effect "read" authority="workspace"
 nusage-input "text" framing="text"
 cmd "ls" {
     flag "-l --limit <n>" help="Max items"
@@ -377,7 +375,6 @@ cmd "ls" {
         .unwrap();
         let overlay: KdlDocument = r#"
 about "New"
-nusage-effect "write" authority="network"
 nusage-input ("record<id: int>")"json" framing="json"
 cmd "ls" {
     flag (int)"--limit <n>"
@@ -392,13 +389,6 @@ cmd "ls" {
             base.nodes()
                 .iter()
                 .filter(|n| n.name().value() == "about")
-                .count(),
-            1
-        );
-        assert_eq!(
-            base.nodes()
-                .iter()
-                .filter(|n| n.name().value() == crate::effect::NODE)
                 .count(),
             1
         );

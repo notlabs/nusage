@@ -15,7 +15,7 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "schema_version": { "const": 2 },
+    "schema_version": { "const": 3 },
     "script": {
       "type": "string",
       "description": "Absolute path of the caller."
@@ -542,19 +542,10 @@
         "payload_type": { "type": "string" }
       }
     },
-    "effect_spec": {
-      "type": "object",
-      "required": ["kind", "authority"],
-      "additionalProperties": false,
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": ["pure", "read", "write", "delegate", "observe", "mutate", "unknown"]
-        },
-        "authority": { "type": "string" },
-        "reads": { "type": "array", "items": { "type": "string" } },
-        "writes": { "type": "array", "items": { "type": "string" } }
-      }
+    "effect": {
+      "description": "The worst that a call can do, as Usage's `effect=` says it.",
+      "type": "string",
+      "enum": ["read", "write", "destructive"]
     },
     "requirement_spec": {
       "type": "object",
@@ -990,7 +981,7 @@
         "clause": { "type": ["string", "null"] },
         "attributes": { "type": "array", "items": { "type": "string" } },
         "execution": { "$ref": "#/$defs/execution" },
-        "effect": { "$ref": "#/$defs/effect_spec" },
+        "effect": { "$ref": "#/$defs/effect" },
         "requirements": {
           "type": "array",
           "items": { "$ref": "#/$defs/requirement_spec" }

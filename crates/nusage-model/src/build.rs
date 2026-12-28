@@ -607,7 +607,7 @@ impl Context<'_> {
             structured,
             attributes,
             execution,
-            effect: self.assembled.effect(&path),
+            effect: cmd.max_effect(),
             requirements,
             input,
             errors,

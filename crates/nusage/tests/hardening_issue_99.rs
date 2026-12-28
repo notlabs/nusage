@@ -618,7 +618,7 @@ fn explain_wrapper_provenance_and_protocol_wire_preview() {
     );
     assert_eq!(report["injected"], json!([2]));
 
-    // HTTP protocol wrapper exposes wire preview + effect + requirements
+    // HTTP protocol wrapper exposes wire preview + requirements
     let http_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/http-petstore");
     let http = run_explain(
         &[
@@ -635,8 +635,6 @@ fn explain_wrapper_provenance_and_protocol_wire_preview() {
     assert_eq!(http["wire"]["method"], "get");
     assert_eq!(http["wire"]["resolved_path"], "/pets/99");
     assert_eq!(http["wire"]["auths"], json!(["bearer"]));
-    assert_eq!(http["effect"]["kind"], "observe");
-    assert_eq!(http["effect"]["authority"], "network");
 
     // Wrapper spec with explicit `nusage-require` surfaces `requirements` cleanly
     let temp = tempfile::tempdir().unwrap();
@@ -646,7 +644,6 @@ fn explain_wrapper_provenance_and_protocol_wire_preview() {
         r#"name "req"
 bin "req"
 cmd "run" {
-    nusage-effect "mutate" authority="network"
     nusage-require "credential:api" env="API_TOKEN"
     arg "<id>"
 }
@@ -654,14 +651,13 @@ cmd "run" {
     )
     .unwrap();
     let req_report = run_explain(&[req_spec.to_str().unwrap(), "--", "run", "42"], &[]);
-    assert_eq!(req_report["effect"]["kind"], "mutate");
     assert_eq!(
         req_report["requirements"][0]["capability"],
         "credential:api"
     );
     assert_eq!(req_report["requirements"][0]["env"], "API_TOKEN");
 
-    // Injected selector with Usage `effect="write"` contributes to `effect.usage_effect`
+    // Injected selector with Usage `effect="write"` contributes to `effect`
     // while retaining `"wrapper"` origin attribution.
     let eff_spec = temp.path().join("eff.usage.kdl");
     fs::write(
@@ -678,7 +674,7 @@ cmd "run" {
     assert_eq!(eff_report["valid"], true, "{eff_report}");
     assert_eq!(eff_report["injected"], json!([2]));
     assert_eq!(eff_report["origins"]["flags"]["json"][0]["kind"], "wrapper");
-    assert_eq!(eff_report["effect"]["usage_effect"], "write");
+    assert_eq!(eff_report["effect"], "write");
 
     // HTTP path parameters are URL-encoded to match `http-helpers.nu`.
     let http_encoded = run_explain(
@@ -800,7 +796,7 @@ fn explain_task_mod_nu_backing_script_and_usage_7_6_parity() {
     assert_eq!(report["valid"], true, "{report}");
     assert_eq!(report["usage"]["cmd"], json!(["db", "seed"]));
     assert_eq!(report["usage"]["flags"]["verbose"], 2);
-    assert_eq!(report["effect"]["usage_effect"], "write");
+    assert_eq!(report["effect"], "write");
     assert!(
         report["dependencies"]
             .as_array()
